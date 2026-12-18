@@ -3,3 +3,6 @@
 /web/dist
 /web/playwright-report
 /web/test-results
+.env
+.env.*
+!.env.example
