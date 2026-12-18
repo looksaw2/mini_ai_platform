@@ -207,3 +207,52 @@ async fn schedule_rollback_preserves_original_state() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn release_starts_all_fitting_jobs() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool.clone());
+        let first = store
+            .submit(validate_submit("原任务", 4, 4).unwrap())
+            .await
+            .unwrap();
+        let other = store
+            .submit(validate_submit("节点 B", 2, 4).unwrap())
+            .await
+            .unwrap();
+        let queued_one = store
+            .submit(validate_submit("候补一", 1, 4).unwrap())
+            .await
+            .unwrap();
+        let queued_two = store
+            .submit(validate_submit("候补二", 1, 4).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(queued_one.status, TaskStatus::Queued);
+        assert_eq!(queued_two.status, TaskStatus::Queued);
+
+        store.end(first.id, FinishAction::Cancel).await.unwrap();
+        for id in [queued_one.id, queued_two.id] {
+            assert_eq!(
+                row(&pool, id).await,
+                ("RUNNING".into(), Some("node-a".into()))
+            );
+        }
+        assert_eq!(
+            row(&pool, other.id).await,
+            ("RUNNING".into(), Some("node-b".into()))
+        );
+        let occupied: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT assigned_node_id, SUM(gpu_count) FROM tasks
+             WHERE status = 'RUNNING' GROUP BY assigned_node_id ORDER BY assigned_node_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(occupied, [("node-a".into(), 2), ("node-b".into(), 2)]);
+    })
+    .await;
+}
