@@ -201,3 +201,72 @@ async fn t6_invalid_and_missing_are_unchanged() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn t7_fragmentation_and_queued_cancel() {
+    with_database(|url, schema| async move {
+        let s = Scenario::start(&url, &schema).await;
+        let b = s.submit("先占 B", 2).await;
+        s.submit("再占 A", 2).await;
+        assert_eq!(s.end(id(&b), "complete").await.0, StatusCode::OK);
+        s.verify(2, 0).await;
+        let waiting = s.submit("碎片无法容纳", 4).await;
+        task_at(&s.verify(2, 0).await, &waiting, "QUEUED", None);
+        let conflict = s.end(id(&waiting), "complete").await;
+        assert_eq!(conflict.0, StatusCode::CONFLICT);
+        assert_eq!(conflict.1["error"]["task"]["status"], "QUEUED");
+        assert_eq!(s.end(id(&waiting), "cancel").await.0, StatusCode::OK);
+        task_at(&s.verify(2, 0).await, &waiting, "CANCELED", None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn t8_release_fills_multiple() {
+    with_database(|url, schema| async move {
+        let s = Scenario::start(&url, &schema).await;
+        let a = s.submit("满 A", 4).await;
+        s.submit("满 B", 2).await;
+        let x = s.submit("第一项", 1).await;
+        let y = s.submit("第二项", 1).await;
+        assert_eq!(s.end(id(&a), "cancel").await.0, StatusCode::OK);
+        let snapshot = s.verify(2, 2).await;
+        task_at(&snapshot, &x, "RUNNING", Some("node-a"));
+        task_at(&snapshot, &y, "RUNNING", Some("node-a"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn t10_skip_head_then_recover() {
+    with_database(|url, schema| async move {
+        let s = Scenario::start(&url, &schema).await;
+        let a = s.submit("满 A", 4).await;
+        let b = s.submit("满 B", 2).await;
+        let first = s.submit("队首", 4).await;
+        let later = s.submit("后到", 1).await;
+        assert_eq!(s.end(id(&b), "complete").await.0, StatusCode::OK);
+        let after_b = s.verify(4, 1).await;
+        task_at(&after_b, &first, "QUEUED", None);
+        task_at(&after_b, &later, "RUNNING", Some("node-b"));
+        assert_eq!(s.end(id(&a), "complete").await.0, StatusCode::OK);
+        let result = s.verify(4, 1).await;
+        task_at(&result, &first, "RUNNING", Some("node-a"));
+        task_at(&result, &later, "RUNNING", Some("node-b"));
+        assert_eq!(result["tasks"][2]["id"], first["id"]);
+        assert_eq!(result["tasks"][3]["id"], later["id"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn t11_best_fit() {
+    with_database(|url, schema| async move {
+        let s = Scenario::start(&url, &schema).await;
+        let b = s.submit("优先选较紧凑节点", 2).await;
+        task_at(&s.verify(0, 2).await, &b, "RUNNING", Some("node-b"));
+        let a = s.submit("保留整节点", 4).await;
+        task_at(&s.verify(4, 2).await, &a, "RUNNING", Some("node-a"));
+    })
+    .await;
+}
