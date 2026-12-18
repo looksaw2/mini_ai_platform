@@ -203,3 +203,47 @@ mod capacity_tests {
         );
     }
 }
+
+impl NodeCapacity {
+    pub fn fits(&self, gpu_count: u16) -> bool {
+        gpu_count > 0 && gpu_count <= self.free
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn fragmented_nodes() -> [NodeCapacity; 2] {
+        [
+            NodeCapacity {
+                id: NodeId::A,
+                total: 4,
+                allocated: 2,
+                free: 2,
+            },
+            NodeCapacity {
+                id: NodeId::B,
+                total: 2,
+                allocated: 0,
+                free: 2,
+            },
+        ]
+    }
+
+    #[test]
+    fn no_cross_node_fit() {
+        for node in fragmented_nodes() {
+            assert!(!node.fits(4));
+        }
+    }
+
+    #[test]
+    fn fit_uses_node_boundary() {
+        for node in fragmented_nodes() {
+            assert!(node.fits(2));
+            assert!(!node.fits(3));
+            assert!(!node.fits(0));
+        }
+    }
+}
