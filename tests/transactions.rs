@@ -1,0 +1,88 @@
+mod common;
+
+use common::with_database;
+use mini_ai_platform::store;
+use uuid::Uuid;
+
+#[tokio::test]
+async fn fresh_db_has_fixed_nodes() {
+    with_database(|url, schema| async move {
+        for _ in 0..2 {
+            let pool = store::connect(url.parse().expect("test DSN"), &schema)
+                .await
+                .expect("open migrated store");
+            let nodes: Vec<(String, i16)> =
+                sqlx::query_as("SELECT id, capacity FROM nodes ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(nodes, [("node-a".into(), 4), ("node-b".into(), 2)]);
+            let guard: Vec<i16> = sqlx::query_scalar("SELECT id FROM scheduler_guard")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(guard, [1]);
+            pool.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn db_rejects_invalid_state_node_pair() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .expect("open migrated store");
+        let rejected = sqlx::query(
+            "INSERT INTO tasks (id, name, gpu_count, status) VALUES ($1, '训练', 4, 'RUNNING')",
+        )
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            rejected
+                .as_database_error()
+                .and_then(|err| err.code())
+                .as_deref(),
+            Some("23514"),
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stored_history_survives_reopening_schema() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .expect("open migrated store");
+        let id = Uuid::new_v4();
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (id, name, gpu_count, status, assigned_node_id)
+             VALUES ($1, '训练', 4, 'COMPLETED', 'node-a') RETURNING queue_seq",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .expect("reopen migrated store");
+        let row: (i64, String, Option<String>) =
+            sqlx::query_as("SELECT queue_seq, status, assigned_node_id FROM tasks WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (seq, "COMPLETED".into(), Some("node-a".into())));
+    })
+    .await;
+}
