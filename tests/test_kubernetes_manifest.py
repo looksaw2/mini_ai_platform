@@ -20,6 +20,14 @@ class KubernetesManifest(unittest.TestCase):
         self.assertEqual(template["metadata"]["labels"][label], task_id)
         self.assertNotIn("nodeName", template["spec"])
 
+    def test_gpu_request_fits_one_pod(self):
+        job = yaml.safe_load(Path("examples/kubernetes/gpu-job.yaml").read_text())
+        container, = job["spec"]["template"]["spec"]["containers"]
+        resources = container["resources"]
+        self.assertEqual(resources["limits"]["nvidia.com/gpu"], 2)
+        request = resources.get("requests", {}).get("nvidia.com/gpu", 2)
+        self.assertEqual(request, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

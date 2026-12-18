@@ -19,3 +19,6 @@ spec:
         - name: gpu-probe
           image: nvidia/cuda:12.4.1-base-ubuntu22.04
           command: ["nvidia-smi", "-L"]
+          resources:
+            limits:
+              nvidia.com/gpu: 2
