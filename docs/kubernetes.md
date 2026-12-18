@@ -46,3 +46,20 @@ Scheduler 比较同一节点可分配量与现有 Pod 请求，选择能容纳�
 3. 普通断线从最近已处理游标续接。收到 HTTP 410 或 WATCH 的过期错误事件时，重新 LIST 该集合、重建观察视图，再用新版本 WATCH。进程替换允许直接从持久绑定和新 LIST 开始。
 
 [Job 终态条件](https://kubernetes.io/docs/concepts/workloads/controllers/job/#terminal-job-conditions) · [API 的列表与 watch](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes)
+
+## D2.2.2 Pod Pending 怎样排查
+
+将观测整理为 `namespace`、`pod_name`、`pod_scheduled`、`node_name`、事件摘要和目标容器的 `waiting_reason`。在有权限的目标命名空间读取对象和事件：
+
+```sh
+kubectl -n "$K8S_NAMESPACE" describe pod "$K8S_POD"
+kubectl -n "$K8S_NAMESPACE" get pod "$K8S_POD" -o yaml
+```
+
+| Pod 观测 | 排查顺序 |
+|---|---|
+| `PodScheduled=False`，无 `spec.nodeName`，事件有 `FailedScheduling: Insufficient nvidia.com/gpu` | 查看每台候选节点的 GPU Allocatable、已请求量；检查节点选择器、污点和容忍度。集群总量足够仍可能没有一台节点满足请求。 |
+| 已有 `spec.nodeName`，容器 `waiting.reason=ImagePullBackOff` 或事件 `FailedMount` | 在已分配节点检查镜像引用、拉取凭据及卷绑定。若出现 sandbox 或设备错误，再检查节点运行时、kubelet 和插件事件。 |
+| 落点条件或事件缺失，二者相互矛盾 | 先重新读取 Pod 与 Job UID，核对观测时间并补齐条件和事件，然后决定下一步。 |
+
+离线执行 `python3 tests/test_kubernetes_manifest.py`，核对 Job、Pod 模板、任务标签、未固定节点和两卡资源声明。表中的 Pending、运行、失败、主动取消和 WATCH 恢复是文档走查场景。集群运行证据应另留目标对象条件、事件和实际设备分配结果。[Kubernetes GPU 调度](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/)
