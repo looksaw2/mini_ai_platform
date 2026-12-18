@@ -1,17 +1,17 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{State, rejection::BytesRejection},
+    extract::{Path, State, rejection::BytesRejection},
     http::StatusCode,
 };
 use serde::Serialize;
 use serde_json::Value;
 
-use super::error::ApiError;
+use super::error::{ApiError, ApiErrorCode};
 use crate::{
     domain::{
         cluster::{FIXED_NODES, max_node_capacity},
-        task::{Task, TaskStatus, validate_submit},
+        task::{EndDecision, FinishAction, Task, TaskId, TaskStatus, validate_submit},
     },
     store::PgStore,
 };
@@ -80,4 +80,53 @@ pub(super) async fn submit(
         StatusCode::CREATED,
         Json(SubmittedTask { task: task.into() }),
     ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EndOutcome {
+    Applied,
+    AlreadyApplied,
+}
+
+#[derive(Serialize)]
+pub(super) struct EndedTask {
+    outcome: EndOutcome,
+    task: TaskView,
+}
+
+pub(super) async fn complete(
+    State(store): State<PgStore>,
+    Path(id): Path<String>,
+) -> Result<Json<EndedTask>, ApiError> {
+    end(store, id, FinishAction::Complete).await
+}
+
+pub(super) async fn cancel(
+    State(store): State<PgStore>,
+    Path(id): Path<String>,
+) -> Result<Json<EndedTask>, ApiError> {
+    end(store, id, FinishAction::Cancel).await
+}
+
+async fn end(
+    store: PgStore,
+    id: String,
+    action: FinishAction,
+) -> Result<Json<EndedTask>, ApiError> {
+    let id: TaskId = id.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidTaskId,
+            "任务 ID 格式无效。",
+        )
+    })?;
+    let result = store.end(id, action).await?;
+    let task = TaskView::from(result.task);
+    let outcome = match result.decision {
+        EndDecision::Apply(_) => EndOutcome::Applied,
+        EndDecision::AlreadyApplied => EndOutcome::AlreadyApplied,
+        EndDecision::Conflict => return Err(ApiError::conflict(task)),
+    };
+    Ok(Json(EndedTask { outcome, task }))
 }

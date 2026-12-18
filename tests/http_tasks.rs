@@ -117,3 +117,81 @@ async fn submit_reports_input_errors_without_writes() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn end_reports_replay_and_conflict() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+        let submitted = client
+            .post(&url)
+            .json(&json!({"name":"训练","gpu_count":4}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let id = submitted["task"]["id"].as_str().unwrap();
+        for (action, outcome) in [("complete", "applied"), ("complete", "already_applied")] {
+            let response = client
+                .post(format!("{url}/{id}/{action}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.json::<Value>().await.unwrap();
+            assert_eq!(body["outcome"], outcome);
+            assert_eq!(body["task"]["status"], "COMPLETED");
+            assert_eq!(body["task"]["current_node"], Value::Null);
+        }
+        let response = client
+            .post(format!("{url}/{id}/cancel"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(body["error"]["code"], "TASK_STATE_CONFLICT");
+        assert_eq!(body["error"]["task"]["id"], id);
+        assert_eq!(body["error"]["task"]["status"], "COMPLETED");
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn end_rejects_missing_id() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+        let unknown = uuid::Uuid::new_v4().to_string();
+        for action in ["complete", "cancel"] {
+            for (id, status, code) in [
+                ("broken", StatusCode::BAD_REQUEST, "INVALID_TASK_ID"),
+                (unknown.as_str(), StatusCode::NOT_FOUND, "TASK_NOT_FOUND"),
+            ] {
+                let response = client
+                    .post(format!("{url}/{id}/{action}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                let body = response.json::<Value>().await.unwrap();
+                assert_eq!(body["error"]["code"], code);
+                assert_eq!(
+                    body["error"].as_object().unwrap().get("task"),
+                    Some(&Value::Null)
+                );
+            }
+        }
+        server.abort();
+    })
+    .await;
+}

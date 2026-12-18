@@ -12,6 +12,9 @@ use crate::{domain::task::InputError, store::StoreError};
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum ApiErrorCode {
     InvalidJson,
+    InvalidTaskId,
+    TaskNotFound,
+    TaskStateConflict,
     InvalidName,
     InvalidGpuCount,
     GpuRequestExceedsNode,
@@ -48,6 +51,16 @@ impl ApiError {
         }
     }
 
+    pub fn conflict(task: TaskView) -> Self {
+        let mut error = Self::new(
+            StatusCode::CONFLICT,
+            ApiErrorCode::TaskStateConflict,
+            "当前任务状态不允许此操作。",
+        );
+        error.body.task = Some(task);
+        error
+    }
+
     pub fn invalid_json() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
@@ -75,8 +88,22 @@ impl From<InputError> for ApiError {
 
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
+        if matches!(error, StoreError::NotFound) {
+            return Self::new(
+                StatusCode::NOT_FOUND,
+                ApiErrorCode::TaskNotFound,
+                "未找到该任务。",
+            );
+        }
+        if matches!(error, StoreError::Commit(_)) {
+            return Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiErrorCode::ServiceUnavailable,
+                "未能确认数据库是否已提交。请刷新核对任务状态。",
+            );
+        }
         let unavailable = match &error {
-            StoreError::Database(db) | StoreError::Commit(db) => match db {
+            StoreError::Database(db) => match db {
                 sqlx::Error::Io(_)
                 | sqlx::Error::Tls(_)
                 | sqlx::Error::PoolTimedOut
