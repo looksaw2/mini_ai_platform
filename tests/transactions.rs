@@ -256,3 +256,96 @@ async fn release_starts_all_fitting_jobs() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn replay_keeps_replacement_allocation() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool.clone());
+        store
+            .submit(validate_submit("节点 A", 4, 4).unwrap())
+            .await
+            .unwrap();
+        let original = store
+            .submit(validate_submit("节点 B", 2, 4).unwrap())
+            .await
+            .unwrap();
+        let queued = store
+            .submit(validate_submit("候补", 2, 4).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+
+        let applied = store.end(original.id, FinishAction::Cancel).await.unwrap();
+        assert_eq!(applied.decision, EndDecision::Apply(TaskStatus::Canceled));
+        assert_eq!(applied.task.assigned_node_id, Some(NodeId::B));
+
+        sqlx::raw_sql(
+            "CREATE FUNCTION forbid_task_update() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'task updates forbidden during replay'; END;
+             $$ LANGUAGE plpgsql;
+             CREATE TRIGGER forbid_task_update BEFORE UPDATE ON tasks
+             FOR EACH ROW EXECUTE FUNCTION forbid_task_update();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let replay = store.end(original.id, FinishAction::Cancel).await.unwrap();
+        assert_eq!(replay.decision, EndDecision::AlreadyApplied);
+        assert_eq!(replay.task, applied.task);
+        let conflict = store
+            .end(original.id, FinishAction::Complete)
+            .await
+            .unwrap();
+        assert_eq!(conflict.decision, EndDecision::Conflict);
+        assert_eq!(conflict.task, applied.task);
+        assert_eq!(
+            row(&pool, queued.id).await,
+            ("RUNNING".into(), Some("node-b".into()))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancel_queued_does_not_release() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool.clone());
+        let a = store
+            .submit(validate_submit("节点 A", 4, 4).unwrap())
+            .await
+            .unwrap();
+        let b = store
+            .submit(validate_submit("节点 B", 2, 4).unwrap())
+            .await
+            .unwrap();
+        let queued = store
+            .submit(validate_submit("候补一", 1, 4).unwrap())
+            .await
+            .unwrap();
+        let other = store
+            .submit(validate_submit("候补二", 1, 4).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+        let canceled = store.end(queued.id, FinishAction::Cancel).await.unwrap();
+        assert_eq!(canceled.decision, EndDecision::Apply(TaskStatus::Canceled));
+        assert_eq!(canceled.task.assigned_node_id, None);
+        assert_eq!(
+            row(&pool, a.id).await,
+            ("RUNNING".into(), Some("node-a".into()))
+        );
+        assert_eq!(
+            row(&pool, b.id).await,
+            ("RUNNING".into(), Some("node-b".into()))
+        );
+        assert_eq!(row(&pool, other.id).await, ("QUEUED".into(), None));
+    })
+    .await;
+}
