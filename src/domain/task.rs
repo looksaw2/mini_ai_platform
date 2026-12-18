@@ -50,6 +50,7 @@ mod tests {
 pub enum InputError {
     InvalidName,
     InvalidGpuCount,
+    GpuRequestExceedsNode,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,5 +104,56 @@ mod field_tests {
                 Err(InputError::InvalidGpuCount)
             );
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValidatedSubmit {
+    pub name: String,
+    pub gpu_count: u16,
+}
+
+pub fn validate_submit(
+    name: &str,
+    gpu_count: i64,
+    max_node_capacity: u16,
+) -> Result<ValidatedSubmit, InputError> {
+    let checked = validate_fields(name, gpu_count)?;
+    if checked.gpu_count > i64::from(max_node_capacity) {
+        return Err(InputError::GpuRequestExceedsNode);
+    }
+    Ok(ValidatedSubmit {
+        name: checked.name,
+        gpu_count: checked.gpu_count as u16,
+    })
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::*;
+
+    #[test]
+    fn validate_single_node_limit_accepts_exact_capacity() {
+        assert_eq!(
+            validate_submit(" 任务 ", 4, 4),
+            Ok(ValidatedSubmit {
+                name: "任务".into(),
+                gpu_count: 4
+            })
+        );
+    }
+
+    #[test]
+    fn validate_single_node_limit_rejects_large_requests() {
+        for count in [5, 6, 65_540, i64::MAX] {
+            assert_eq!(
+                validate_submit("任务", count, 4),
+                Err(InputError::GpuRequestExceedsNode)
+            );
+        }
+        assert_eq!(
+            validate_submit("任务", 3, 2),
+            Err(InputError::GpuRequestExceedsNode)
+        );
     }
 }
