@@ -45,3 +45,63 @@ mod tests {
         assert!("not-a-task-id".parse::<TaskId>().is_err());
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputError {
+    InvalidName,
+    InvalidGpuCount,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedSubmitFields {
+    pub name: String,
+    pub gpu_count: i64,
+}
+
+pub fn validate_fields(name: &str, gpu_count: i64) -> Result<CheckedSubmitFields, InputError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(InputError::InvalidName);
+    }
+    if gpu_count <= 0 {
+        return Err(InputError::InvalidGpuCount);
+    }
+    Ok(CheckedSubmitFields {
+        name: name.into(),
+        gpu_count,
+    })
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    #[test]
+    fn validate_submit_fields_normalizes_name() {
+        assert_eq!(
+            validate_fields("  训练模型  ", 4),
+            Ok(CheckedSubmitFields {
+                name: "训练模型".into(),
+                gpu_count: 4
+            })
+        );
+    }
+
+    #[test]
+    fn validate_submit_fields_checks_name_before_count() {
+        assert_eq!(
+            validate_fields(" \u{3000}", 0),
+            Err(InputError::InvalidName)
+        );
+    }
+
+    #[test]
+    fn validate_submit_fields_rejects_nonpositive_count() {
+        for count in [0, -1, i64::MIN] {
+            assert_eq!(
+                validate_fields("任务", count),
+                Err(InputError::InvalidGpuCount)
+            );
+        }
+    }
+}
