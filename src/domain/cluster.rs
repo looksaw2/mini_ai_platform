@@ -1,5 +1,7 @@
 use std::{fmt, str::FromStr};
 
+use super::task::{InvariantError, Task};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NodeId {
     A,
@@ -72,5 +74,132 @@ mod tests {
         assert_eq!(max_node_capacity(&FIXED_NODES), 4);
         assert_eq!("node-b".parse(), Ok(NodeId::B));
         assert!("node-c".parse::<NodeId>().is_err());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeCapacity {
+    pub id: NodeId,
+    pub total: u16,
+    pub allocated: u16,
+    pub free: u16,
+}
+
+pub fn node_capacities(
+    nodes: &[NodeSpec],
+    tasks: &[Task],
+) -> Result<Vec<NodeCapacity>, InvariantError> {
+    let mut capacities: Vec<_> = nodes
+        .iter()
+        .map(|node| NodeCapacity {
+            id: node.id,
+            total: node.capacity,
+            allocated: 0,
+            free: node.capacity,
+        })
+        .collect();
+    capacities.sort_unstable_by_key(|node| node.id);
+    for task in tasks {
+        task.validate_assignment()?;
+        let Some(allocation) = task.active_allocation() else {
+            continue;
+        };
+        let node = capacities
+            .iter_mut()
+            .find(|node| node.id == allocation.node_id)
+            .ok_or(InvariantError::UnknownNode(allocation.node_id))?;
+        node.free = node
+            .free
+            .checked_sub(allocation.gpu_count)
+            .ok_or(InvariantError::CapacityExceeded(node.id))?;
+        node.allocated = node.total - node.free;
+    }
+    Ok(capacities)
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use crate::domain::task::{TaskId, TaskStatus};
+
+    fn task(status: TaskStatus, node: Option<NodeId>, gpu_count: u16) -> Task {
+        Task {
+            id: TaskId::new(),
+            name: "任务".into(),
+            gpu_count,
+            queue_seq: 1,
+            status,
+            assigned_node_id: node,
+        }
+    }
+
+    #[test]
+    fn resource_view_counts_only_running() {
+        use TaskStatus::{Canceled, Completed, Queued, Running};
+        let tasks = [
+            task(Running, Some(NodeId::A), 1),
+            task(Completed, Some(NodeId::A), 3),
+            task(Canceled, Some(NodeId::B), 2),
+            task(Queued, None, 2),
+        ];
+        assert_eq!(
+            node_capacities(&FIXED_NODES, &tasks),
+            Ok(vec![
+                NodeCapacity {
+                    id: NodeId::A,
+                    total: 4,
+                    allocated: 1,
+                    free: 3
+                },
+                NodeCapacity {
+                    id: NodeId::B,
+                    total: 2,
+                    allocated: 0,
+                    free: 2
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn resource_view_empty() {
+        assert_eq!(
+            node_capacities(&FIXED_NODES, &[]),
+            Ok(vec![
+                NodeCapacity {
+                    id: NodeId::A,
+                    total: 4,
+                    allocated: 0,
+                    free: 4
+                },
+                NodeCapacity {
+                    id: NodeId::B,
+                    total: 2,
+                    allocated: 0,
+                    free: 2
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn invalid_allocation_fails_on_total_overflow() {
+        let tasks = [
+            task(TaskStatus::Running, Some(NodeId::A), 3),
+            task(TaskStatus::Running, Some(NodeId::A), 2),
+        ];
+        assert_eq!(
+            node_capacities(&FIXED_NODES, &tasks),
+            Err(InvariantError::CapacityExceeded(NodeId::A))
+        );
+    }
+
+    #[test]
+    fn resource_view_rejects_unknown_node() {
+        let tasks = [task(TaskStatus::Running, Some(NodeId::B), 1)];
+        assert_eq!(
+            node_capacities(&FIXED_NODES[..1], &tasks),
+            Err(InvariantError::UnknownNode(NodeId::B))
+        );
     }
 }

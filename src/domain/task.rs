@@ -259,6 +259,8 @@ pub struct ActiveAllocation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvariantError {
     InvalidTaskNode,
+    UnknownNode(NodeId),
+    CapacityExceeded(NodeId),
 }
 
 impl Task {
