@@ -1,6 +1,8 @@
 mod mutations;
+mod overview;
 
 pub use mutations::{EndResult, PgStore};
+pub use overview::Snapshot;
 
 use sqlx::{
     PgPool,

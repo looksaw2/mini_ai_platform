@@ -349,3 +349,63 @@ async fn cancel_queued_does_not_release() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn snapshot_reports_history_and_idle_node() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool);
+        let finished = store
+            .submit(validate_submit("原任务", 4, 4).unwrap())
+            .await
+            .unwrap();
+        let current = store
+            .submit(validate_submit("候补", 3, 4).unwrap())
+            .await
+            .unwrap();
+        store
+            .end(finished.id, FinishAction::Complete)
+            .await
+            .unwrap();
+
+        let snapshot = store.snapshot().await.unwrap();
+        let nodes: Vec<_> = snapshot
+            .nodes
+            .iter()
+            .map(|node| (node.id, node.total, node.allocated, node.free))
+            .collect();
+        assert_eq!(nodes, [(NodeId::A, 4, 3, 1), (NodeId::B, 2, 0, 2)]);
+        assert_eq!(snapshot.tasks[0].id, finished.id);
+        assert_eq!(snapshot.tasks[0].status, TaskStatus::Completed);
+        assert_eq!(snapshot.tasks[0].assigned_node_id, Some(NodeId::A));
+        assert_eq!(snapshot.tasks[0].current_node(), None);
+        assert_eq!(snapshot.tasks[1].id, current.id);
+        assert_eq!(snapshot.tasks[1].current_node(), Some(NodeId::A));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn snapshot_rejects_overallocated_node() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .unwrap();
+        for name in ["one", "two"] {
+            sqlx::query(
+                "INSERT INTO tasks (id, name, gpu_count, status, assigned_node_id)
+                 VALUES ($1, $2, 3, 'RUNNING', 'node-a')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let result = PgStore::new(pool).snapshot().await;
+        assert!(matches!(result, Err(store::StoreError::Invariant)));
+    })
+    .await;
+}

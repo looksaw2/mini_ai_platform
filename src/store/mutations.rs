@@ -111,8 +111,8 @@ pub(super) fn status_name(status: TaskStatus) -> &'static str {
     }
 }
 
-#[derive(FromRow)]
-struct TaskRow {
+#[derive(FromRow, serde::Deserialize)]
+pub(super) struct TaskRow {
     id: Uuid,
     name: String,
     gpu_count: i16,
