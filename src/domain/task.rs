@@ -157,3 +157,59 @@ mod submit_tests {
         );
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Completed,
+    Canceled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishAction {
+    Complete,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndDecision {
+    Apply(TaskStatus),
+    AlreadyApplied,
+    Conflict,
+}
+
+pub fn decide_end(status: TaskStatus, action: FinishAction) -> EndDecision {
+    match (status, action) {
+        (TaskStatus::Queued, FinishAction::Complete) => EndDecision::Conflict,
+        (TaskStatus::Queued | TaskStatus::Running, FinishAction::Cancel) => {
+            EndDecision::Apply(TaskStatus::Canceled)
+        }
+        (TaskStatus::Running, FinishAction::Complete) => EndDecision::Apply(TaskStatus::Completed),
+        (TaskStatus::Completed | TaskStatus::Canceled, _) => EndDecision::Conflict,
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn task_transition_matrix() {
+        use EndDecision::{Apply, Conflict};
+        use FinishAction::{Cancel, Complete};
+        use TaskStatus::{Canceled, Completed, Queued, Running};
+        for (status, action, expected) in [
+            (Queued, Complete, Conflict),
+            (Queued, Cancel, Apply(Canceled)),
+            (Running, Complete, Apply(Completed)),
+            (Running, Cancel, Apply(Canceled)),
+        ] {
+            assert_eq!(
+                decide_end(status, action),
+                expected,
+                "{status:?}/{action:?}"
+            );
+        }
+    }
+}
