@@ -2,6 +2,8 @@ use std::{fmt, str::FromStr};
 
 use uuid::Uuid;
 
+use super::cluster::NodeId;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TaskId(Uuid);
 
@@ -234,5 +236,112 @@ fn finished_task_decision_matrix() {
             expected,
             "{status:?}/{action:?}"
         );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub id: TaskId,
+    pub name: String,
+    pub gpu_count: u16,
+    pub queue_seq: i64,
+    pub status: TaskStatus,
+    pub assigned_node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveAllocation {
+    pub task_id: TaskId,
+    pub node_id: NodeId,
+    pub gpu_count: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvariantError {
+    InvalidTaskNode,
+}
+
+impl Task {
+    pub fn validate_assignment(&self) -> Result<(), InvariantError> {
+        match (self.status, self.assigned_node_id) {
+            (TaskStatus::Running | TaskStatus::Completed, None) | (TaskStatus::Queued, Some(_)) => {
+                Err(InvariantError::InvalidTaskNode)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn current_node(&self) -> Option<NodeId> {
+        if self.status == TaskStatus::Running {
+            self.assigned_node_id
+        } else {
+            None
+        }
+    }
+
+    pub fn active_allocation(&self) -> Option<ActiveAllocation> {
+        self.current_node().map(|node_id| ActiveAllocation {
+            task_id: self.id,
+            node_id,
+            gpu_count: self.gpu_count,
+        })
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    fn task(status: TaskStatus, assigned_node_id: Option<NodeId>) -> Task {
+        Task {
+            id: TaskId::new(),
+            name: "训练".into(),
+            gpu_count: 4,
+            queue_seq: 1,
+            status,
+            assigned_node_id,
+        }
+    }
+
+    #[test]
+    fn running_has_one_full_allocation() {
+        let mut task = task(TaskStatus::Running, Some(NodeId::A));
+        assert_eq!(task.validate_assignment(), Ok(()));
+        assert_eq!(
+            task.active_allocation(),
+            Some(ActiveAllocation {
+                task_id: task.id,
+                node_id: NodeId::A,
+                gpu_count: 4
+            })
+        );
+        task.status = TaskStatus::Completed;
+        assert_eq!(task.validate_assignment(), Ok(()));
+        assert_eq!(task.current_node(), None);
+        assert_eq!(task.active_allocation(), None);
+        assert_eq!(task.assigned_node_id, Some(NodeId::A));
+    }
+
+    #[test]
+    fn invalid_allocation_fails_for_status_node_mismatch() {
+        for (status, node) in [
+            (TaskStatus::Running, None),
+            (TaskStatus::Completed, None),
+            (TaskStatus::Queued, Some(NodeId::A)),
+        ] {
+            assert_eq!(
+                task(status, node).validate_assignment(),
+                Err(InvariantError::InvalidTaskNode)
+            );
+        }
+    }
+
+    #[test]
+    fn canceled_never_projects_an_active_allocation() {
+        for node in [None, Some(NodeId::B)] {
+            let task = task(TaskStatus::Canceled, node);
+            assert_eq!(task.validate_assignment(), Ok(()));
+            assert_eq!(task.active_allocation(), None);
+        }
     }
 }
