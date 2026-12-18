@@ -1,3 +1,35 @@
-fn main() {
-    println!("Hello, world!");
+use mini_ai_platform::{config::AppConfig, http, store};
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    if let Err(message) = run().await {
+        eprintln!("{message}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+async fn run() -> Result<(), String> {
+    let config = AppConfig::from_env().map_err(|error| error.to_string())?;
+    let database = config
+        .database_options()
+        .map_err(|error| error.to_string())?;
+    let pool = store::connect(database, &config.db_schema)
+        .await
+        .map_err(|error| match error {
+            store::StoreError::InvalidSchema => "DB_SCHEMA: target schema is unavailable",
+            store::StoreError::Migration(_) => "DB_SCHEMA: migrations failed",
+            _ => "DATABASE_URL or DB_SCHEMA: database startup failed",
+        })?;
+    let listener = TcpListener::bind(config.bind_addr)
+        .await
+        .map_err(|_| "BIND_ADDR: cannot bind configured address")?;
+    let address = listener
+        .local_addr()
+        .map_err(|_| "BIND_ADDR: cannot read bound address")?;
+    println!("LISTENING {address}");
+    axum::serve(listener, http::router(pool))
+        .await
+        .map_err(|_| "HTTP service stopped unexpectedly".into())
 }

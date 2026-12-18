@@ -5,9 +5,9 @@ pub use mutations::{EndResult, PgStore};
 pub use overview::Snapshot;
 
 use sqlx::{
-    PgPool,
+    Connection, PgPool,
     migrate::{MigrateError, Migrator},
-    postgres::{PgConnectOptions, PgPoolOptions},
+    postgres::{PgConnectOptions, PgConnection, PgPoolOptions},
 };
 
 static MIGRATOR: Migrator = sqlx::migrate!();
@@ -41,6 +41,21 @@ pub fn valid_schema_name(schema: &str) -> bool {
 
 pub async fn connect(database: PgConnectOptions, schema: &str) -> Result<PgPool, StoreError> {
     if !valid_schema_name(schema) {
+        return Err(StoreError::InvalidSchema);
+    }
+
+    let mut probe = PgConnection::connect_with(&database).await?;
+    let available: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_namespace
+            WHERE nspname = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')
+        )",
+    )
+    .bind(schema)
+    .fetch_one(&mut probe)
+    .await?;
+    probe.close().await?;
+    if !available {
         return Err(StoreError::InvalidSchema);
     }
 
