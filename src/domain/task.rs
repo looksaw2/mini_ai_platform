@@ -186,7 +186,10 @@ pub fn decide_end(status: TaskStatus, action: FinishAction) -> EndDecision {
             EndDecision::Apply(TaskStatus::Canceled)
         }
         (TaskStatus::Running, FinishAction::Complete) => EndDecision::Apply(TaskStatus::Completed),
-        (TaskStatus::Completed | TaskStatus::Canceled, _) => EndDecision::Conflict,
+        (TaskStatus::Completed, FinishAction::Complete)
+        | (TaskStatus::Canceled, FinishAction::Cancel) => EndDecision::AlreadyApplied,
+        (TaskStatus::Completed, FinishAction::Cancel)
+        | (TaskStatus::Canceled, FinishAction::Complete) => EndDecision::Conflict,
     }
 }
 
@@ -211,5 +214,25 @@ mod lifecycle_tests {
                 "{status:?}/{action:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn finished_task_decision_matrix() {
+    use EndDecision::{AlreadyApplied, Conflict};
+    use FinishAction::{Cancel, Complete};
+    use TaskStatus::{Canceled, Completed};
+    for (status, action, expected) in [
+        (Completed, Complete, AlreadyApplied),
+        (Completed, Cancel, Conflict),
+        (Canceled, Complete, Conflict),
+        (Canceled, Cancel, AlreadyApplied),
+    ] {
+        assert_eq!(
+            decide_end(status, action),
+            expected,
+            "{status:?}/{action:?}"
+        );
     }
 }
