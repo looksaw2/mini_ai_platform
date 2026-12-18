@@ -1,0 +1,19 @@
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+import { readWebDevConfig } from "./runtime-config";
+
+export default defineConfig(({ command, isPreview }) => {
+  const base = { plugins: [react()], envDir: false as const, envPrefix: [] };
+  if (command === "build" || isPreview) return base;
+
+  const { host, port, apiTarget } = readWebDevConfig(process.env);
+  return {
+    ...base,
+    server: {
+      host,
+      port,
+      strictPort: true,
+      proxy: { "/api": { target: apiTarget.href, changeOrigin: true } },
+    },
+  };
+});
