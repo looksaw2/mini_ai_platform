@@ -120,3 +120,88 @@ async fn t12a_backend_rejects_missing_schema() {
     })
     .await;
 }
+
+#[path = "support/process.rs"]
+mod process;
+
+#[tokio::test]
+async fn t12b_two_processes_share_state() {
+    with_database(|url, schema| async move {
+        let mut a = process::ApiProcess::launch(&url, &schema).await;
+        let client = reqwest::Client::new();
+        let mut submitted = Vec::new();
+        for count in [4, 2, 1] {
+            let response = client
+                .post(format!("{}/tasks", a.base_url))
+                .json(&serde_json::json!({"name":"handoff", "gpu_count":count}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+            submitted.push(response.json::<serde_json::Value>().await.unwrap()["task"].clone());
+        }
+        let original = submitted[0]["id"].as_str().unwrap();
+        let original_b = submitted[1]["id"].as_str().unwrap();
+        let waiting = submitted[2]["id"].as_str().unwrap();
+        assert_eq!(submitted[2]["status"], "QUEUED");
+
+        let mut b = process::ApiProcess::launch(&url, &schema).await;
+        assert_ne!(a.child.id(), b.child.id());
+        assert_ne!(a.base_url, b.base_url);
+        eprintln!(
+            "T12b A={:?} {} B={:?} {}",
+            a.child.id(),
+            a.base_url,
+            b.child.id(),
+            b.base_url
+        );
+
+        let before = overview(&client, &b.base_url).await;
+        assert_eq!(before["tasks"], serde_json::json!(submitted));
+        let complete = client
+            .post(format!("{}/tasks/{original}/complete", b.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(complete.status(), reqwest::StatusCode::OK);
+        let after_a = overview(&client, &a.base_url).await;
+        assert_eq!(after_a, overview(&client, &b.base_url).await);
+        assert_eq!(after_a["tasks"][0]["status"], "COMPLETED");
+        assert_eq!(after_a["tasks"][2]["id"], waiting);
+        assert_eq!(after_a["tasks"][2]["status"], "RUNNING");
+        assert_eq!(after_a["tasks"][2]["current_node"], "node-a");
+
+        a.child.kill().await.unwrap();
+        let cancel = client
+            .post(format!("{}/tasks/{original_b}/cancel", b.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel.status(), reqwest::StatusCode::OK);
+        let final_view = overview(&client, &b.base_url).await;
+        assert_eq!(final_view["tasks"][1]["status"], "CANCELED");
+        assert_eq!(final_view["tasks"][2], after_a["tasks"][2]);
+        assert_eq!(
+            final_view["nodes"],
+            serde_json::json!([
+                {"name":"node-a","total":4,"allocated":1,"free":3},
+                {"name":"node-b","total":2,"allocated":0,"free":2}
+            ])
+        );
+        b.child.kill().await.unwrap();
+    })
+    .await;
+}
+
+async fn overview(client: &reqwest::Client, base_url: &str) -> serde_json::Value {
+    client
+        .get(format!("{base_url}/overview"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
