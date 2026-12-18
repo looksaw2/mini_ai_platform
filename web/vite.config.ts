@@ -3,7 +3,7 @@ import { defineConfig } from "vite";
 import { readWebDevConfig } from "./runtime-config.ts";
 
 export default defineConfig(({ command, isPreview }) => {
-  const base = { plugins: [react()], envDir: false as const, envPrefix: [] };
+  const base = { plugins: [react()], envDir: false as const, envPrefix: [], cacheDir: ".vite-cache" };
   if (command === "build" || isPreview) return base;
 
   const { host, port, apiTarget } = readWebDevConfig(process.env);
