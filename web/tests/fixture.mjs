@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
@@ -41,19 +44,42 @@ export function launchVite(args, env, cwd = webDirectory) {
   return { child, exit, stop, log: () => log };
 }
 
-export async function startProxy(target, cwd = webDirectory) {
+export async function copyProject() {
+  const root = await mkdtemp(join(tmpdir(), "mini-ai-web-test-"));
+  const remove = () => rm(root, { recursive: true, force: true });
+  try {
+    for (const name of ["vite.config.ts", "runtime-config.ts", "index.html", "src", "package.json"]) {
+      await cp(join(webDirectory, name), join(root, name), { recursive: true });
+    }
+    await symlink(join(webDirectory, "node_modules"), join(root, "node_modules"), "dir");
+    return { root, remove };
+  } catch (error) {
+    await remove();
+    throw error;
+  }
+}
+
+export async function startProxy(target) {
   const host = "127.0.0.1";
   const reservation = await reservePort(host);
   const port = reservation.port;
   const url = `http://${host}:${port}`;
   await reservation.release();
-  const vite = launchVite([], { WEB_HOST: host, WEB_PORT: String(port), API_TARGET: target }, cwd);
+  const project = await copyProject();
+  const vite = launchVite([], { WEB_HOST: host, WEB_PORT: String(port), API_TARGET: target }, project.root);
+  async function stop() {
+    try {
+      return await vite.stop();
+    } finally {
+      await project.remove();
+    }
+  }
   try {
     for (let attempt = 0; attempt < 100; attempt++) {
       if (vite.child.exitCode !== null) throw new Error(vite.log());
       try {
         const response = await fetch(url, { signal: AbortSignal.timeout(250) });
-        if (response.ok) return { ...vite, url };
+        if (response.ok) return { ...vite, url, stop };
       } catch {
         // Retry while Vite is still starting.
       }
@@ -61,7 +87,7 @@ export async function startProxy(target, cwd = webDirectory) {
     }
     throw new Error(`Vite did not start: ${vite.log()}`);
   } catch (error) {
-    await vite.stop();
+    await stop();
     throw error;
   }
 }

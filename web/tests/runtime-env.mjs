@@ -1,17 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, cp, writeFile, symlink, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { apiTarget, launchVite, reservePort, startProxy, webDirectory } from "./fixture.mjs";
+import { apiTarget, copyProject, launchVite, reservePort, startProxy } from "./fixture.mjs";
 
 async function projectCopy(t) {
-  const root = await mkdtemp(join(tmpdir(), "mini-ai-web-test-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["vite.config.ts", "runtime-config.ts", "index.html", "src", "package.json"]) {
-    await cp(join(webDirectory, name), join(root, name), { recursive: true });
-  }
-  await symlink(join(webDirectory, "node_modules"), join(root, "node_modules"), "dir");
+  const { root, remove } = await copyProject();
+  t.after(remove);
   return root;
 }
 
