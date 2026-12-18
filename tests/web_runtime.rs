@@ -39,3 +39,29 @@ async fn t12a_web_runtime_configuration() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn browser_drives_real_scheduler() {
+    with_database(|url, schema| async move {
+        let mut api = ApiProcess::launch(&url, &schema).await;
+        let output = timeout(
+            Duration::from_secs(90),
+            Command::new("npm")
+                .args(["--prefix", "web", "run", "test:e2e"])
+                .kill_on_drop(true)
+                .env("E2E_API_BASE_URL", &api.base_url)
+                .output(),
+        )
+        .await
+        .expect("Browser test timeout")
+        .expect("run browser test");
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        api.child.kill().await.unwrap();
+    })
+    .await;
+}
