@@ -1,0 +1,16 @@
+import type { NodeView } from "../api-types";
+
+export function NodeUsage({ nodes }: { nodes: NodeView[] }) {
+  return (
+    <ul className="nodes">
+      {nodes.map((node) => (
+        <li className="node" key={node.name}>
+          <div className="node-heading"><h3>{node.name}</h3><span>{node.total} GPU</span></div>
+          <div className="node-count"><strong>{node.allocated}</strong> <span>/ {node.total} 已分配</span></div>
+          <meter min={0} max={node.total} value={node.allocated} aria-label={`${node.name} GPU 占用`} />
+          <p>空闲 {node.free} 卡</p>
+        </li>
+      ))}
+    </ul>
+  );
+}

@@ -1,0 +1,65 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import App from "./App";
+import type { Overview, TaskView } from "./api-types";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const original: TaskView = { id: "1", name: "训练甲", gpu_count: 4, status: "RUNNING", current_node: "node-a" };
+const completed = { ...original, status: "COMPLETED", current_node: null } as const;
+
+function overview(...tasks: TaskView[]): Overview {
+  return {
+    tasks,
+    nodes: [{ name: "node-a", total: 4, allocated: tasks.some((task) => task.status === "RUNNING") ? 4 : 0, free: tasks.some((task) => task.status === "RUNNING") ? 0 : 4 }],
+  };
+}
+
+it("refreshes after a real conflict response and removes stale action buttons", async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json(overview(original)))
+    .mockResolvedValueOnce(Response.json({ error: {
+      code: "TASK_STATE_CONFLICT", message: "状态已变化", task: completed,
+    } }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json(overview(completed)));
+  vi.stubGlobal("fetch", fetch);
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "取消 训练甲" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("已完成");
+  expect(await screen.findByText("已完成")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "取消 训练甲" })).toBeNull();
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual([
+    "/api/v1/overview", "/api/v1/tasks/1/cancel", "/api/v1/overview",
+  ]);
+});
+
+it("keeps the last snapshot after a failed refresh then clears the notice", async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json(overview(original)))
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce(Response.json(overview(completed)));
+  vi.stubGlobal("fetch", fetch);
+  render(<App />);
+  await screen.findByText("训练甲");
+  fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("未刷新");
+  expect(screen.getByText("运行中")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+  await screen.findByText("已完成");
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+});
+
+it("does not resend a failed write or refresh automatically", async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json(overview(original)))
+    .mockRejectedValueOnce(new Error("connection dropped"));
+  vi.stubGlobal("fetch", fetch);
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "完成 训练甲" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("手动刷新");
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
