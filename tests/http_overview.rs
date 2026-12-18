@@ -109,10 +109,13 @@ async fn overview_reads_consistent_snapshot_during_writes() {
         let pool = store::connect(url.parse().unwrap(), &schema).await.unwrap();
         let (url, server) = start(pool).await;
         let client = reqwest::Client::new();
+        let (first_running, ready) = tokio::sync::oneshot::channel();
+        let (first_read, read_done) = tokio::sync::oneshot::channel();
         let writer = tokio::spawn({
             let client = client.clone();
             let url = url.clone();
             async move {
+                let mut rendezvous = Some((first_running, read_done));
                 for index in 0..24 {
                     let submitted: Value = client
                         .post(format!("{url}/tasks"))
@@ -125,6 +128,10 @@ async fn overview_reads_consistent_snapshot_during_writes() {
                         .json()
                         .await
                         .unwrap();
+                    if let Some((started, observed)) = rendezvous.take() {
+                        started.send(()).unwrap();
+                        observed.await.unwrap();
+                    }
                     let id = submitted["task"]["id"].as_str().unwrap();
                     client
                         .post(format!("{url}/tasks/{id}/complete"))
@@ -137,6 +144,11 @@ async fn overview_reads_consistent_snapshot_during_writes() {
             }
         });
 
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut release = Some(first_read);
         let mut active_during_read = false;
         for _ in 0..64 {
             let snapshot: Value = client
@@ -163,6 +175,9 @@ async fn overview_reads_consistent_snapshot_during_writes() {
                 }
             }
             active_during_read |= running != [0, 0];
+            if let Some(release) = release.take() {
+                release.send(()).unwrap();
+            }
             for (index, capacity) in [4, 2].into_iter().enumerate() {
                 assert!(running[index] <= capacity);
                 assert_eq!(snapshot["nodes"][index]["allocated"], running[index]);
