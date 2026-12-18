@@ -27,3 +27,22 @@ Scheduler 比较同一节点可分配量与现有 Pod 请求，选择能容纳�
 | 结束与对账 | 人工完成或取消，PostgreSQL 记终态 | 真实完成依据 Job；平台发起取消、观察 Pod 停止并写终态 |
 
 模拟 Best Fit 及固定 4/2 库存留在模拟策略。真实模式沿用平台的受理与展示接口时，应以集群观察为设备事实。收到 Job 删除回包后继续确认受控 Pod 的状态，资源是否可重新使用以 kubelet 和集群观测为准。[Job 控制器与清理](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
+
+## D2.2.1 怎样同步结果并确认取消
+
+| 证据 | 平台显示或动作 |
+|---|---|
+| 已记录 Job UID，目标容器尚未运行 | 保持等待，可显示 Pending 诊断 |
+| 同一 UID 所属 Pod 的目标容器有 `state.running` | 更新为运行；Job 的 `active` 计数只作辅助 |
+| Job 有 `Complete=True` | 保存成功终态；后续删除对象仍可复查 |
+| Job 有 `Failed=True` | 保存集群失败和条件原因；真实模式扩展失败状态 |
+| 平台已持久化取消意图，使用原 Job UID 发起删除，观测确认 Job 和所属 Pod 已停止 | 保存主动取消终态 |
+| 单纯查不到 Job、同名 UID 已变化或删除等待超时 | 保留待核对，检查绑定 UID、所属 Pod、事件和已保存终态 |
+
+取消先在共享数据库登记意图，再以 UID 前置条件请求 Job 前台级联删除。若取消期间读到同 UID 的已确定完成或失败，保存可证实的集群结果；缺少停止证据就继续核对。写终态时按平台任务和 Job UID 条件更新，覆盖已确认终态前需要对账。
+
+1. 分别 LIST Jobs 和 Pods，保存每个集合响应的 `metadata.resourceVersion`。Pod 按控制者 UID 归属，Job 名称和任务标签用于辅助定位。
+2. 从各自的集合版本 WATCH。先处理匹配对象、持久化已确认终态，再移动该集合游标。无关事件只移动游标。资源版本作为不透明字符串使用。
+3. 普通断线从最近已处理游标续接。收到 HTTP 410 或 WATCH 的过期错误事件时，重新 LIST 该集合、重建观察视图，再用新版本 WATCH。进程替换允许直接从持久绑定和新 LIST 开始。
+
+[Job 终态条件](https://kubernetes.io/docs/concepts/workloads/controllers/job/#terminal-job-conditions) · [API 的列表与 watch](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes)
