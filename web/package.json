@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "vitest"
+    "test": "vitest",
+    "test:runtime-env": "node --test tests/runtime-env.mjs"
   },
   "dependencies": {
     "react": "^19.3.1",

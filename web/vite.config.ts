@@ -1,6 +1,6 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
-import { readWebDevConfig } from "./runtime-config";
+import { readWebDevConfig } from "./runtime-config.ts";
 
 export default defineConfig(({ command, isPreview }) => {
   const base = { plugins: [react()], envDir: false as const, envPrefix: [] };
