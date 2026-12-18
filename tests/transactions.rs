@@ -86,3 +86,124 @@ async fn stored_history_survives_reopening_schema() {
     })
     .await;
 }
+
+use mini_ai_platform::{
+    domain::{
+        cluster::NodeId,
+        task::{EndDecision, FinishAction, TaskId, TaskStatus, validate_submit},
+    },
+    store::PgStore,
+};
+use sqlx::PgPool;
+
+async fn row(pool: &PgPool, id: TaskId) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, assigned_node_id FROM tasks WHERE id = $1::uuid")
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn valid_submissions_run_or_queue_after_commit() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool.clone());
+        let mut last_seq = 0;
+        for (count, status, node, expected_row) in [
+            (
+                4,
+                TaskStatus::Running,
+                Some(NodeId::A),
+                ("RUNNING", Some("node-a")),
+            ),
+            (
+                2,
+                TaskStatus::Running,
+                Some(NodeId::B),
+                ("RUNNING", Some("node-b")),
+            ),
+            (1, TaskStatus::Queued, None, ("QUEUED", None)),
+        ] {
+            let task = store
+                .submit(validate_submit("训练", count, 4).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(task.status, status);
+            assert_eq!(task.current_node(), node);
+            assert!(task.queue_seq > last_seq);
+            last_seq = task.queue_seq;
+            let (status, assigned) = row(&pool, task.id).await;
+            assert_eq!((status.as_str(), assigned.as_deref()), expected_row);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn schedule_rollback_preserves_original_state() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool.clone());
+        let first = TaskId::new();
+        let queued = TaskId::new();
+        for (id, count, status, node) in [
+            (first, 4i16, "RUNNING", Some("node-a")),
+            (TaskId::new(), 2i16, "RUNNING", Some("node-b")),
+            (queued, 4i16, "QUEUED", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO tasks (id, name, gpu_count, status, assigned_node_id)
+                         VALUES ($1::uuid, 'fixture', $2, $3, $4)",
+            )
+            .bind(id.to_string())
+            .bind(count)
+            .bind(status)
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql(
+            "CREATE FUNCTION fail_backfill() RETURNS trigger AS $$
+             BEGIN
+                IF OLD.status = 'QUEUED' AND NEW.status = 'RUNNING' THEN
+                    RAISE EXCEPTION 'test backfill failure';
+                END IF;
+                RETURN NEW;
+             END; $$ LANGUAGE plpgsql;
+             CREATE TRIGGER fail_backfill BEFORE UPDATE ON tasks
+             FOR EACH ROW EXECUTE FUNCTION fail_backfill();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(store.end(first, FinishAction::Complete).await.is_err());
+        assert_eq!(
+            row(&pool, first).await,
+            ("RUNNING".into(), Some("node-a".into()))
+        );
+        assert_eq!(row(&pool, queued).await, ("QUEUED".into(), None));
+
+        sqlx::query("DROP TRIGGER fail_backfill ON tasks")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let applied = store.end(first, FinishAction::Complete).await.unwrap();
+        assert_eq!(applied.decision, EndDecision::Apply(TaskStatus::Completed));
+        assert_eq!(
+            row(&pool, first).await,
+            ("COMPLETED".into(), Some("node-a".into()))
+        );
+        assert_eq!(
+            row(&pool, queued).await,
+            ("RUNNING".into(), Some("node-a".into()))
+        );
+    })
+    .await;
+}

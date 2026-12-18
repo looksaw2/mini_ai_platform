@@ -1,3 +1,7 @@
+mod mutations;
+
+pub use mutations::{EndResult, PgStore};
+
 use sqlx::{
     PgPool,
     migrate::{MigrateError, Migrator},
@@ -11,6 +15,9 @@ pub enum StoreError {
     Database(sqlx::Error),
     Migration(MigrateError),
     InvalidSchema,
+    NotFound,
+    Invariant,
+    Commit(sqlx::Error),
 }
 
 impl From<sqlx::Error> for StoreError {

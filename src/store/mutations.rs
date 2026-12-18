@@ -1,0 +1,214 @@
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use super::StoreError;
+use crate::{
+    domain::{
+        cluster::{NodeSpec, node_capacities},
+        task::{EndDecision, FinishAction, Task, TaskId, TaskStatus, ValidatedSubmit, decide_end},
+    },
+    scheduler::queue::{QueuedTask, plan_queue},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndResult {
+    pub decision: EndDecision,
+    pub task: Task,
+}
+
+#[derive(Clone)]
+pub struct PgStore {
+    pub(super) pool: PgPool,
+}
+
+impl PgStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    async fn begin_write(&self) -> Result<Transaction<'_, Postgres>, StoreError> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *transaction)
+            .await?;
+        let guard: Option<i16> =
+            sqlx::query_scalar("SELECT id FROM scheduler_guard WHERE id = 1 FOR UPDATE")
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if guard != Some(1) {
+            return Err(StoreError::Invariant);
+        }
+        Ok(transaction)
+    }
+
+    pub async fn submit(&self, request: ValidatedSubmit) -> Result<Task, StoreError> {
+        let mut transaction = self.begin_write().await?;
+        let id = TaskId::new();
+        let result = async {
+            sqlx::query(
+                "INSERT INTO tasks (id, name, gpu_count, status) VALUES ($1, $2, $3, 'QUEUED')",
+            )
+            .bind(id.as_uuid())
+            .bind(request.name)
+            .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
+            .execute(&mut *transaction)
+            .await?;
+            schedule_pending(&mut transaction).await?;
+            read_task(&mut transaction, id).await
+        }
+        .await;
+        finish_transaction(transaction, result).await
+    }
+
+    pub async fn end(&self, id: TaskId, action: FinishAction) -> Result<EndResult, StoreError> {
+        let mut transaction = self.begin_write().await?;
+        let result = async {
+            let mut task = read_task(&mut transaction, id).await?;
+            let decision = decide_end(task.status, action);
+            if let EndDecision::Apply(next_status) = decision {
+                let result =
+                    sqlx::query("UPDATE tasks SET status = $1 WHERE id = $2 AND status = $3")
+                        .bind(status_name(next_status))
+                        .bind(id.as_uuid())
+                        .bind(status_name(task.status))
+                        .execute(&mut *transaction)
+                        .await?;
+                if result.rows_affected() != 1 {
+                    return Err(StoreError::Invariant);
+                }
+                task.status = next_status;
+                schedule_pending(&mut transaction).await?;
+            }
+            Ok(EndResult { decision, task })
+        }
+        .await;
+        finish_transaction(transaction, result).await
+    }
+}
+
+async fn finish_transaction<T>(
+    transaction: Transaction<'_, Postgres>,
+    result: Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    match result {
+        Ok(value) => {
+            transaction.commit().await.map_err(StoreError::Commit)?;
+            Ok(value)
+        }
+        Err(error) => {
+            transaction.rollback().await?;
+            Err(error)
+        }
+    }
+}
+
+pub(super) fn status_name(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Queued => "QUEUED",
+        TaskStatus::Running => "RUNNING",
+        TaskStatus::Completed => "COMPLETED",
+        TaskStatus::Canceled => "CANCELED",
+    }
+}
+
+#[derive(FromRow)]
+struct TaskRow {
+    id: Uuid,
+    name: String,
+    gpu_count: i16,
+    queue_seq: i64,
+    status: String,
+    assigned_node_id: Option<String>,
+}
+
+impl TryFrom<TaskRow> for Task {
+    type Error = StoreError;
+
+    fn try_from(row: TaskRow) -> Result<Self, Self::Error> {
+        let status = match row.status.as_str() {
+            "QUEUED" => TaskStatus::Queued,
+            "RUNNING" => TaskStatus::Running,
+            "COMPLETED" => TaskStatus::Completed,
+            "CANCELED" => TaskStatus::Canceled,
+            _ => return Err(StoreError::Invariant),
+        };
+        let task = Task {
+            id: row.id.into(),
+            name: row.name,
+            gpu_count: row
+                .gpu_count
+                .try_into()
+                .map_err(|_| StoreError::Invariant)?,
+            queue_seq: row.queue_seq,
+            status,
+            assigned_node_id: row
+                .assigned_node_id
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| StoreError::Invariant)?,
+        };
+        task.validate_assignment()
+            .map_err(|_| StoreError::Invariant)?;
+        Ok(task)
+    }
+}
+
+async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
+    sqlx::query_as::<_, TaskRow>(
+        "SELECT id, name, gpu_count, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_optional(connection)
+    .await?
+    .ok_or(StoreError::NotFound)?
+    .try_into()
+}
+
+async fn schedule_pending(connection: &mut PgConnection) -> Result<(), StoreError> {
+    let nodes = sqlx::query_as::<_, (String, i16)>("SELECT id, capacity FROM nodes")
+        .fetch_all(&mut *connection)
+        .await?
+        .into_iter()
+        .map(|(id, capacity)| {
+            Ok(NodeSpec {
+                id: id.parse().map_err(|_| StoreError::Invariant)?,
+                capacity: capacity.try_into().map_err(|_| StoreError::Invariant)?,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let tasks = sqlx::query_as::<_, TaskRow>(
+        "SELECT id, name, gpu_count, queue_seq, status, assigned_node_id
+         FROM tasks WHERE status IN ('QUEUED', 'RUNNING')",
+    )
+    .fetch_all(&mut *connection)
+    .await?
+    .into_iter()
+    .map(Task::try_from)
+    .collect::<Result<Vec<_>, _>>()?;
+    let queue = tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Queued)
+        .map(|task| QueuedTask {
+            id: task.id,
+            queue_seq: task.queue_seq,
+            gpu_count: task.gpu_count,
+        })
+        .collect::<Vec<_>>();
+    let capacities = node_capacities(&nodes, &tasks).map_err(|_| StoreError::Invariant)?;
+
+    for placement in plan_queue(&queue, &capacities) {
+        let result = sqlx::query(
+            "UPDATE tasks SET status = 'RUNNING', assigned_node_id = $1
+             WHERE id = $2 AND status = 'QUEUED'",
+        )
+        .bind(placement.node_id.as_str())
+        .bind(placement.task_id.as_uuid())
+        .execute(&mut *connection)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Invariant);
+        }
+    }
+    Ok(())
+}
