@@ -14,8 +14,10 @@ struct Scenario {
 
 impl Scenario {
     async fn start(url: &str, schema: &str) -> Self {
+        let api = ApiProcess::launch(url, schema).await;
+        assert!(api.child.id().is_some(), "fixture API process is running");
         Self {
-            api: ApiProcess::launch(url, schema).await,
+            api,
             client: Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
@@ -115,6 +117,87 @@ async fn t1_to_t4_submission_and_backfill() {
         let result = scenario.verify(1, 2).await;
         task_at(&result, &a, "COMPLETED", None);
         task_at(&result, &c, "RUNNING", Some("node-a"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn t5_replay_after_reassignment() {
+    with_database(|url, schema| async move {
+        let s = Scenario::start(&url, &schema).await;
+        let a = s.submit("甲", 4).await;
+        let b = s.submit("乙", 2).await;
+        let c = s.submit("丙", 1).await;
+        assert_eq!(s.end(id(&a), "complete").await.0, StatusCode::OK);
+        let before = s.verify(1, 2).await;
+        task_at(&before, &c, "RUNNING", Some("node-a"));
+        let completed_again = s.end(id(&a), "complete").await;
+        assert_eq!(completed_again.1["outcome"], "already_applied");
+        assert_eq!(s.verify(1, 2).await, before);
+        s.submit("补满 A", 3).await;
+        let d = s.submit("丁", 2).await;
+        assert_eq!(d["status"], "QUEUED");
+        assert_eq!(s.end(id(&b), "cancel").await.0, StatusCode::OK);
+        let before = s.verify(4, 2).await;
+        task_at(&before, &d, "RUNNING", Some("node-b"));
+        let canceled_again = s.end(id(&b), "cancel").await;
+        assert_eq!(canceled_again.1["outcome"], "already_applied");
+        let conflict = s.end(id(&b), "complete").await;
+        assert_eq!(conflict.0, StatusCode::CONFLICT);
+        assert_eq!(conflict.1["error"]["task"]["status"], "CANCELED");
+        assert_eq!(s.verify(4, 2).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn t6_invalid_and_missing_are_unchanged() {
+    with_database(|url, schema| async move {
+        let s = Scenario::start(&url, &schema).await;
+        s.submit("保留任务", 2).await;
+        let before = s.verify(0, 2).await;
+        for (body, status, code) in [
+            ("{", 400, "INVALID_JSON"),
+            (r#"{"name":" ","gpu_count":1}"#, 422, "INVALID_NAME"),
+            (r#"{"name":"非法","gpu_count":0}"#, 422, "INVALID_GPU_COUNT"),
+            (
+                r#"{"name":"非法","gpu_count":1.5}"#,
+                422,
+                "INVALID_GPU_COUNT",
+            ),
+            (
+                r#"{"name":"非法","gpu_count":5}"#,
+                422,
+                "GPU_REQUEST_EXCEEDS_NODE",
+            ),
+        ] {
+            let response = s
+                .client
+                .post(format!("{}/tasks", s.api.base_url))
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"]["code"],
+                code
+            );
+            assert_eq!(s.snapshot().await, before);
+        }
+        let missing = uuid::Uuid::new_v4().to_string();
+        for action in ["complete", "cancel"] {
+            for (id, status, code) in [
+                ("bad-id", 400, "INVALID_TASK_ID"),
+                (&missing, 404, "TASK_NOT_FOUND"),
+            ] {
+                let response = s.end(id, action).await;
+                assert_eq!(response.0.as_u16(), status);
+                assert_eq!(response.1["error"]["code"], code);
+                assert_eq!(s.snapshot().await, before);
+            }
+        }
     })
     .await;
 }
