@@ -102,3 +102,105 @@ async fn overview_rejects_unavailable_or_invalid_state() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn overview_reads_consistent_snapshot_during_writes() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().unwrap(), &schema).await.unwrap();
+        let (url, server) = start(pool).await;
+        let client = reqwest::Client::new();
+        let (first_running, ready) = tokio::sync::oneshot::channel();
+        let (first_read, read_done) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn({
+            let client = client.clone();
+            let url = url.clone();
+            async move {
+                let mut rendezvous = Some((first_running, read_done));
+                for index in 0..24 {
+                    let submitted: Value = client
+                        .post(format!("{url}/tasks"))
+                        .json(&json!({"name":format!("并行轮次 {index}"),"gpu_count":1}))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    if let Some((started, observed)) = rendezvous.take() {
+                        started.send(()).unwrap();
+                        observed.await.unwrap();
+                    }
+                    let id = submitted["task"]["id"].as_str().unwrap();
+                    client
+                        .post(format!("{url}/tasks/{id}/complete"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap();
+                }
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut release = Some(first_read);
+        let mut active_during_read = false;
+        for _ in 0..64 {
+            let snapshot: Value = client
+                .get(format!("{url}/overview"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut running = [0u64; 2];
+            for task in snapshot["tasks"].as_array().unwrap() {
+                if task["status"] == "RUNNING" {
+                    let slot = match task["current_node"].as_str() {
+                        Some("node-a") => 0,
+                        Some("node-b") => 1,
+                        _ => panic!("invalid node in running row"),
+                    };
+                    running[slot] += task["gpu_count"].as_u64().unwrap();
+                } else {
+                    assert!(task["current_node"].is_null());
+                }
+            }
+            active_during_read |= running != [0, 0];
+            if let Some(release) = release.take() {
+                release.send(()).unwrap();
+            }
+            for (index, capacity) in [4, 2].into_iter().enumerate() {
+                assert!(running[index] <= capacity);
+                assert_eq!(snapshot["nodes"][index]["allocated"], running[index]);
+                assert_eq!(snapshot["nodes"][index]["free"], capacity - running[index]);
+            }
+        }
+        assert!(
+            active_during_read,
+            "the read loop must overlap an active allocation"
+        );
+        writer.await.unwrap();
+        let after: Value = client
+            .get(format!("{url}/overview"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after["tasks"].as_array().unwrap().len(), 24);
+        assert_eq!(after["nodes"][0]["allocated"], 0);
+        assert_eq!(after["nodes"][1]["allocated"], 0);
+        server.abort();
+    })
+    .await;
+}

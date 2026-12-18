@@ -63,41 +63,73 @@ async fn t12a_backend_requires_environment() {
 
 #[tokio::test]
 async fn t12a_backend_binds_from_environment() {
-    with_database(|url, schema| async move {
-        let directory = tempfile::tempdir().unwrap();
-        let mut child = application(&url, &schema)
-            .current_dir(directory.path())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let line = timeout(Duration::from_secs(10), lines.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("ready line");
-        let address: std::net::SocketAddr = line
-            .strip_prefix("LISTENING ")
-            .expect("ready address in startup output")
-            .parse()
-            .unwrap();
-        let response = reqwest::Client::new()
-            .post(format!("http://{address}/api/v1/tasks"))
-            .json(&serde_json::json!({"name":"真实API", "gpu_count":1}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::CREATED);
-        child.kill().await.unwrap();
+    with_database(|url, decoy_schema| async move {
+        let decoy = store_for_probe(&url, &decoy_schema).await;
+        insert_marker(&decoy, "其他 schema").await;
+        with_database(move |url, schema| async move {
+            let selected = store_for_probe(&url, &schema).await;
+            insert_marker(&selected, "所选 schema").await;
+            let directory = tempfile::tempdir().unwrap();
+            let mut child = application(&url, &schema)
+                .current_dir(directory.path())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let line = timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("ready line");
+            let address: std::net::SocketAddr = line
+                .strip_prefix("LISTENING ")
+                .expect("ready address in startup output")
+                .parse()
+                .unwrap();
+            let requested: std::net::SocketAddr =
+                std::env::var("TEST_BIND_ADDR").unwrap().parse().unwrap();
+            assert_eq!(address.ip(), requested.ip());
+            if requested.port() != 0 {
+                assert_eq!(address.port(), requested.port());
+            }
+            let client = reqwest::Client::new();
+            let base = format!("http://{address}/api/v1");
+            let before = overview(&client, &base).await;
+            assert_eq!(before["tasks"].as_array().unwrap().len(), 1);
+            assert_eq!(before["tasks"][0]["name"], "所选 schema");
+            let response = client
+                .post(format!("{base}/tasks"))
+                .json(&serde_json::json!({"name":"真实API", "gpu_count":1}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+            child.kill().await.unwrap();
 
-        let pool = store_for_probe(&url, &schema).await;
-        let stored: String = sqlx::query_scalar("SELECT name FROM tasks")
-            .fetch_one(&pool)
+            let stored: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM tasks ORDER BY queue_seq")
+                    .fetch_all(&selected)
+                    .await
+                    .unwrap();
+            assert_eq!(stored, ["所选 schema", "真实API"]);
+        })
+        .await;
+        let untouched: Vec<String> = sqlx::query_scalar("SELECT name FROM tasks")
+            .fetch_all(&decoy)
             .await
             .unwrap();
-        assert_eq!(stored, "真实API");
+        assert_eq!(untouched, ["其他 schema"]);
     })
     .await;
+}
+
+async fn insert_marker(pool: &sqlx::PgPool, name: &str) {
+    sqlx::query("INSERT INTO tasks (id, name, gpu_count, status) VALUES ($1, $2, 1, 'CANCELED')")
+        .bind(uuid::Uuid::new_v4())
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 async fn store_for_probe(url: &str, schema: &str) -> sqlx::PgPool {

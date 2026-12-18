@@ -131,6 +131,16 @@ async fn t9a_last_gpu_is_allocated_once() {
             assert_eq!(tasks[0]["current_node"], Value::Null);
             assert_eq!(tasks[1]["status"], "RUNNING");
             assert_eq!(tasks[1]["current_node"], "node-b");
+            for task in tasks {
+                let (status, node): (String, Option<String>) =
+                    sqlx::query_as("SELECT status, assigned_node_id FROM tasks WHERE id = $1")
+                        .bind(uuid::Uuid::parse_str(task["id"].as_str().unwrap()).unwrap())
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(task["status"], status);
+                assert_eq!(task["current_node"], json!(node));
+            }
             assert_eq!(
                 occupancy(&pool).await,
                 [("node-a".into(), 4), ("node-b".into(), 2)]
@@ -171,6 +181,12 @@ async fn t9b_concurrent_end_has_one_winner() {
             assert_eq!(conflict.0, StatusCode::CONFLICT);
             assert_eq!(conflict.1["error"]["task"], success.1["task"]);
             assert_eq!(success.1["task"]["current_node"], Value::Null);
+            let stored: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+                .bind(uuid::Uuid::parse_str(id).unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(stored, terminal);
             let replay = request(client.post(format!("{b}/tasks/{id}/{action}"))).await;
             assert_eq!(
                 (replay.0, replay.1["outcome"].as_str()),
