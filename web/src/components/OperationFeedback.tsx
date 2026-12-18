@@ -1,0 +1,45 @@
+import type { TaskView } from "../api-types";
+import type { FinishAction } from "./TaskActions";
+import { statusLabel } from "./TaskTable";
+
+export type Operation = "submit" | FinishAction;
+export type ApiErrorBody = { code: string; message: string; task: TaskView | null };
+export type OperationResult =
+  | { kind: "accepted"; task: TaskView }
+  | { kind: "ended"; outcome: "applied" | "already_applied"; task: TaskView }
+  | { kind: "rejected"; status: number; error?: ApiErrorBody }
+  | { kind: "transport" };
+
+export function shouldRefresh(result: OperationResult): boolean {
+  return result.kind === "accepted" || result.kind === "ended" ||
+    (result.kind === "rejected" && result.status === 409);
+}
+
+function feedbackText(operation: Operation, result: OperationResult): string {
+  switch (result.kind) {
+    case "accepted":
+      return result.task.status === "QUEUED"
+        ? "任务已受理，等待空闲 GPU。"
+        : "任务已受理并开始运行。";
+    case "ended":
+      if (result.outcome === "already_applied") return "此操作已执行，任务状态已确认。";
+      return operation === "complete" ? "任务已完成。" : "任务已取消。";
+    case "transport":
+      return "连接中断，暂时无法确认操作结果。请手动刷新核对。";
+    case "rejected":
+      if (result.status === 409) {
+        return result.error?.task
+          ? `操作冲突，服务端当前状态为${statusLabel[result.error.task.status]}。`
+          : "任务状态已变化。";
+      }
+      if (result.status === 404) return "任务不存在。请手动刷新核对。";
+      if (result.status === 503) return result.error?.message ?? "服务暂不可用。请手动刷新核对。";
+      return result.error?.message ?? "操作未成功。";
+  }
+}
+
+export function OperationFeedback({ operation, result }: { operation: Operation; result: OperationResult }) {
+  const okay = result.kind === "accepted" || result.kind === "ended";
+  return <p className={okay ? "feedback feedback-success" : "feedback feedback-error"}
+    role={okay ? "status" : "alert"}>{feedbackText(operation, result)}</p>;
+}
