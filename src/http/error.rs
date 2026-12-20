@@ -13,6 +13,8 @@ use crate::{domain::task::InputError, store::StoreError};
 pub(super) enum ApiErrorCode {
     InvalidJson,
     InvalidTaskId,
+    InvalidIdempotencyKey,
+    IdempotencyKeyConflict,
     TaskNotFound,
     TaskStateConflict,
     InvalidName,
@@ -88,6 +90,18 @@ impl From<InputError> for ApiError {
 
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::InvalidSubmission(error) => return error.into(),
+            StoreError::InvalidSubmissionJson => return Self::invalid_json(),
+            StoreError::IdempotencyKeyConflict => {
+                return Self::new(
+                    StatusCode::CONFLICT,
+                    ApiErrorCode::IdempotencyKeyConflict,
+                    "此 Idempotency-Key 已用于不同的提交请求体。",
+                );
+            }
+            _ => {}
+        }
         if matches!(error, StoreError::NotFound) {
             return Self::new(
                 StatusCode::NOT_FOUND,

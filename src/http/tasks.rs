@@ -2,7 +2,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, State, rejection::BytesRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -11,9 +11,11 @@ use super::error::{ApiError, ApiErrorCode};
 use crate::{
     domain::{
         cluster::{FIXED_NODES, max_node_capacity},
-        task::{EndDecision, FinishAction, Task, TaskId, TaskStatus, validate_submit},
+        task::{
+            EndDecision, FinishAction, Task, TaskId, TaskStatus, ValidatedSubmit, validate_submit,
+        },
     },
-    store::PgStore,
+    store::{PgStore, StoreError, SubmitResult},
 };
 
 #[derive(Serialize)]
@@ -59,11 +61,56 @@ pub(super) struct SubmittedTask {
 
 pub(super) async fn submit(
     State(store): State<PgStore>,
+    headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<(StatusCode, Json<SubmittedTask>), ApiError> {
+    let key = submission_key(&headers)?;
     let body = body.map_err(|_| ApiError::invalid_json())?;
-    let value: Value = serde_json::from_slice(&body).map_err(|_| ApiError::invalid_json())?;
-    let object = value.as_object().ok_or_else(ApiError::invalid_json)?;
+    let value = serde_json::from_slice::<Value>(&body).ok();
+    let request = value
+        .as_ref()
+        .ok_or(StoreError::InvalidSubmissionJson)
+        .and_then(parse_submission);
+    let (status, task) = if let Some(key) = key {
+        // Formatting and object field order do not change the parsed request.
+        let canonical = value.map(|mut value| {
+            value.sort_all_objects();
+            value.to_string()
+        });
+        match store
+            .submit_with_key(key, canonical.as_deref(), request)
+            .await?
+        {
+            SubmitResult::Created(task) => (StatusCode::CREATED, task),
+            SubmitResult::Replayed(task) => (StatusCode::OK, task),
+        }
+    } else {
+        (StatusCode::CREATED, store.submit(request?).await?)
+    };
+    Ok((status, Json(SubmittedTask { task: task.into() })))
+}
+
+fn submission_key(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    first
+        .to_str()
+        .ok()
+        .filter(|key| !key.trim().is_empty() && key.len() <= 255 && values.next().is_none())
+        .map(Some)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                ApiErrorCode::InvalidIdempotencyKey,
+                "Idempotency-Key 必须是一个非空标头，长度不能超过 255 字节。",
+            )
+        })
+}
+
+fn parse_submission(value: &Value) -> Result<ValidatedSubmit, StoreError> {
+    let object = value.as_object().ok_or(StoreError::InvalidSubmissionJson)?;
     // Missing or wrongly typed fields use the domain's invalid empty/zero inputs.
     // This keeps the name-before-count validation order for malformed field pairs.
     let name = object
@@ -74,12 +121,8 @@ pub(super) async fn submit(
         .get("gpu_count")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    let request = validate_submit(name, count, max_node_capacity(&FIXED_NODES))?;
-    let task = store.submit(request).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(SubmittedTask { task: task.into() }),
-    ))
+    validate_submit(name, count, max_node_capacity(&FIXED_NODES))
+        .map_err(StoreError::InvalidSubmission)
 }
 
 #[derive(Serialize)]

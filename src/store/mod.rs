@@ -1,7 +1,7 @@
 mod mutations;
 mod overview;
 
-pub use mutations::{EndResult, PgStore};
+pub use mutations::{EndResult, PgStore, SubmitResult};
 pub use overview::Snapshot;
 
 use sqlx::{
@@ -17,6 +17,9 @@ pub enum StoreError {
     Database(sqlx::Error),
     Migration(MigrateError),
     InvalidSchema,
+    InvalidSubmissionJson,
+    InvalidSubmission(crate::domain::task::InputError),
+    IdempotencyKeyConflict,
     NotFound,
     Invariant,
     Commit(sqlx::Error),

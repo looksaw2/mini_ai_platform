@@ -270,6 +270,7 @@ async fn idempotency_rejects_different_body_without_creating_task() {
             json!({"name":"训练乙","gpu_count":1}),
             json!({"name":"训练甲","gpu_count":2}),
             json!({"name":"训练甲","gpu_count":0}),
+            json!([]),
             json!({"name":"训练甲","gpu_count":1,"metadata":{"version":2}}),
         ] {
             let conflict = submit(changed).await.unwrap();
@@ -278,6 +279,15 @@ async fn idempotency_rejects_different_body_without_creating_task() {
             assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_KEY_CONFLICT");
             assert!(conflict["error"]["task"].is_null());
         }
+        let malformed = client
+            .post(&url)
+            .header("Idempotency-Key", "conflicting-body")
+            .header("Content-Type", "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::CONFLICT);
         let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM tasks")
             .fetch_all(&pool)
             .await

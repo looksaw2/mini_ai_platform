@@ -16,6 +16,11 @@ pub struct EndResult {
     pub task: Task,
 }
 
+pub enum SubmitResult {
+    Created(Task),
+    Replayed(Task),
+}
+
 #[derive(Clone)]
 pub struct PgStore {
     pub(super) pool: PgPool,
@@ -43,18 +48,48 @@ impl PgStore {
 
     pub async fn submit(&self, request: ValidatedSubmit) -> Result<Task, StoreError> {
         let mut transaction = self.begin_write().await?;
-        let id = TaskId::new();
+        let result = insert_task(&mut transaction, request).await;
+        finish_transaction(transaction, result).await
+    }
+
+    pub async fn submit_with_key(
+        &self,
+        key: &str,
+        body: Option<&str>,
+        request: Result<ValidatedSubmit, StoreError>,
+    ) -> Result<SubmitResult, StoreError> {
+        let mut transaction = self.begin_write().await?;
+        // Look up the key under the same transaction guard as GPU allocation.
         let result = async {
-            sqlx::query(
-                "INSERT INTO tasks (id, name, gpu_count, status) VALUES ($1, $2, $3, 'QUEUED')",
+            let previous: Option<(Uuid, bool)> = sqlx::query_as(
+                "SELECT task_id, COALESCE(request_body = $2, false) FROM task_submission_keys
+                 WHERE idempotency_key = $1",
             )
-            .bind(id.as_uuid())
-            .bind(request.name)
-            .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
+            .bind(key)
+            .bind(body)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if let Some((id, same_body)) = previous {
+                if !same_body {
+                    return Err(StoreError::IdempotencyKeyConflict);
+                }
+                let task = read_task(&mut transaction, id.into()).await?;
+                return Ok(SubmitResult::Replayed(task));
+            }
+
+            let request = request?;
+            let body = body.ok_or(StoreError::InvalidSubmissionJson)?;
+            let task = insert_task(&mut transaction, request).await?;
+            sqlx::query(
+                "INSERT INTO task_submission_keys (idempotency_key, request_body, task_id)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(key)
+            .bind(body)
+            .bind(task.id.as_uuid())
             .execute(&mut *transaction)
             .await?;
-            schedule_pending(&mut transaction).await?;
-            read_task(&mut transaction, id).await
+            Ok(SubmitResult::Created(task))
         }
         .await;
         finish_transaction(transaction, result).await
@@ -84,6 +119,21 @@ impl PgStore {
         .await;
         finish_transaction(transaction, result).await
     }
+}
+
+async fn insert_task(
+    connection: &mut PgConnection,
+    request: ValidatedSubmit,
+) -> Result<Task, StoreError> {
+    let id = TaskId::new();
+    sqlx::query("INSERT INTO tasks (id, name, gpu_count, status) VALUES ($1, $2, $3, 'QUEUED')")
+        .bind(id.as_uuid())
+        .bind(request.name)
+        .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
+        .execute(&mut *connection)
+        .await?;
+    schedule_pending(connection).await?;
+    read_task(connection, id).await
 }
 
 async fn finish_transaction<T>(
