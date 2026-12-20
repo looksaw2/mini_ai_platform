@@ -1,0 +1,16 @@
+{
+  "apiVersion": "chaos-mesh.org/v1alpha1",
+  "kind": "NetworkChaos",
+  "metadata": {"name": "partition-postgres"},
+  "spec": {
+    "action": "partition",
+    "mode": "all",
+    "selector": {"namespaces": ["mini-ai-chaos"], "labelSelectors": {"app": "chaos-api"}},
+    "direction": "both",
+    "target": {
+      "mode": "all",
+      "selector": {"namespaces": ["mini-ai-chaos"], "labelSelectors": {"app": "chaos-postgres"}}
+    },
+    "duration": "30s"
+  }
+}

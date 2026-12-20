@@ -99,7 +99,7 @@ def http(base, path, body=None, post=False):
 def submit(base, name, count):
     code, response = http(base, "/tasks", {"name": name, "gpu_count": count}, post=True)
     check(code == 201, (name, code, response))
-    return response
+    return response["task"]
 
 
 def snapshot(base, rows, occupancy):
@@ -123,12 +123,52 @@ def snapshot(base, rows, occupancy):
     return state
 
 
+def check_kubernetes_scheduling(lab):
+    def probe(name, worker, cards):
+        manifest = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": lab.ns},
+            "spec": {
+                "restartPolicy": "Never", "nodeSelector": {"chaos-gpu-node": worker},
+                "containers": [{
+                    "name": "probe", "image": "postgres:17-alpine", "command": ["/bin/true"],
+                    "resources": {"limits": {"example.com/mock-gpu": cards}},
+                }],
+            },
+        }
+        lab.k("create", "-f", "-", data=json.dumps(manifest))
+
+    def scheduled(name):
+        return next((c for c in lab.get("pod", name)["status"].get("conditions", [])
+                     if c["type"] == "PodScheduled"), {})
+
+    fixtures = [("mock-gpu-a", "node-a", 4), ("mock-gpu-b", "node-b", 2),
+                ("mock-gpu-b-too-large", "node-b", 3)]
+    created = []
+    try:
+        for name, worker, cards in fixtures:
+            probe(name, worker, cards)
+            created.append(name)
+        for name, _, _ in fixtures[:2]:
+            wait(f"{name} scheduled and completed",
+                 lambda: lab.get("pod", name)["status"]["phase"] == "Succeeded")
+        blocked = wait("worker B rejects a request for 3 mock GPUs",
+                       lambda: cond if (cond := scheduled("mock-gpu-b-too-large")).get("status") == "False"
+                       and "Insufficient example.com/mock-gpu" in cond.get("message", "") else None)
+        print(f"Kubernetes scheduler: 4 on A and 2 on B completed; 3 on B Pending ({blocked['reason']})",
+              flush=True)
+    finally:
+        for name in created:
+            lab.k("delete", "pod", name, "--wait=true", "--timeout=25s")
+
+
 def run(lab):
     nodes = lab.get("nodes")["items"]
     cards = {n["metadata"].get("labels", {}).get("chaos-gpu-node"):
              n["status"]["allocatable"].get("example.com/mock-gpu") for n in nodes}
     check(cards.get("node-a") == "4" and cards.get("node-b") == "2", cards)
     print(f"kind worker allocatable: A={cards['node-a']} B={cards['node-b']}", flush=True)
+    check_kubernetes_scheduling(lab)
     before_pods = wait("two API Pods ready", lambda: p if len(p := lab.pods()) == 2 else None)
     victim, survivor = sorted(before_pods)
     check(not lab.rows(), "Acceptance requires a fresh PostgreSQL fixture")
