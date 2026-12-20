@@ -1,0 +1,16 @@
+{
+  "apiVersion": "chaos-mesh.org/v1alpha1",
+  "kind": "NetworkChaos",
+  "metadata": {"name": "drop-committed-reply"},
+  "spec": {
+    "action": "partition",
+    "mode": "all",
+    "selector": {"namespaces": ["mini-ai-retry"], "labelSelectors": {"app": "chaos-api"}},
+    "direction": "both",
+    "target": {
+      "mode": "one",
+      "selector": {"namespaces": ["mini-ai-retry"], "pods": {"mini-ai-retry": ["retry-client"]}}
+    },
+    "duration": "30s"
+  }
+}

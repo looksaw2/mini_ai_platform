@@ -13,16 +13,18 @@ CLIENT = "retry-client"
 CLIENT_REQUEST = """
 import http.client, json, sys
 host, path, body, key = sys.argv[1:]
-conn = http.client.HTTPConnection(host, 8080, timeout=15)
+conn = http.client.HTTPConnection(host, 8080, timeout=12)
+response_status = None
 try:
     headers = {"Content-Type":"application/json", "Connection":"close"}
     if key:
         headers["Idempotency-Key"] = key
     conn.request("POST", "/api/v1" + path, body or None, headers)
     response = conn.getresponse()
-    print(json.dumps({"status": response.status, "body": json.loads(response.read())}))
+    response_status = response.status
+    print(json.dumps({"status": response_status, "body": json.loads(response.read())}))
 except TimeoutError:
-    print(json.dumps({"timeout": True}))
+    print(json.dumps({"timeout": True, "response_status": response_status}))
 finally:
     conn.close()
 """
@@ -45,7 +47,7 @@ class RetryLab(Lab):
         process = subprocess.Popen(self.command + ["exec", "-i", "deploy/postgres", "--",
                                    "env", "PGAPPNAME=chaos-reply-guard", "psql", "-X", "-qAt",
                                    "-U", "postgres", "-d", "postgres"],
-                                   stdin=subprocess.PIPE, text=True)
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
         try:
             process.stdin.write("BEGIN; SELECT id FROM public.scheduler_guard WHERE id=1 FOR UPDATE;\n")
             process.stdin.flush()
@@ -101,13 +103,16 @@ def lose_reply(lab, pod, path, body, key, committed):
             guard.stdin.flush()
             guard.wait(timeout=6)
             rows = wait("independent SQL sees committed change", lambda: committed(lab.rows()), seconds=8)
+            commit_observed_s = round(monotonic() - start, 2)
             check(pending.poll() is None, "Client exited before commit was observed")
             stdout, stderr = pending.communicate(timeout=19)
             check(pending.returncode == 0, stderr)
             result = json.loads(stdout)
-            check(result == {"timeout": True}, result)
+            check(result == {"timeout": True, "response_status": None}, result)
             check(lab.injected(fault), "Fault was removed before client timed out")
-            return rows, round(monotonic() - start, 1)
+            return rows, {"commit_observed_s": commit_observed_s,
+                          "client_timeout_s": round(monotonic() - start, 2),
+                          "received_http_status": result["response_status"]}
         finally:
             if pending.poll() is None:
                 pending.terminate()
@@ -128,7 +133,7 @@ def submission_case(lab, writer, retry_pod, base, case, fill, cards, expected_st
     seed(lab, writer, *fill)
     body = json.dumps({"name": case, "gpu_count": cards})
     key = "same-request-" + case
-    pre, elapsed = lose_reply(lab, writer, "/tasks", body, key,
+    pre, timing = lose_reply(lab, writer, "/tasks", body, key,
                               lambda rows: matching(rows, case))
     check(len(pre) == 1 and pre[0]["status"] == expected_status, pre)
     _, before = lab.observe(base)
@@ -138,7 +143,7 @@ def submission_case(lab, writer, retry_pod, base, case, fill, cards, expected_st
     task = retry.get("body", {}).get("task", {})
     passed = (len(matches) == 1 and before == after and retry.get("status") in (200, 201)
               and task.get("id") == pre[0]["id"])
-    print(json.dumps({"case": case, "idempotent": passed, "timeout_s": elapsed,
+    print(json.dumps({"case": case, "idempotent": passed, **timing,
                       "commit": relevant(pre), "retry_http": retry.get("status"),
                       "retry_id": task.get("id"), "retry_status": task.get("status"),
                       "rows_after_retry": relevant(matches), "occupancy_before": before,
@@ -158,13 +163,13 @@ def ending_case(lab, writer, retry_pod, base, action):
         return (rows if by_id[original]["status"] == final_status
                 and by_id[waiting]["status"] == "RUNNING" else None)
 
-    pre, elapsed = lose_reply(lab, writer, path, "", "", committed)
+    pre, timing = lose_reply(lab, writer, path, "", "", committed)
     _, before = lab.observe(base)
     retry = write(lab, retry_pod, path, "")
     rows, after = lab.observe(base)
     passed = (retry.get("status") == 200 and retry.get("body", {}).get("outcome") == "already_applied"
               and pre == rows and before == after)
-    print(json.dumps({"case": f"replay-{action}", "idempotent": passed, "timeout_s": elapsed,
+    print(json.dumps({"case": f"replay-{action}", "idempotent": passed, **timing,
                       "retry": retry, "rows_after_retry": relevant(rows),
                       "occupancy_before": before, "occupancy_after": after}), flush=True)
     return passed
