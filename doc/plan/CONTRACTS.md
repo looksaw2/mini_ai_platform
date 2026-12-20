@@ -76,11 +76,11 @@
 
 | 请求 | 成功响应 | 失败或重放 |
 |---|---|---|
-| `POST /api/v1/tasks`，JSON `{"name":"训练","gpu_count":2}` | `201 {"task":TaskView}`，状态为 `RUNNING` 或 `QUEUED`。 | JSON 损坏或非对象返回 400。名称、数量、上限错误返回 422。 |
+| `POST /api/v1/tasks`，JSON `{"name":"训练","gpu_count":2}` | `201 {"task":TaskView}`，状态为 `RUNNING` 或 `QUEUED`。 | 同键同 JSON 返回 200 和原任务，同键异请求体返回 409。JSON 损坏或非对象提交新键时返回 400。名称、数量、上限错误返回 422。 |
 | `POST /api/v1/tasks/{id}/complete` 或 `POST /api/v1/tasks/{id}/cancel` | `200 {"outcome":"applied","task":TaskView}`。同向重放返回 `200 {"outcome":"already_applied","task":TaskView}`。 | 格式错 400，合法 ID 不存在 404，状态冲突 409 并附当前任务。 |
 | `GET /api/v1/overview` | `200 {"tasks":[...],"nodes":[...]}`。 | 查询失败返回明确错误。已有快照标为 `stale`，首次读取失败标为 `error`。 |
 
-错误结构为 `ApiErrorEnvelope { error: ApiErrorBody }`，其中 `ApiErrorBody { code: ApiErrorCode, message: string, task: TaskView | null }` 的 `task` 字段始终存在，只有冲突非空。字符串枚举 `ApiErrorCode` 包含 `INVALID_JSON`、`INVALID_TASK_ID`、`INVALID_NAME`、`INVALID_GPU_COUNT`、`GPU_REQUEST_EXCEEDS_NODE`、`TASK_NOT_FOUND`、`TASK_STATE_CONFLICT`、`SERVICE_UNAVAILABLE`、`INTERNAL_ERROR`。
+错误结构为 `ApiErrorEnvelope { error: ApiErrorBody }`，其中 `ApiErrorBody { code: ApiErrorCode, message: string, task: TaskView | null }` 的 `task` 字段始终存在，仅任务状态冲突会返回非空任务。字符串枚举 `ApiErrorCode` 包含 `INVALID_JSON`、`INVALID_TASK_ID`、`INVALID_NAME`、`INVALID_GPU_COUNT`、`GPU_REQUEST_EXCEEDS_NODE`、`TASK_NOT_FOUND`、`TASK_STATE_CONFLICT`、`INVALID_IDEMPOTENCY_KEY`、`IDEMPOTENCY_KEY_CONFLICT`、`SERVICE_UNAVAILABLE`、`INTERNAL_ERROR`。
 
 页面用 ID 发动作并串行受理本页写操作。201（含排队）、200（含同向重放）和 409 后自动重取整份 `Overview`。输入错误只提示修正，404 或传输失败给出手动刷新提示，避免自动重发写请求。页面读状态统一为 `OverviewReadState { latestReadSeq: number, overview: Overview | null, phase: ReadPhase }`。初始为 `idle`，发起读取后为 `loading`，仅接受最新已发序号的成功或失败。成功得到 `fresh`。失败时有旧快照则保留并标 `stale`，没有旧快照则标 `error`。
 

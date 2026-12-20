@@ -34,6 +34,12 @@ npm --prefix web run dev
 
 把后端启动输出中的 `LISTENING` 地址用于 `API_TARGET`，再打开 Vite 输出的页面地址。用 `curl "$API_TARGET/api/v1/overview"` 可独立读取同一个快照。先提交 4 卡任务甲、2 卡任务乙，再提交 1 卡任务丙。丙应显示等待。完成甲后丙自动在 A 运行，A 已分配 1 卡，B 已分配 2 卡。取消乙后 B 变为空闲。
 
+## 提交重试
+
+调用 `POST /api/v1/tasks` 时，可以为一次逻辑提交设置一个 `Idempotency-Key`。首次受理返回 `201`。同一个键配相同 JSON 请求体会返回 `200`、原任务 ID 和当前任务状态。对象字段顺序与 JSON 格式空白不参与比较。同一个键配不同请求体会返回 `409 IDEMPOTENCY_KEY_CONFLICT`。未提供此标头的提交仍按独立任务处理。
+
+键和任务一同保存在该 PostgreSQL schema 内。发生客户端超时时，重试应沿用原键和请求体。[故障验收](tests/chaos/README.md)
+
 ## 运行验收
 
 ```sh

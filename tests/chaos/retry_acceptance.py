@@ -140,8 +140,12 @@ def submission_case(lab, writer, retry_pod, base, case, fill, cards, expected_st
     retry = write(lab, retry_pod, "/tasks", body, key)
     rows, after = lab.observe(base)
     matches = matching(rows, case)
+    stored_keys = lab.sql(
+        "SELECT idempotency_key || ':' || task_id FROM public.task_submission_keys ORDER BY idempotency_key"
+    )
+    check(stored_keys == f"{key}:{pre[0]['id']}", stored_keys)
     task = retry.get("body", {}).get("task", {})
-    passed = (len(matches) == 1 and before == after and retry.get("status") in (200, 201)
+    passed = (len(matches) == 1 and before == after and retry.get("status") == 200
               and task.get("id") == pre[0]["id"])
     print(json.dumps({"case": case, "idempotent": passed, **timing,
                       "commit": relevant(pre), "retry_http": retry.get("status"),
@@ -187,7 +191,50 @@ def control_case(lab, writer, other, base):
     return passed
 
 
-def run():
+
+def reset(lab):
+    lab.sql("TRUNCATE TABLE public.task_submission_keys, public.tasks RESTART IDENTITY")
+
+
+def concurrent_case(lab, writer, other, base):
+    body = json.dumps({"name": "concurrent-same-key", "gpu_count": 1})
+    key = "concurrent-same-key"
+    with lab.guard() as (_, guard):
+        pending = [subprocess.Popen(lab.request(pod, "/tasks", body, key),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                   for pod in (writer, other)]
+        try:
+            wait("both API Pods waiting for the shared PostgreSQL guard", lambda: lab.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' "
+                "AND cardinality(pg_blocking_pids(pid)) > 0 "
+                "AND query LIKE 'SELECT id FROM scheduler_guard%'") == "2", seconds=8)
+            guard.stdin.write("COMMIT;\n\\q\n")
+            guard.stdin.flush()
+            guard.wait(timeout=6)
+            responses = []
+            for process in pending:
+                stdout, stderr = process.communicate(timeout=12)
+                check(process.returncode == 0, stderr)
+                responses.append(json.loads(stdout))
+        finally:
+            for process in pending:
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=8)
+    rows, occupancy = lab.observe(base)
+    check(len(rows) == 1 and occupancy == {"node-a": 0, "node-b": 1}, (rows, occupancy))
+    check(sorted(r["status"] for r in responses) == [200, 201], responses)
+    check({r["body"]["task"]["id"] for r in responses} == {rows[0]["id"]}, responses)
+    check(lab.sql("SELECT count(*) FROM public.task_submission_keys") == "1", "expected one persisted key")
+    conflict = write(lab, other, "/tasks", json.dumps({"name": "concurrent-same-key", "gpu_count": 2}), key)
+    check(conflict.get("status") == 409 and
+          conflict["body"]["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT", conflict)
+    check(lab.observe(base) == (rows, occupancy), "Body conflict changed tasks or occupancy")
+    print(json.dumps({"case": "two-pod-concurrent-same-key", "pods": [writer, other],
+                      "passed": True, "replies": responses, "body_conflict": conflict,
+                      "rows": relevant(rows), "occupancy": occupancy}), flush=True)
+
+def run(concurrent_only=False):
     lab = RetryLab("kubectl", "kind-mini-ai-chaos", NAMESPACE)
     namespace = lab.get("namespace", NAMESPACE)
     check(namespace["metadata"]["labels"].get("chaos-retry-fixture") == "true",
@@ -205,12 +252,20 @@ def run():
     passed = []
     with lab.port(other) as base:
         check(http(base, "/overview")[0] == 200, "Observer must be healthy")
+        if concurrent_only:
+            reset(lab)
+            concurrent_case(lab, writer, other, base)
+            return 0
         for scenario in scenarios:
-            lab.sql("TRUNCATE TABLE public.tasks RESTART IDENTITY")
+            reset(lab)
             passed.append(scenario(base))
     print(json.dumps({"acceptance_passed": sum(passed), "acceptance_total": len(passed)}), flush=True)
     return 0 if all(passed) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--concurrent-only", action="store_true")
+    sys.exit(run(parser.parse_args().concurrent_only))
