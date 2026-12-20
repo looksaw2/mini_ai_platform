@@ -195,3 +195,121 @@ async fn end_rejects_missing_id() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn idempotency_replay_returns_original_task_after_it_completes() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let original = client
+            .post(&url)
+            .header("Idempotency-Key", "replay-completed")
+            .json(&json!({"name":"训练甲","gpu_count":1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(original.status(), StatusCode::CREATED);
+        let original: Value = original.json().await.unwrap();
+        let id = original["task"]["id"].as_str().unwrap();
+        let complete = client
+            .post(format!("{url}/{id}/complete"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(complete.status(), StatusCode::OK);
+
+        let replay = client
+            .post(&url)
+            .header("Idempotency-Key", "replay-completed")
+            .header("Content-Type", "application/json")
+            .body(r#"{ "gpu_count": 1, "name": "训练甲" }"#)
+            .send()
+            .await
+            .unwrap();
+        let status = replay.status();
+        let replay: Value = replay.json().await.unwrap();
+        assert_eq!(replay["task"]["id"], id);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["task"]["status"], "COMPLETED");
+        assert_eq!(replay["task"]["current_node"], Value::Null);
+        let counts: (i64, i64) =
+            sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE status='RUNNING') FROM tasks")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(counts, (1, 0));
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotency_rejects_different_body_without_creating_task() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let submit = |body| {
+            client
+                .post(&url)
+                .header("Idempotency-Key", "conflicting-body")
+                .json(&body)
+                .send()
+        };
+        let original = submit(json!({"name":"训练甲","gpu_count":1}))
+            .await
+            .unwrap();
+        assert_eq!(original.status(), StatusCode::CREATED);
+        let original: Value = original.json().await.unwrap();
+        for changed in [
+            json!({"name":"训练乙","gpu_count":1}),
+            json!({"name":"训练甲","gpu_count":2}),
+            json!({"name":"训练甲","gpu_count":0}),
+            json!({"name":"训练甲","gpu_count":1,"metadata":{"version":2}}),
+        ] {
+            let conflict = submit(changed).await.unwrap();
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            let conflict: Value = conflict.json().await.unwrap();
+            assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_KEY_CONFLICT");
+            assert!(conflict["error"]["task"].is_null());
+        }
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM tasks")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids,
+            [uuid::Uuid::parse_str(original["task"]["id"].as_str().unwrap()).unwrap()]
+        );
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotency_key_can_be_reused_after_invalid_submission() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+        for (count, expected) in [(0, 422), (1, 201), (1, 200)] {
+            let response = client
+                .post(&url)
+                .header("Idempotency-Key", "retry-after-validation")
+                .json(&json!({"name":"训练","gpu_count":count}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+        }
+        server.abort();
+    })
+    .await;
+}

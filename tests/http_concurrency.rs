@@ -38,8 +38,8 @@ async fn hold_guard(pool: &PgPool) -> Transaction<'_, Postgres> {
 async fn wait_for_both(pool: &PgPool, markers: &[String]) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity
+            let waiting: (i64, i64) = sqlx::query_as(
+                "SELECT count(*), count(DISTINCT application_name) FROM pg_stat_activity
                  WHERE application_name = ANY($1) AND wait_event_type = 'Lock'
                    AND cardinality(pg_blocking_pids(pid)) > 0
                    AND query LIKE 'SELECT id FROM scheduler_guard%'",
@@ -48,7 +48,7 @@ async fn wait_for_both(pool: &PgPool, markers: &[String]) {
             .fetch_one(pool)
             .await
             .unwrap();
-            if waiting == 2 {
+            if waiting == (2, markers.len() as i64) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -207,4 +207,48 @@ async fn t9b_concurrent_end_has_one_winner() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn idempotency_same_key_on_two_processes_allocates_once() {
+    with_database(|url, schema| async move {
+        let (first, second, markers) = processes(&url, &schema, true).await;
+        let second = second.unwrap();
+        let pool = store::connect(url.parse().unwrap(), &schema).await.unwrap();
+        let client = Client::new();
+        let guard = hold_guard(&pool).await;
+        let both = [&first.base_url, &second.base_url].map(|base| {
+            tokio::spawn(request(
+                client
+                    .post(format!("{base}/tasks"))
+                    .header("Idempotency-Key", "two-process-race")
+                    .json(&json!({"name":"concurrent retry","gpu_count":1})),
+            ))
+        });
+        wait_for_both(&pool, &markers).await;
+        guard.commit().await.unwrap();
+        let [one, two] = both;
+        let (first_reply, second_reply) = (one.await.unwrap(), two.await.unwrap());
+        assert_eq!(first_reply.1["task"]["id"], second_reply.1["task"]["id"]);
+        let mut statuses = [first_reply.0, second_reply.0];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM tasks")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids,
+            [uuid::Uuid::parse_str(first_reply.1["task"]["id"].as_str().unwrap()).unwrap()]
+        );
+        assert_eq!(occupancy(&pool).await, [("node-b".into(), 1)]);
+        for base in [&first.base_url, &second.base_url] {
+            let (status, overview) = request(client.get(format!("{base}/overview"))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(overview["tasks"], json!([first_reply.1["task"]]));
+            assert_eq!(overview["nodes"][1]["allocated"], 1);
+        }
+    })
+    .await;
 }
