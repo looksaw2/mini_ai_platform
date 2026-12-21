@@ -85,9 +85,12 @@ pub fn simulation_router(pool: PgPool) -> axum::Router {
             id: id.clone(),
             label: "测试模拟集群".to_owned(),
             kind: ClusterKind::Simulation,
+            refresh_interval_ms: 0,
+            gpu_resource: None,
             provider: None,
             region: None,
         }],
         legacy_cluster: Some(id),
+        simulation_resource: None,
     })
 }

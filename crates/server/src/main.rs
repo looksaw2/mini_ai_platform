@@ -34,14 +34,7 @@ async fn run() -> Result<(), String> {
             }
             _ => "DATABASE_URL or DB_SCHEMA: database startup failed",
         })?;
-    let router = composition::router(
-        pool,
-        database,
-        &config.db_schema,
-        config.pool,
-        config.scheduler_concurrency_strategy,
-    )
-    .await?;
+    let router = composition::router(pool, database, &config).await?;
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|_| "BIND_ADDR: cannot bind configured address")?;

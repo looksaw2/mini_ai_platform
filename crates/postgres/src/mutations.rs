@@ -1,3 +1,4 @@
+use crate::SchedulerConcurrencyStrategy as Concurrency;
 use async_trait::async_trait;
 use platform_application::{
     StoreError,
@@ -10,16 +11,26 @@ use platform_domain::{
         decide_end,
     },
 };
-use platform_scheduler::queue::{Placement, QueuedTask, plan_queue};
+use platform_scheduler::{
+    GpuOrder, QueuePolicy, SchedulingPolicy,
+    queue::{Placement, QueuedTask},
+};
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{commit_error, database_error, overview};
 
+#[derive(Clone, Copy)]
+pub struct SchedulerSettings {
+    pub concurrency: Concurrency,
+    pub policy: SchedulingPolicy,
+    pub task_duration_ms: Option<u32>,
+}
+
 #[derive(Clone)]
 pub struct PgStore {
     pub(super) pool: PgPool,
-    strategy: crate::SchedulerConcurrencyStrategy,
+    settings: SchedulerSettings,
 }
 
 impl PgStore {
@@ -28,7 +39,18 @@ impl PgStore {
     }
 
     pub fn with_strategy(pool: PgPool, strategy: crate::SchedulerConcurrencyStrategy) -> Self {
-        Self { pool, strategy }
+        Self::with_settings(
+            pool,
+            SchedulerSettings {
+                concurrency: strategy,
+                policy: SchedulingPolicy::default(),
+                task_duration_ms: None,
+            },
+        )
+    }
+
+    pub fn with_settings(pool: PgPool, settings: SchedulerSettings) -> Self {
+        Self { pool, settings }
     }
 
     async fn begin_write(&self) -> Result<Transaction<'_, Postgres>, StoreError> {
@@ -36,8 +58,13 @@ impl PgStore {
     }
 
     async fn begin_mutation(&self) -> Result<Transaction<'_, Postgres>, StoreError> {
-        self.begin_transaction(self.strategy == crate::SchedulerConcurrencyStrategy::Global)
-            .await
+        // A later submit cannot see an uncommitted earlier queue_seq. Strict FIFO
+        // therefore serializes admission and scheduling across replicas.
+        self.begin_transaction(
+            self.settings.concurrency == Concurrency::Global
+                || self.settings.policy.queue == QueuePolicy::StrictFifo,
+        )
+        .await
     }
 
     async fn begin_transaction(
@@ -65,18 +92,33 @@ impl PgStore {
     }
 
     pub async fn reconcile_pending(&self) -> Result<(), StoreError> {
+        if self.settings.task_duration_ms.is_some() {
+            // Deadlines belong to the database, so any replica can resume the
+            // timer after a restart. Concurrent manual/automatic ends use the
+            // same task lock, transition checks and transactional backfill.
+            let due: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM tasks WHERE auto_complete_at <= statement_timestamp()
+                 ORDER BY auto_complete_at, queue_seq",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database_error)?;
+            for id in due {
+                self.end(id.into(), FinishAction::Complete).await?;
+            }
+        }
         let schedulable: bool = sqlx::query_scalar(
             "SELECT EXISTS (
-                 SELECT 1 FROM tasks queued
-                 WHERE queued.status = 'QUEUED' AND EXISTS (
-                     SELECT 1 FROM nodes node
-                     WHERE node.active AND (
-                         SELECT count(*) FROM simulated_gpus gpu
-                         WHERE gpu.node_id = node.id AND gpu.task_id IS NULL
-                     ) >= queued.gpu_count
-                 )
+                 SELECT 1 FROM tasks WHERE status = 'QUEUED'
+                   AND (NOT $1 OR queue_seq = (SELECT min(queue_seq) FROM tasks WHERE status = 'QUEUED'))
+                   AND gpu_count <= (
+                      SELECT count(*) FROM simulated_gpus g JOIN nodes n ON g.node_id = n.id
+                      WHERE n.active AND g.task_id IS NULL
+                      GROUP BY g.node_id ORDER BY count(*) DESC LIMIT 1
+                   )
              )",
         )
+        .bind(self.settings.policy.queue == QueuePolicy::StrictFifo)
         .fetch_one(&self.pool)
         .await
         .map_err(database_error)?;
@@ -84,7 +126,7 @@ impl PgStore {
             return Ok(());
         }
         let mut transaction = self.begin_mutation().await?;
-        let result = schedule_pending(&mut transaction, self.strategy).await;
+        let result = schedule_pending(&mut transaction, self.settings).await;
         finish_transaction(transaction, result).await
     }
 
@@ -169,7 +211,13 @@ impl PgStore {
                     .await
                     .map_err(database_error)?;
             for (id, capacity) in nodes {
-                resize_gpu_slots(&mut transaction, &id, Some(capacity)).await?;
+                resize_gpu_slots(
+                    &mut transaction,
+                    &id,
+                    Some(capacity),
+                    self.settings.policy.gpu_order,
+                )
+                .await?;
             }
         }
         transaction.commit().await.map_err(commit_error)
@@ -184,7 +232,7 @@ impl SimulationStore for PgStore {
 
     async fn submit(&self, request: ValidatedSubmit) -> Result<Task, StoreError> {
         let mut transaction = self.begin_mutation().await?;
-        let result = insert_task(&mut transaction, request, self.strategy).await;
+        let result = insert_task(&mut transaction, request, self.settings).await;
         finish_transaction(transaction, result).await
     }
 
@@ -221,7 +269,7 @@ impl SimulationStore for PgStore {
 
             let request = request?;
             let body = body.ok_or(StoreError::InvalidSubmissionJson)?;
-            let task = insert_task(&mut transaction, request, self.strategy).await?;
+            let task = insert_task(&mut transaction, request, self.settings).await?;
             sqlx::query(
                 "INSERT INTO task_submission_keys (idempotency_key, request_body, task_id)
                  VALUES ($1, $2, $3)",
@@ -289,8 +337,8 @@ impl SimulationStore for PgStore {
             if would_strand {
                 return Err(StoreError::QueueWouldStrand);
             }
-            resize_gpu_slots(&mut transaction, id.as_str(), capacity).await?;
-            schedule_pending(&mut transaction, self.strategy).await
+            resize_gpu_slots(&mut transaction, id.as_str(), capacity, self.settings.policy.gpu_order).await?;
+            schedule_pending(&mut transaction, self.settings).await
         }.await;
         finish_transaction(transaction, result).await
     }
@@ -302,7 +350,7 @@ impl SimulationStore for PgStore {
             let decision = decide_end(task.status, action);
             if let EndDecision::Apply(next_status) = decision {
                 let result =
-                    sqlx::query("UPDATE tasks SET status = $1 WHERE id = $2 AND status = $3")
+                    sqlx::query("UPDATE tasks SET status = $1, auto_complete_at = NULL WHERE id = $2 AND status = $3")
                         .bind(status_name(next_status))
                         .bind(id.as_uuid())
                         .bind(status_name(task.status))
@@ -318,7 +366,7 @@ impl SimulationStore for PgStore {
                     .execute(&mut *transaction)
                     .await
                     .map_err(database_error)?;
-                schedule_pending(&mut transaction, self.strategy).await?;
+                schedule_pending(&mut transaction, self.settings).await?;
             }
             Ok(EndResult { decision, task })
         }
@@ -338,6 +386,7 @@ async fn resize_gpu_slots(
     connection: &mut PgConnection,
     node_id: &str,
     capacity: Option<i16>,
+    order: GpuOrder,
 ) -> Result<(), StoreError> {
     let Some(capacity) = capacity else {
         return Ok(());
@@ -386,7 +435,9 @@ async fn resize_gpu_slots(
              FROM tasks
              WHERE status = 'RUNNING' AND assigned_node_id = $1
          ), assigned AS (
-             SELECT running.id, (running.first_gpu + slot.gpu_offset)::SMALLINT AS gpu_index
+             SELECT running.id,
+                    (CASE WHEN $3 THEN $2::INTEGER - 1 - (running.first_gpu + slot.gpu_offset)
+                          ELSE running.first_gpu + slot.gpu_offset END)::SMALLINT AS gpu_index
              FROM running
              CROSS JOIN LATERAL generate_series(0, running.gpu_count::INTEGER - 1) AS slot(gpu_offset)
          )
@@ -395,6 +446,8 @@ async fn resize_gpu_slots(
          WHERE gpu.node_id = $1 AND gpu.gpu_index = assigned.gpu_index",
     )
     .bind(node_id)
+    .bind(i32::from(capacity))
+    .bind(order == GpuOrder::HighestFirst)
     .execute(&mut *connection)
     .await
     .map_err(database_error)?;
@@ -404,7 +457,7 @@ async fn resize_gpu_slots(
 async fn insert_task(
     connection: &mut PgConnection,
     request: ValidatedSubmit,
-    strategy: crate::SchedulerConcurrencyStrategy,
+    settings: SchedulerSettings,
 ) -> Result<Task, StoreError> {
     if request.gpu_count > max_capacity(connection).await? as u16 {
         return Err(StoreError::InvalidSubmission(
@@ -419,7 +472,7 @@ async fn insert_task(
         .execute(&mut *connection)
         .await
         .map_err(database_error)?;
-    schedule_pending(connection, strategy).await?;
+    schedule_pending(connection, settings).await?;
     read_task(connection, id).await
 }
 
@@ -517,20 +570,11 @@ async fn lock_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, St
 
 async fn schedule_pending(
     connection: &mut PgConnection,
-    strategy: crate::SchedulerConcurrencyStrategy,
+    settings: SchedulerSettings,
 ) -> Result<(), StoreError> {
-    match strategy {
-        crate::SchedulerConcurrencyStrategy::Global => schedule_pending_global(connection).await,
-        crate::SchedulerConcurrencyStrategy::Node => {
-            schedule_pending_fine_grained(connection, true).await
-        }
-        crate::SchedulerConcurrencyStrategy::Gpu => {
-            schedule_pending_fine_grained(connection, false).await
-        }
+    if settings.concurrency != Concurrency::Global {
+        return schedule_pending_fine_grained(connection, settings).await;
     }
-}
-
-async fn schedule_pending_global(connection: &mut PgConnection) -> Result<(), StoreError> {
     let nodes = sqlx::query_as::<_, (String, i16)>("SELECT id, capacity FROM nodes WHERE active")
         .fetch_all(&mut *connection)
         .await
@@ -565,57 +609,54 @@ async fn schedule_pending_global(connection: &mut PgConnection) -> Result<(), St
         .collect::<Vec<_>>();
     let capacities = node_capacities(&nodes, &tasks).map_err(|_| StoreError::Invariant)?;
 
-    for placement in plan_queue(&queue, &capacities) {
+    for placement in settings.policy.plan_queue(&queue, &capacities) {
         let gpu_count = queue
             .iter()
             .find(|task| task.id == placement.task_id)
             .ok_or(StoreError::Invariant)?
             .gpu_count;
-        if !place_task(connection, placement, gpu_count, false, false).await? {
+        if !place_task(connection, placement, gpu_count, settings).await? {
             return Err(StoreError::Invariant);
         }
     }
     Ok(())
 }
 
-#[derive(FromRow)]
-struct QueueRow {
-    id: Uuid,
-    gpu_count: i16,
-}
-
 async fn schedule_pending_fine_grained(
     connection: &mut PgConnection,
-    lock_node: bool,
+    settings: SchedulerSettings,
 ) -> Result<(), StoreError> {
-    let queue: Vec<QueueRow> = sqlx::query_as(
-        "SELECT id, gpu_count FROM tasks WHERE status = 'QUEUED' ORDER BY queue_seq",
-    )
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(database_error)?;
+    let rows: Vec<(Uuid, i16, i64)> =
+        sqlx::query_as("SELECT id, gpu_count, queue_seq FROM tasks WHERE status = 'QUEUED'")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(database_error)?;
+    let mut queue = rows
+        .into_iter()
+        .map(|(id, count, queue_seq)| {
+            Ok(QueuedTask {
+                id: id.into(),
+                gpu_count: count.try_into().map_err(|_| StoreError::Invariant)?,
+                queue_seq,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    settings.policy.queue.sort(&mut queue);
     for task in queue {
-        let gpu_count = task
-            .gpu_count
-            .try_into()
-            .map_err(|_| StoreError::Invariant)?;
         let capacities = available_capacities(connection).await?;
-        let candidates = best_fit_candidates(&capacities, gpu_count);
-        for node_id in &candidates {
-            if place_task(
-                connection,
-                Placement {
-                    task_id: task.id.into(),
-                    node_id: node_id.clone(),
-                },
-                gpu_count,
-                lock_node,
-                true,
-            )
-            .await?
-            {
+        let mut placed = false;
+        for node_id in settings.policy.candidates(&capacities, task.gpu_count) {
+            let placement = Placement {
+                task_id: task.id,
+                node_id,
+            };
+            if place_task(connection, placement, task.gpu_count, settings).await? {
+                placed = true;
                 break;
             }
+        }
+        if !placed && settings.policy.queue == QueuePolicy::StrictFifo {
+            break;
         }
     }
     Ok(())
@@ -653,33 +694,19 @@ async fn available_capacities(
         .collect()
 }
 
-fn best_fit_candidates(nodes: &[NodeCapacity], gpu_count: u16) -> Vec<NodeId> {
-    let mut candidates = nodes
-        .iter()
-        .filter(|node| node.free >= gpu_count)
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|node| (node.free - gpu_count, node.id.as_str()));
-    candidates.into_iter().map(|node| node.id.clone()).collect()
-}
-
 async fn place_task(
     connection: &mut PgConnection,
     placement: Placement,
     gpu_count: u16,
-    lock_node: bool,
-    skip_locked: bool,
+    settings: SchedulerSettings,
 ) -> Result<bool, StoreError> {
     sqlx::query("SAVEPOINT gpu_placement")
         .execute(&mut *connection)
         .await
         .map_err(database_error)?;
 
-    if lock_node {
-        let query = if skip_locked {
-            "SELECT id FROM nodes WHERE id = $1 AND active FOR UPDATE SKIP LOCKED"
-        } else {
-            "SELECT id FROM nodes WHERE id = $1 AND active FOR UPDATE"
-        };
+    if settings.concurrency == Concurrency::Node {
+        let query = "SELECT id FROM nodes WHERE id = $1 AND active FOR UPDATE SKIP LOCKED";
         let node: Option<String> = sqlx::query_scalar(query)
             .bind(placement.node_id.as_str())
             .fetch_optional(&mut *connection)
@@ -691,16 +718,21 @@ async fn place_task(
         }
     }
 
-    let query = if skip_locked {
-        "SELECT gpu_index FROM simulated_gpus
-         WHERE node_id = $1 AND task_id IS NULL
-         ORDER BY gpu_index LIMIT $2 FOR UPDATE SKIP LOCKED"
-    } else {
-        "SELECT gpu_index FROM simulated_gpus
-         WHERE node_id = $1 AND task_id IS NULL
-         ORDER BY gpu_index LIMIT $2 FOR UPDATE"
+    // Only constant SQL fragments from the typed policy enter the query.
+    let order = match settings.policy.gpu_order {
+        GpuOrder::LowestFirst => "ASC",
+        GpuOrder::HighestFirst => "DESC",
     };
-    let gpu_indices: Vec<i16> = sqlx::query_scalar(query)
+    let lock = match settings.concurrency {
+        Concurrency::Global => "FOR UPDATE",
+        Concurrency::Node | Concurrency::Gpu => "FOR UPDATE SKIP LOCKED",
+    };
+    let query = format!(
+        "SELECT gpu_index FROM simulated_gpus
+         WHERE node_id = $1 AND task_id IS NULL
+         ORDER BY gpu_index {order} LIMIT $2 {lock}"
+    );
+    let gpu_indices: Vec<i16> = sqlx::query_scalar(&query)
         .bind(placement.node_id.as_str())
         .bind(i64::from(gpu_count))
         .fetch_all(&mut *connection)
@@ -712,11 +744,13 @@ async fn place_task(
     }
 
     let result = sqlx::query(
-        "UPDATE tasks SET status = 'RUNNING', assigned_node_id = $1
+        "UPDATE tasks SET status = 'RUNNING', assigned_node_id = $1,
+             auto_complete_at = statement_timestamp() + $3::bigint * interval '1 millisecond'
          WHERE id = $2 AND status = 'QUEUED'",
     )
     .bind(placement.node_id.as_str())
     .bind(placement.task_id.as_uuid())
+    .bind(settings.task_duration_ms.map(i64::from))
     .execute(&mut *connection)
     .await
     .map_err(database_error)?;

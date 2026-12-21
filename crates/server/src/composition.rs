@@ -14,7 +14,7 @@ use platform_http::{Authentication, Cluster, ClusterKind, RouterConfig};
 use platform_kubernetes::{Kubernetes, KubernetesConfig};
 use platform_oidc::{OidcConfig, OidcProvider, endpoint};
 use platform_postgres::{
-    PgJobs, PgSessions, PgStore, PoolSettings, SchedulerConcurrencyStrategy, connect_with_settings,
+    PgJobs, PgSessions, PgStore, SchedulerConcurrencyStrategy, connect_with_settings,
     valid_schema_name,
 };
 use serde::Deserialize;
@@ -84,6 +84,7 @@ struct RealCluster {
     api_url: Url,
     namespace: String,
     gpu_resource: String,
+    scheduler_name: Option<String>,
     job_image: String,
     job_command: Option<Vec<String>>,
     job_args: Option<Vec<String>>,
@@ -157,7 +158,7 @@ fn simulations() -> Result<BTreeMap<String, Simulation>, &'static str> {
 
 type Backends = BTreeMap<String, Arc<dyn JobBackend>>;
 
-fn kubernetes() -> Result<(Vec<Cluster>, Backends), &'static str> {
+fn kubernetes(refresh_interval_ms: u32) -> Result<(Vec<Cluster>, Backends), &'static str> {
     let mut catalog = Vec::new();
     let mut backends = Backends::new();
     if env::var_os("KUBE_CLUSTERS_JSON").is_none() {
@@ -201,7 +202,8 @@ fn kubernetes() -> Result<(Vec<Cluster>, Backends), &'static str> {
         let config = KubernetesConfig {
             api_url: entry.api_url,
             namespace: entry.namespace,
-            gpu_resource: entry.gpu_resource,
+            gpu_resource: entry.gpu_resource.clone(),
+            scheduler_name: entry.scheduler_name,
             job_image: entry.job_image,
             job_command: entry.job_command,
             job_args: entry.job_args,
@@ -218,6 +220,8 @@ fn kubernetes() -> Result<(Vec<Cluster>, Backends), &'static str> {
             kind: ClusterKind::Kubernetes,
             provider: entry.provider,
             region: entry.region,
+            refresh_interval_ms,
+            gpu_resource: Some(entry.gpu_resource),
         });
         backends.insert(id, Arc::new(backend));
     }
@@ -284,12 +288,10 @@ fn optional_env(name: &'static str) -> Result<Option<String>, &'static str> {
 pub async fn router(
     pool: PgPool,
     database: PgConnectOptions,
-    default_schema: &str,
-    settings: PoolSettings,
-    scheduler_strategy: SchedulerConcurrencyStrategy,
+    config: &crate::config::AppConfig,
 ) -> Result<axum::Router, &'static str> {
     let auth = authentication(&pool)?;
-    let (real_catalog, kubernetes) = kubernetes()?;
+    let (real_catalog, kubernetes) = kubernetes(config.refresh_interval_ms)?;
     if auth.is_none() && !kubernetes.is_empty() {
         return Err("KUBE_CLUSTERS_JSON requires OIDC configuration");
     }
@@ -319,25 +321,14 @@ pub async fn router(
     let mut simulations = BTreeMap::<String, Arc<dyn SimulationStore>>::new();
     let mut catalog = Vec::new();
     for (id, definition) in definitions {
-        let simulation_pool = if definition.schema == default_schema {
+        let simulation_pool = if definition.schema == config.db_schema {
             pool.clone()
         } else {
-            connect_with_settings(database.clone(), &definition.schema, settings)
+            connect_with_settings(database.clone(), &definition.schema, config.pool)
                 .await
                 .map_err(|_| "SIM_CLUSTERS_JSON: could not open or migrate configured schema")?
         };
-        let store = PgStore::with_strategy(simulation_pool, scheduler_strategy);
-        if scheduler_strategy != SchedulerConcurrencyStrategy::Global {
-            let reconciler = store.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(reconcile_interval).await;
-                    if let Err(error) = reconciler.reconcile_pending().await {
-                        eprintln!("scheduler queue reconciliation failed: {error:?}");
-                    }
-                }
-            });
-        }
+        let store = PgStore::with_settings(simulation_pool, config.scheduler);
         let node_locations = definition
             .node_locations
             .as_ref()
@@ -355,12 +346,32 @@ pub async fn router(
             .transpose()?;
         store.bind_simulation(&id, definition.initial_nodes.as_ref(), node_locations.as_ref()).await
             .map_err(|_| "SIM_CLUSTERS_JSON: schema is bound to another cluster or its inventory could not be initialized")?;
+        // A policy change may unblock tasks even if the next request is a read.
+        store
+            .reconcile_pending()
+            .await
+            .map_err(|_| "SIM_CLUSTERS_JSON: initial scheduling failed")?;
+        if config.scheduler.concurrency != SchedulerConcurrencyStrategy::Global
+            || config.scheduler.task_duration_ms.is_some()
+        {
+            let reconciler = store.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(reconcile_interval).await;
+                    if let Err(error) = reconciler.reconcile_pending().await {
+                        eprintln!("scheduler queue reconciliation failed: {error:?}");
+                    }
+                }
+            });
+        }
         catalog.push(Cluster {
             id: id.clone(),
             label: definition.label,
             kind: ClusterKind::Simulation,
             provider: definition.provider,
             region: definition.region,
+            refresh_interval_ms: config.refresh_interval_ms,
+            gpu_resource: config.simulation_resource.clone(),
         });
         simulations.insert(id, Arc::new(store));
     }
@@ -375,5 +386,6 @@ pub async fn router(
         kubernetes,
         catalog,
         legacy_cluster,
+        simulation_resource: config.simulation_resource.clone(),
     }))
 }

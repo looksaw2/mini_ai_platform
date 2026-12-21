@@ -83,8 +83,18 @@ async fn scheduler_submit_complete_throughput() {
         .execute(&pool)
         .await
         .unwrap();
-        let first = ApiProcess::launch_with_strategy(&url, &schema, &strategy).await;
-        let second = ApiProcess::launch_with_strategy(&url, &schema, &strategy).await;
+        let options = [
+            ("SCHEDULER_PLACEMENT_STRATEGY", "best_fit"),
+            ("SCHEDULER_QUEUE_POLICY", "backfill"),
+            ("SCHEDULER_TIE_BREAK", "name_asc"),
+            ("SCHEDULER_GPU_ORDER", "lowest_first"),
+            ("SCHEDULER_RECONCILE_INTERVAL_MS", "100"),
+        ].map(|(key, default)| (key, env::var(key).unwrap_or_else(|_| default.to_owned())));
+        let mut settings = vec![("SCHEDULER_CONCURRENCY_STRATEGY", strategy.as_str())];
+        settings.extend(options.iter().map(|(key, value)| (*key, value.as_str())));
+        println!("benchmark settings {settings:?}");
+        let first = ApiProcess::launch_configured(&url, &schema, &settings).await;
+        let second = ApiProcess::launch_configured(&url, &schema, &settings).await;
         let bases = [first.base_url.clone(), second.base_url.clone()];
         let client = Client::new();
         let query_pool = pool.clone();
@@ -149,6 +159,11 @@ async fn scheduler_submit_complete_throughput() {
             queue_wait_ms.extend(queue_waits);
         }
         let elapsed = started.elapsed();
+        let results: (i64,i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM tasks WHERE status = 'COMPLETED'),
+                    (SELECT count(*) FROM simulated_gpus WHERE task_id IS NOT NULL)"
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(results,(total as i64,0));
         let mut submission_p50 = submission_ms.clone();
         let mut submission_p95 = submission_ms.clone();
         let mut completion_p50 = completion_ms.clone();

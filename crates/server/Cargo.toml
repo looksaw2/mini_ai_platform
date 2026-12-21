@@ -14,6 +14,7 @@ platform-http.workspace = true
 platform-kubernetes.workspace = true
 platform-oidc.workspace = true
 platform-postgres.workspace = true
+platform-scheduler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

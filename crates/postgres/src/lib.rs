@@ -7,7 +7,7 @@ mod overview;
 
 pub use identity::PgSessions;
 pub use jobs::PgJobs;
-pub use mutations::PgStore;
+pub use mutations::{PgStore, SchedulerSettings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerConcurrencyStrategy {

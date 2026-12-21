@@ -146,6 +146,21 @@ async fn processes_with_strategy(
     dual: bool,
     strategy: &str,
 ) -> (ApiProcess, Option<ApiProcess>, Vec<String>) {
+    processes_with_settings(
+        url,
+        schema,
+        dual,
+        &[("SCHEDULER_CONCURRENCY_STRATEGY", strategy)],
+    )
+    .await
+}
+
+async fn processes_with_settings(
+    url: &str,
+    schema: &str,
+    dual: bool,
+    settings: &[(&str, &str)],
+) -> (ApiProcess, Option<ApiProcess>, Vec<String>) {
     let mut markers = Vec::new();
     let mut launch = |suffix| {
         let marker = format!("{schema}_{suffix}");
@@ -156,18 +171,10 @@ async fn processes_with_strategy(
         dsn
     };
     let first_dsn = launch("a");
-    let first = if strategy == "global" {
-        ApiProcess::launch(first_dsn.as_str(), schema).await
-    } else {
-        ApiProcess::launch_with_strategy(first_dsn.as_str(), schema, strategy).await
-    };
+    let first = ApiProcess::launch_configured(first_dsn.as_str(), schema, settings).await;
     let second = if dual {
         let second_dsn = launch("b");
-        Some(if strategy == "global" {
-            ApiProcess::launch(second_dsn.as_str(), schema).await
-        } else {
-            ApiProcess::launch_with_strategy(second_dsn.as_str(), schema, strategy).await
-        })
+        Some(ApiProcess::launch_configured(second_dsn.as_str(), schema, settings).await)
     } else {
         None
     };
@@ -210,6 +217,70 @@ async fn wait_for_task_status(pool: &PgPool, id: uuid::Uuid, expected: &str) {
     })
     .await
     .expect("queued task should be promoted by the scheduler reconciler");
+}
+
+#[tokio::test]
+async fn strict_fifo_waits_for_an_uncommitted_head_across_replicas() {
+    for mode in ["node", "gpu"] {
+        with_database(move |url, schema| async move {
+            let (first, second, markers) = processes_with_settings(
+                &url,
+                &schema,
+                true,
+                &[
+                    ("SCHEDULER_CONCURRENCY_STRATEGY", mode),
+                    ("SCHEDULER_QUEUE_POLICY", "strict_fifo"),
+                ],
+            )
+            .await;
+            let second = second.unwrap();
+            let client = Client::new();
+            submit(&client, &first.base_url, 4).await;
+            let pool = store::connect(url.parse().unwrap(), &schema).await.unwrap();
+            // The new head already has its sequence but other writers cannot see it yet.
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT id FROM scheduler_guard WHERE id = 1 FOR SHARE")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let head = uuid::Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO tasks(id,name,gpu_count,status) VALUES ($1,'head',4,'QUEUED')",
+            )
+            .bind(head)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let arrivals = [&first.base_url, &second.base_url].map(|base| {
+                tokio::spawn(request(
+                    client
+                        .post(format!("{base}/tasks"))
+                        .json(&json!({"name":"later","gpu_count":1})),
+                ))
+            });
+            wait_for_both_queries(
+                &pool,
+                &markers,
+                "SELECT id FROM scheduler_guard WHERE id = 1 FOR UPDATE",
+            )
+            .await;
+            tx.commit().await.unwrap();
+            for arrival in arrivals {
+                let (status, result) = arrival.await.unwrap();
+                assert_eq!(status, StatusCode::CREATED);
+                assert_eq!(result["task"]["status"], "QUEUED");
+            }
+            assert_eq!(occupancy(&pool).await, [("node-a".into(), 4)]);
+            let (status, _) =
+                request(client.post(format!("{}/tasks/{head}/cancel", first.base_url))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                occupancy(&pool).await,
+                [("node-a".into(), 4), ("node-b".into(), 2)]
+            );
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

@@ -15,6 +15,7 @@ pub struct KubernetesConfig {
     pub api_url: Url,
     pub namespace: String,
     pub gpu_resource: String,
+    pub scheduler_name: Option<String>,
     pub job_image: String,
     pub job_command: Option<Vec<String>>,
     pub job_args: Option<Vec<String>>,
@@ -44,6 +45,10 @@ impl Kubernetes {
             || !api_url.username().is_empty()
             || api_url.password().is_some()
             || !valid_namespace(&config.namespace)
+            || config
+                .scheduler_name
+                .as_deref()
+                .is_some_and(|name| name.len() > 253 || !name.split('.').all(valid_namespace))
             || !config.gpu_resource.contains('/')
             || config.job_image.trim().is_empty()
             || config.request_timeout.is_zero()
@@ -175,21 +180,7 @@ impl JobBackend for Kubernetes {
     }
 
     async fn create(&self, id: Uuid, spec: &WorkloadSpec) -> Result<LiveJob, BackendUnavailable> {
-        let manifest = match &spec.manifest_yaml {
-            Some(yaml) => {
-                let prepared = parse_manifest(yaml, &self.config.gpu_resource)
-                    .map_err(|_| BackendUnavailable)?;
-                if prepared.kind != spec.kind
-                    || prepared.name != spec.name
-                    || prepared.gpu_count != spec.gpu_count
-                {
-                    return Err(BackendUnavailable);
-                }
-                managed_manifest(yaml, &self.config.gpu_resource, id)?
-            }
-            None if spec.kind == WorkloadKind::Job => self.form_job_manifest(id, spec.gpu_count),
-            None => return Err(BackendUnavailable),
-        };
+        let manifest = self.workload_manifest(id, spec)?;
         let kind = spec.kind;
         let response = self
             .request(Method::POST, &self.resource_path(kind))
@@ -261,6 +252,32 @@ impl JobBackend for Kubernetes {
 }
 
 impl Kubernetes {
+    fn workload_manifest(
+        &self,
+        id: Uuid,
+        spec: &WorkloadSpec,
+    ) -> Result<Value, BackendUnavailable> {
+        let mut manifest = match &spec.manifest_yaml {
+            Some(yaml) => {
+                let prepared = parse_manifest(yaml, &self.config.gpu_resource)
+                    .map_err(|_| BackendUnavailable)?;
+                if prepared.kind != spec.kind
+                    || prepared.name != spec.name
+                    || prepared.gpu_count != spec.gpu_count
+                {
+                    return Err(BackendUnavailable);
+                }
+                managed_manifest(yaml, &self.config.gpu_resource, id)?
+            }
+            None if spec.kind == WorkloadKind::Job => self.form_job_manifest(id, spec.gpu_count),
+            None => return Err(BackendUnavailable),
+        };
+        if let Some(scheduler) = &self.config.scheduler_name {
+            manifest["spec"]["template"]["spec"]["schedulerName"] = json!(scheduler);
+        }
+        Ok(manifest)
+    }
+
     fn form_job_manifest(&self, id: Uuid, gpu_count: u16) -> Value {
         let count = gpu_count.to_string();
         let resources = BTreeMap::from([(self.config.gpu_resource.as_str(), count)]);
@@ -420,9 +437,13 @@ fn parse_manifest(yaml: &str, gpu_resource: &str) -> Result<WorkloadSpec, Manife
         }
         gpu_per_pod = gpu_per_pod.checked_add(count).ok_or(ManifestError)?;
     }
-    let replicas = match kind {
-        WorkloadKind::Job => spec["parallelism"].as_u64().unwrap_or(1),
-        WorkloadKind::Deployment => spec["replicas"].as_u64().unwrap_or(1),
+    let replicas_key = match kind {
+        WorkloadKind::Job => "parallelism",
+        WorkloadKind::Deployment => "replicas",
+    };
+    let replicas = match spec.get(replicas_key) {
+        None => 1,
+        Some(value) => value.as_u64().ok_or(ManifestError)?,
     };
     if replicas == 0 {
         return Err(ManifestError);
@@ -589,6 +610,61 @@ fn workload_status(resource: &Value, kind: WorkloadKind) -> JobStatus {
 mod manifest_tests {
     use super::*;
     use platform_application::jobs::WorkloadKind;
+
+    #[test]
+    fn cluster_scheduler_applies_to_forms_and_uploaded_workloads() {
+        let config = |name: Option<&str>| KubernetesConfig {
+            api_url: "https://cluster.test".parse().unwrap(),
+            namespace: "training".into(),
+            gpu_resource: "nvidia.com/gpu".into(),
+            scheduler_name: name.map(str::to_owned),
+            job_image: "trainer:v1".into(),
+            job_command: None,
+            job_args: None,
+            job_backoff_limit: 0,
+            node_locations: BTreeMap::new(),
+            request_timeout: Duration::from_secs(2),
+        };
+        for name in ["bad scheduler", "a..b", ""] {
+            assert!(Kubernetes::new(config(Some(name)), "test".into(), None).is_err());
+        }
+        let form = WorkloadSpec {
+            name: "train".into(),
+            gpu_count: 1,
+            kind: WorkloadKind::Job,
+            manifest_yaml: None,
+        };
+        let path = "/spec/template/spec/schedulerName";
+        for name in [None, Some("batch.gpu-scheduler")] {
+            let backend = Kubernetes::new(config(name), "test".into(), None).unwrap();
+            let manifest = backend.workload_manifest(Uuid::nil(), &form).unwrap();
+            assert_eq!(manifest.pointer(path).and_then(Value::as_str), name);
+            for (version, kind) in [("batch/v1", "Job"), ("apps/v1", "Deployment")] {
+                let yaml = json!({
+                    "apiVersion":version, "kind": kind, "metadata":{"name":"test"},
+                    "spec":{"template":{"spec":{"schedulerName":"submitted", "containers":[{
+                        "image":"trainer:v1", "name":"test", "resources":{"limits":{"nvidia.com/gpu":1}}
+                    }]}}}
+                }).to_string();
+                let spec = backend.prepare_manifest(&yaml).unwrap();
+                let managed = backend.workload_manifest(Uuid::nil(), &spec).unwrap();
+                assert_eq!(managed.pointer(path).unwrap(), name.unwrap_or("submitted"));
+                assert!(managed.pointer("/spec/template/spec/nodeName").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_replica_counts_are_not_treated_as_one() {
+        let job = include_str!("../../../examples/kubernetes/gpu-job.yaml");
+        for invalid in ["-1", "1.5", "false", "null"] {
+            let yaml = job.replace("parallelism: 1", &format!("parallelism: {invalid}"));
+            assert!(
+                parse_manifest(&yaml, "nvidia.com/gpu").is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn checked_in_gpu_job_yaml_is_accepted_by_the_workload_parser() {

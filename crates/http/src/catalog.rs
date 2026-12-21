@@ -10,6 +10,8 @@ pub struct Cluster {
     pub kind: ClusterKind,
     pub provider: Option<String>,
     pub region: Option<String>,
+    pub refresh_interval_ms: u32,
+    pub gpu_resource: Option<String>,
 }
 
 #[derive(Clone, Serialize)]

@@ -12,11 +12,21 @@ pub struct ApiProcess {
 }
 
 impl ApiProcess {
+    #[allow(dead_code)] // Some test binaries only launch explicit policy combinations.
     pub async fn launch(database_url: &str, schema: &str) -> Self {
-        Self::launch_with_strategy(database_url, schema, "global").await
+        Self::launch_configured(
+            database_url,
+            schema,
+            &[("SCHEDULER_CONCURRENCY_STRATEGY", "global")],
+        )
+        .await
     }
 
-    pub async fn launch_with_strategy(database_url: &str, schema: &str, strategy: &str) -> Self {
+    pub async fn launch_configured(
+        database_url: &str,
+        schema: &str,
+        settings: &[(&str, &str)],
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut bind: SocketAddr = std::env::var("TEST_BIND_ADDR")
             .expect("set TEST_BIND_ADDR")
@@ -29,13 +39,13 @@ impl ApiProcess {
             .env("DATABASE_URL", database_url)
             .env("MINI_AI_DISABLE_DOTENV", "1")
             .env("DB_SCHEMA", schema)
-            .env("SCHEDULER_CONCURRENCY_STRATEGY", strategy)
             .env(
                 "SIM_CLUSTERS_JSON",
                 crate::common::simulation_fixture(schema),
             )
             .env("SIM_LEGACY_CLUSTER_ID", "simulation")
             .env("BIND_ADDR", bind.to_string())
+            .envs(settings.iter().copied())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()

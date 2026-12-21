@@ -1,4 +1,24 @@
+use crate::{PlacementStrategy, SchedulingPolicy, TieBreak};
 use platform_domain::cluster::{NodeCapacity, NodeId};
+
+impl SchedulingPolicy {
+    /// A deterministic fallback order also lets concurrent schedulers skip locked nodes.
+    pub fn candidates(self, nodes: &[NodeCapacity], gpu_count: u16) -> Vec<NodeId> {
+        let mut eligible = eligible_nodes(nodes, gpu_count);
+        eligible.sort_unstable_by(|a, b| {
+            let score = match self.placement {
+                PlacementStrategy::BestFit => a.free.cmp(&b.free),
+                PlacementStrategy::WorstFit => b.free.cmp(&a.free),
+                PlacementStrategy::FirstFit => std::cmp::Ordering::Equal,
+            };
+            score.then_with(|| match self.tie_break {
+                TieBreak::NameAsc => a.id.cmp(&b.id),
+                TieBreak::NameDesc => b.id.cmp(&a.id),
+            })
+        });
+        eligible.into_iter().map(|node| node.id.clone()).collect()
+    }
+}
 
 pub fn eligible_nodes(nodes: &[NodeCapacity], gpu_count: u16) -> Vec<&NodeCapacity> {
     nodes.iter().filter(|node| node.fits(gpu_count)).collect()
@@ -52,10 +72,10 @@ mod tests {
 }
 
 pub fn best_fit(nodes: &[NodeCapacity], gpu_count: u16) -> Option<NodeId> {
-    eligible_nodes(nodes, gpu_count)
+    SchedulingPolicy::default()
+        .candidates(nodes, gpu_count)
         .into_iter()
-        .min_by_key(|node| (node.free - gpu_count, node.id.as_str()))
-        .map(|node| node.id.clone())
+        .next()
 }
 
 #[cfg(test)]

@@ -1397,6 +1397,7 @@ dependencies = [
  "platform-kubernetes",
  "platform-oidc",
  "platform-postgres",
+ "platform-scheduler",
  "reqwest",
  "serde",
  "serde_json",
@@ -1741,6 +1742,7 @@ name = "platform-scheduler"
 version = "0.1.0"
 dependencies = [
  "platform-domain",
+ "serde",
 ]
 
 [[package]]

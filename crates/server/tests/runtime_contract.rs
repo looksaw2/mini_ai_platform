@@ -415,3 +415,32 @@ async fn migration_preserves_simulated_nodes_with_existing_tasks() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn invalid_policy_environment_prevents_startup() {
+    with_database(|url, schema| async move {
+        for (key, value) in [
+            ("SCHEDULER_PLACEMENT_STRATEGY", "roundish"),
+            ("SCHEDULER_QUEUE_POLICY", ""),
+            ("SCHEDULER_TIE_BREAK", "random"),
+            ("SCHEDULER_GPU_ORDER", "random"),
+            ("SIM_EXECUTION_MODE", "fast"),
+            ("SIM_TASK_DURATION_MS", "0"),
+            ("WEB_REFRESH_INTERVAL_MS", "-1"),
+            ("WEB_REFRESH_INTERVAL_MS", "2147483648"),
+            ("SIM_GPU_RESOURCE", "bad key"),
+        ] {
+            let output = timeout(
+                Duration::from_secs(2),
+                application(&url, &schema).env(key, value).output(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("server accepted {key}={value}"))
+            .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(key));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("LISTENING"));
+        }
+    })
+    .await;
+}

@@ -4,14 +4,18 @@ use percent_encoding::percent_decode_str;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use url::Url;
 
-use platform_postgres::{PoolSettings, SchedulerConcurrencyStrategy, valid_schema_name};
+use platform_postgres::{
+    PoolSettings, SchedulerConcurrencyStrategy, SchedulerSettings, valid_schema_name,
+};
 
 pub struct AppConfig {
     pub database_url: String,
     pub db_schema: String,
     pub bind_addr: SocketAddr,
     pub pool: PoolSettings,
-    pub scheduler_concurrency_strategy: SchedulerConcurrencyStrategy,
+    pub scheduler: SchedulerSettings,
+    pub simulation_resource: Option<String>,
+    pub refresh_interval_ms: u32,
 }
 
 #[derive(Debug)]
@@ -61,7 +65,74 @@ impl AppConfig {
                 variable: "SCHEDULER_CONCURRENCY_STRATEGY",
                 reason: "expected global, node or gpu",
             })?;
+        let policy = platform_scheduler::SchedulingPolicy {
+            placement: policy_setting(
+                &read,
+                "SCHEDULER_PLACEMENT_STRATEGY",
+                "expected best_fit, first_fit or worst_fit",
+            )?,
+            queue: policy_setting(
+                &read,
+                "SCHEDULER_QUEUE_POLICY",
+                "expected backfill, strict_fifo, smallest_first or largest_first",
+            )?,
+            tie_break: policy_setting(
+                &read,
+                "SCHEDULER_TIE_BREAK",
+                "expected name_asc or name_desc",
+            )?,
+            gpu_order: policy_setting(
+                &read,
+                "SCHEDULER_GPU_ORDER",
+                "expected lowest_first or highest_first",
+            )?,
+        };
         let number = |name, default| numeric_setting(read(name), name, default);
+        let duration_ms = number("SIM_TASK_DURATION_MS", 60_000)?;
+        let task_duration_ms = match read("SIM_EXECUTION_MODE").as_deref() {
+            None | Some("manual") => None,
+            Some("timed") => Some(duration_ms),
+            _ => {
+                return Err(ConfigError {
+                    variable: "SIM_EXECUTION_MODE",
+                    reason: "expected manual or timed",
+                });
+            }
+        };
+        let simulation_resource = match read("SIM_GPU_RESOURCE") {
+            None => None,
+            Some(key) if key == "auto" => None,
+            Some(key)
+                if key.split_once('/').is_some_and(|(domain, name)| {
+                    !domain.is_empty()
+                        && !name.is_empty()
+                        && key.len() <= 317
+                        && domain
+                            .bytes()
+                            .chain(name.bytes())
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+                }) =>
+            {
+                Some(key)
+            }
+            _ => {
+                return Err(ConfigError {
+                    variable: "SIM_GPU_RESOURCE",
+                    reason: "expected auto or a resource key such as nvidia.com/gpu",
+                });
+            }
+        };
+        let refresh_interval_ms = match read("WEB_REFRESH_INTERVAL_MS") {
+            None => 0,
+            Some(value) => value
+                .parse::<u32>()
+                .ok()
+                .filter(|&ms| ms <= i32::MAX as u32)
+                .ok_or(ConfigError {
+                    variable: "WEB_REFRESH_INTERVAL_MS",
+                    reason: "expected an integer from 0 to 2147483647",
+                })?,
+        };
         let pool = PoolSettings {
             max_connections: number("DB_POOL_MAX_CONNECTIONS", 10)?,
             acquire_timeout: Duration::from_secs(u64::from(number(
@@ -82,7 +153,13 @@ impl AppConfig {
             db_schema,
             bind_addr,
             pool,
-            scheduler_concurrency_strategy,
+            scheduler: SchedulerSettings {
+                concurrency: scheduler_concurrency_strategy,
+                policy,
+                task_duration_ms,
+            },
+            simulation_resource,
+            refresh_interval_ms,
         })
     }
 
@@ -116,6 +193,18 @@ impl AppConfig {
         }
         Ok(options)
     }
+}
+
+fn policy_setting<T: serde::de::DeserializeOwned + Default>(
+    read: &impl Fn(&str) -> Option<String>,
+    variable: &'static str,
+    reason: &'static str,
+) -> Result<T, ConfigError> {
+    let Some(value) = read(variable) else {
+        return Ok(T::default());
+    };
+    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&value))
+        .map_err(|_| ConfigError { variable, reason })
 }
 
 fn numeric_setting(
@@ -288,15 +377,15 @@ mod tests {
             })
         };
         assert_eq!(
-            load(None).unwrap().scheduler_concurrency_strategy,
+            load(None).unwrap().scheduler.concurrency,
             SchedulerConcurrencyStrategy::Node
         );
         assert_eq!(
-            load(Some("global")).unwrap().scheduler_concurrency_strategy,
+            load(Some("global")).unwrap().scheduler.concurrency,
             SchedulerConcurrencyStrategy::Global
         );
         assert_eq!(
-            load(Some("gpu")).unwrap().scheduler_concurrency_strategy,
+            load(Some("gpu")).unwrap().scheduler.concurrency,
             SchedulerConcurrencyStrategy::Gpu
         );
         assert_eq!(

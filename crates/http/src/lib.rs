@@ -27,6 +27,7 @@ pub struct RouterConfig {
     pub kubernetes: BTreeMap<String, Arc<dyn JobBackend>>,
     pub catalog: Vec<Cluster>,
     pub legacy_cluster: Option<String>,
+    pub simulation_resource: Option<String>,
 }
 
 #[derive(Clone)]
@@ -37,7 +38,10 @@ struct ConsoleState {
     catalog: Arc<[Cluster]>,
 }
 
-fn simulated_routes(store: Arc<dyn SimulationStore>) -> Router<ConsoleState> {
+fn simulated_routes(
+    store: Arc<dyn SimulationStore>,
+    resource: Option<String>,
+) -> Router<ConsoleState> {
     Router::new()
         .route("/tasks", post(tasks::submit))
         .route("/tasks/{id}/complete", post(tasks::complete))
@@ -48,6 +52,7 @@ fn simulated_routes(store: Arc<dyn SimulationStore>) -> Router<ConsoleState> {
             put(inventory::put).delete(inventory::remove),
         )
         .route("/nodes", put(inventory::put_manifest))
+        .layer(axum::Extension(tasks::SimulationResource(resource)))
         .with_state(store)
 }
 
@@ -69,9 +74,15 @@ pub fn router(config: RouterConfig) -> Router {
 
     for (id, store) in config.simulations {
         if config.legacy_cluster.as_deref() == Some(id.as_str()) {
-            router = router.nest("/api/v1", simulated_routes(store.clone()));
+            router = router.nest(
+                "/api/v1",
+                simulated_routes(store.clone(), config.simulation_resource.clone()),
+            );
         }
-        router = router.nest(&format!("/api/v1/clusters/{id}"), simulated_routes(store));
+        router = router.nest(
+            &format!("/api/v1/clusters/{id}"),
+            simulated_routes(store, config.simulation_resource.clone()),
+        );
     }
     router
         .route_layer(middleware::from_fn_with_state(
