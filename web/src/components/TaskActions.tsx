@@ -4,14 +4,15 @@ export type FinishAction = "complete" | "cancel";
 export type TaskActionsProps = {
   task: TaskView;
   busy: boolean;
+  allowComplete?: boolean;
   onAction: (id: string, action: FinishAction) => void;
 };
 
-export function TaskActions({ task, busy, onAction }: TaskActionsProps) {
-  if (task.status === "COMPLETED" || task.status === "CANCELED") return null;
+export function TaskActions({ task, busy, onAction, allowComplete = true }: TaskActionsProps) {
+  if (task.status !== "QUEUED" && task.status !== "RUNNING" && task.status !== "UNCONFIRMED") return null;
   return (
     <div className="task-actions">
-      {task.status === "RUNNING" && (
+      {allowComplete && task.status === "RUNNING" && (
         <button type="button" disabled={busy} aria-label={`完成 ${task.name}`}
           onClick={() => onAction(task.id, "complete")}>完成</button>
       )}

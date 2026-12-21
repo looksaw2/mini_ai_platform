@@ -82,3 +82,24 @@ tbody tr:last-child > * { border-bottom: 0; }
   .page-header { flex-wrap: wrap; align-items: flex-start; }
   .node, .submission { padding: 14px; }
 }
+
+.cluster-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .75rem;
+}
+
+select {
+  min-height: 2.5rem;
+  padding: .45rem .65rem;
+  border: 1px solid var(--border);
+  border-radius: .35rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+
+.node-editor { margin-top: 1rem; }
+.node-editor summary { cursor: pointer; padding: .5rem 0; }
+.node-editor .submit-form { display: flex; flex-wrap: wrap; }

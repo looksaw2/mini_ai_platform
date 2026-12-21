@@ -18,9 +18,9 @@ export function shouldRefresh(result: OperationResult): boolean {
 function feedbackText(operation: Operation, result: OperationResult): string {
   switch (result.kind) {
     case "accepted":
-      return result.task.status === "QUEUED"
-        ? "任务已受理，等待空闲 GPU。"
-        : "任务已受理并开始运行。";
+      if (result.task.status === "QUEUED") return "任务已受理，等待调度。";
+      if (result.task.status === "RUNNING") return "任务已受理并开始运行。";
+      return `任务已受理，当前状态为${statusLabel[result.task.status]}。`;
     case "ended":
       if (result.outcome === "already_applied") return "此操作已执行，任务状态已确认。";
       return operation === "complete" ? "任务已完成。" : "任务已取消。";
@@ -30,7 +30,7 @@ function feedbackText(operation: Operation, result: OperationResult): string {
       if (result.status === 409) {
         return result.error?.task
           ? `操作冲突，服务端当前状态为${statusLabel[result.error.task.status]}。`
-          : "任务状态已变化。";
+          : result.error?.message ?? "任务状态已变化。";
       }
       if (result.status === 404) return "任务不存在。请手动刷新核对。";
       if (result.status === 503) return result.error?.message ?? "服务暂不可用。请手动刷新核对。";

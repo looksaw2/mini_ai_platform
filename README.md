@@ -1,6 +1,6 @@
 # Mini AI Computing Platform
 
-用浏览器提交 GPU 任务、查看等待与节点占用，并完成或取消任务。模拟库存固定为 `node-a` 4 卡、`node-b` 2 卡。申请只在同一节点足额分配。调度从数据库受理序号最早的任务开始扫描，临时放不下的任务保留原位；每次分配按 Best Fit，余量并列时按节点名称。
+用浏览器提交 GPU 任务、查看等待与节点占用，并完成或取消模拟任务。登录后可切换到预配置的 Kubernetes 集群，查看 GPU 容量并提交或取消 Job。模拟库存初始为 `node-a` 4 卡、`node-b` 2 卡，管理员可在控制台增删节点、调整容量。申请只在同一节点足额分配。调度从数据库受理序号最早的任务开始扫描，临时放不下的任务保留原位；每次分配按 Best Fit，余量并列时按节点名称。
 
 Rust/Axum 提供 HTTP，SQLx/PostgreSQL 保存任务和跨进程调度锁。提交、结束、释放和补位在同一写事务处理；节点占用与任务列表来自一份快照。React 前端走同源 `/api/v1`，Vite 开发服务通过环境配置代理。API 进程可以使用同一个 schema 互相接替。
 
@@ -62,3 +62,21 @@ Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署�
 - 当前任务结束由人工触发。固定库存、单节点整卡分配和无抢占都来自 v0.2 题设。持续的小任务可能延长大任务等待。
 - [Kubernetes 接入设计](docs/kubernetes.md)和[Job 示例](examples/kubernetes/gpu-job.yaml)描述真实集群的职责、状态与诊断。
 - [一级规划 v0.2](docs/mini-ai-platform-plan-v0.2.md) · [实施与测试清单](docs/IMPLEMENT.md) · [验收索引](docs/implementation-evidence.md) · [候选与审批](docs/review-status.md)
+
+## 登录与集群接入
+
+- 在 Keycloak 建立应用专用 Realm，按需启用 User registration。创建启用 Standard flow 的机密 OIDC 客户端，要求 S256 PKCE，将有效重定向 URI 设为 `APP_PUBLIC_URL/api/v1/auth/callback`。给客户端配置 Group Membership mapper，将完整组路径作为 `groups` 写入 UserInfo。将模拟节点管理员加入 `OIDC_ADMIN_GROUP`，注册用户默认使用普通权限。也可接入提供相同 UserInfo 声明的 OIDC 服务。
+- 通过环境变量配置 OIDC、公开源地址和集群名单。正式环境的公开地址与 issuer 使用 HTTPS，前端同源反代 `/api`，保留浏览器 `Origin`。认证后的写请求必须携带正确的 `Origin`。登录事务和会话存于 PostgreSQL，会话有效期受 ID Token 到期时间限制。控制台退出会清除平台会话。
+- 集群名单由管理员部署时配置。每个集群的服务账号需要对 Nodes 的 `list` 权限，以及在工作负载命名空间对 Jobs 的 `list`、`get`、`create`、`delete` 权限。可给该 Namespace 配置资源配额与 Pod 安全策略。使用环境变量注入证书和 Token，在 Token 到期前滚动更新 API 实例。
+- 节点卡数读取 Kubernetes `status.allocatable` 中配置的扩展资源。默认示例资源使用 `nvidia.com/gpu`，调度、GPU 分配与进程运行由 Kubernetes 和设备插件负责。任务用集群预配置镜像，按卡数生成 GPU requests/limits。用户可操作自己提交的真实集群任务。取消调用 Kubernetes 前台级联删除，Pod 回收由 Kubernetes 异步执行。
+- 模拟节点容量由 PostgreSQL 保存。运行中任务占用会阻止节点移除或缩容，调整也须保留至少一个能容纳每项已排队任务的节点。移除节点保留历史任务引用。未配置 OIDC 时仍可运行现有本地模拟流程，模拟节点管理要求管理员会话。
+
+Keycloak 客户端配置见 [OIDC 端点与流程](https://www.keycloak.org/securing-apps/oidc-layers)，Job 与级联清理行为见 [Kubernetes Jobs](https://kubernetes.io/docs/concepts/workloads/controllers/job/)。
+
+### Keycloak 和 kind 验收
+
+使用启用自助注册的测试 Realm、上述管理员账号以及一个专用 kind 工作负载命名空间。验收集群需要两个节点分别暴露 4 和 2 单位的测试扩展资源，工作负载镜像须能启动长运行进程。测试会在测试 Realm 注册账号，并创建和清除验收用 Job。设置 `E2E_WEB_BASE_URL`、`E2E_ADMIN_USERNAME`、`E2E_ADMIN_PASSWORD`、`E2E_KUBECTL`、`E2E_KUBECONFIG`、`E2E_JOB_NAMESPACE`、`E2E_JOB_CLUSTER` 和 `E2E_GPU_RESOURCE` 后，从 `web/` 执行下面的验收命令。
+
+```sh
+npx playwright test tests/e2e/console.spec.ts --trace off
+```

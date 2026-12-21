@@ -22,6 +22,7 @@ async fn run() -> Result<(), String> {
             store::StoreError::Migration(_) => "DB_SCHEMA: migrations failed",
             _ => "DATABASE_URL or DB_SCHEMA: database startup failed",
         })?;
+    let router = http::configured_router(pool)?;
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|_| "BIND_ADDR: cannot bind configured address")?;
@@ -29,7 +30,7 @@ async fn run() -> Result<(), String> {
         .local_addr()
         .map_err(|_| "BIND_ADDR: cannot read bound address")?;
     println!("LISTENING {address}");
-    axum::serve(listener, http::router(pool))
+    axum::serve(listener, router)
         .await
         .map_err(|_| "HTTP service stopped unexpectedly".into())
 }

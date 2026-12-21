@@ -1,4 +1,4 @@
-export type ApiTaskStatus = "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELED";
+export type ApiTaskStatus = "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELED" | "FAILED" | "UNKNOWN" | "UNCONFIRMED";
 
 export interface TaskView {
   id: string;
@@ -11,8 +11,8 @@ export interface TaskView {
 export interface NodeView {
   name: string;
   total: number;
-  allocated: number;
-  free: number;
+  allocated?: number;
+  free?: number;
 }
 
 export interface Overview {

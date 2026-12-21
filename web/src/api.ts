@@ -5,9 +5,39 @@ import type { FinishAction } from "./components/TaskActions";
 
 const root = "/api/v1";
 
-export async function readOverview(): Promise<Overview | null> {
+export interface ConsoleSession { enabled: boolean; user: { username: string; admin: boolean } | null }
+export interface Cluster { id: string; label: string }
+
+async function read<T>(path: string): Promise<T> {
+  const response = await fetch(root + path, { cache: "no-store" });
+  if (!response.ok) throw new Error("Request failed");
+  return await response.json() as T;
+}
+export function readSession() { return read<ConsoleSession>("/auth/session"); }
+export function readClusters() { return read<Cluster[]>("/clusters"); }
+
+export async function logout() {
+  const response = await fetch(root + "/auth/logout", { method: "POST" });
+  if (!response.ok) throw new Error("Logout failed");
+}
+
+export async function changeNode(name: string, capacity: number | null) {
+  const response = await fetch(root + "/nodes/" + encodeURIComponent(name), capacity === null
+    ? { method: "DELETE" }
+    : { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ capacity }) });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error?.message ?? "节点调整失败。");
+  }
+}
+
+function clusterPrefix(cluster: string) {
+  return cluster === "simulation" ? "" : "/clusters/" + encodeURIComponent(cluster);
+}
+
+export async function readOverview(cluster = "simulation"): Promise<Overview | null> {
   try {
-    const response = await fetch(`${root}/overview`, { cache: "no-store" });
+    const response = await fetch(`${root}${clusterPrefix(cluster)}/overview`, { cache: "no-store" });
     return response.ok ? await response.json() as Overview : null;
   } catch {
     return null;
@@ -16,19 +46,21 @@ export async function readOverview(): Promise<Overview | null> {
 
 export async function mutate(
   command: { kind: "submit"; input: SubmitInput } | { kind: FinishAction; id: string },
+  cluster = "simulation",
+  requestId?: string,
 ): Promise<OperationResult> {
   const submit = command.kind === "submit";
   const path = submit ? "/tasks" : `/tasks/${encodeURIComponent(command.id)}/${command.kind}`;
   try {
-    const response = await fetch(root + path, submit
-      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command.input) }
+    const response = await fetch(root + clusterPrefix(cluster) + path, submit
+      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...command.input, request_id: requestId }) }
       : { method: "POST" });
     if (!response.ok) {
       const body: { error?: ApiErrorBody } | null = await response.json().catch(() => null);
       return { kind: "rejected", status: response.status, error: body?.error };
     }
     const body: { task: TaskView; outcome?: "applied" | "already_applied" } = await response.json();
-    if (response.status === 201 && body.task) return { kind: "accepted", task: body.task };
+    if (submit && body.task && (response.status === 201 || response.status === 200)) return { kind: "accepted", task: body.task };
     if (response.status === 200 && body.task && body.outcome) {
       return { kind: "ended", task: body.task, outcome: body.outcome };
     }

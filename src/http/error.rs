@@ -12,6 +12,15 @@ use crate::{domain::task::InputError, store::StoreError};
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum ApiErrorCode {
     InvalidJson,
+    LoginRequired,
+    Forbidden,
+    InvalidLogin,
+    IdentityUnavailable,
+    InvalidNode,
+    NodeNotFound,
+    NodeInUse,
+    QueueWouldStrand,
+    ClusterUnavailable,
     InvalidTaskId,
     InvalidIdempotencyKey,
     IdempotencyKeyConflict,

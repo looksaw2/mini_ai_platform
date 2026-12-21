@@ -21,6 +21,7 @@ function overview(...tasks: TaskView[]): Overview {
 
 it("refreshes after a real conflict response and removes stale action buttons", async () => {
   const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ enabled: false, user: null }))
     .mockResolvedValueOnce(Response.json(overview(original)))
     .mockResolvedValueOnce(Response.json({ error: {
       code: "TASK_STATE_CONFLICT", message: "状态已变化", task: completed,
@@ -33,12 +34,13 @@ it("refreshes after a real conflict response and removes stale action buttons", 
   expect(await screen.findByText("已完成")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "取消 训练甲" })).toBeNull();
   expect(fetch.mock.calls.map(([path]) => path)).toEqual([
-    "/api/v1/overview", "/api/v1/tasks/1/cancel", "/api/v1/overview",
+    "/api/v1/auth/session", "/api/v1/overview", "/api/v1/tasks/1/cancel", "/api/v1/overview",
   ]);
 });
 
 it("keeps the last snapshot after a failed refresh then clears the notice", async () => {
   const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ enabled: false, user: null }))
     .mockResolvedValueOnce(Response.json(overview(original)))
     .mockRejectedValueOnce(new Error("offline"))
     .mockResolvedValueOnce(Response.json(overview(completed)));
@@ -55,11 +57,12 @@ it("keeps the last snapshot after a failed refresh then clears the notice", asyn
 
 it("does not resend a failed write or refresh automatically", async () => {
   const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ enabled: false, user: null }))
     .mockResolvedValueOnce(Response.json(overview(original)))
     .mockRejectedValueOnce(new Error("connection dropped"));
   vi.stubGlobal("fetch", fetch);
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: "完成 训练甲" }));
   expect((await screen.findByRole("alert")).textContent).toContain("手动刷新");
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(3);
 });
