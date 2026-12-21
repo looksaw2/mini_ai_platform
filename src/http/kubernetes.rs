@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::{
     ConsoleState,
     auth::{Identity, login_required},
+    catalog::{Cluster, ClusterKind},
     error::{ApiError, ApiErrorCode},
 };
 use crate::{
@@ -35,6 +36,8 @@ struct Kubernetes {
 #[serde(deny_unknown_fields)]
 struct ClusterConfig {
     label: String,
+    provider: Option<String>,
+    region: Option<String>,
     api_url: Url,
     namespace: String,
     gpu_resource: String,
@@ -46,6 +49,20 @@ struct ClusterConfig {
 }
 
 impl Clusters {
+    pub fn catalog(&self) -> impl Iterator<Item = Cluster> + '_ {
+        self.0.iter().map(|(id, target)| Cluster {
+            id: id.clone(),
+            label: target.config.label.clone(),
+            kind: ClusterKind::Kubernetes,
+            provider: target.config.provider.clone(),
+            region: target.config.region.clone(),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn from_env() -> Result<Self, &'static str> {
         let entries = match env::var("KUBE_CLUSTERS_JSON") {
             Ok(value) => serde_json::from_str::<BTreeMap<String, ClusterConfig>>(&value)
@@ -276,29 +293,6 @@ fn conflict(message: &'static str) -> ApiError {
 
 fn target(state: &ConsoleState, id: &str) -> Result<Kubernetes, ApiError> {
     state.clusters.0.get(id).cloned().ok_or_else(not_found)
-}
-
-#[derive(Serialize)]
-pub(super) struct Cluster {
-    id: String,
-    label: String,
-}
-
-pub(super) async fn list(
-    State(state): State<ConsoleState>,
-    identity: Option<Extension<Identity>>,
-) -> Json<Vec<Cluster>> {
-    let mut clusters = vec![Cluster {
-        id: "simulation".into(),
-        label: "模拟集群".into(),
-    }];
-    if identity.is_some() {
-        clusters.extend(state.clusters.0.iter().map(|(id, cluster)| Cluster {
-            id: id.clone(),
-            label: cluster.config.label.clone(),
-        }));
-    }
-    Json(clusters)
 }
 
 #[derive(Serialize)]

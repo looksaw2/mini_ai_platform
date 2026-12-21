@@ -6,7 +6,13 @@ import type { FinishAction } from "./components/TaskActions";
 const root = "/api/v1";
 
 export interface ConsoleSession { enabled: boolean; user: { username: string; admin: boolean } | null }
-export interface Cluster { id: string; label: string }
+export interface Cluster {
+  id: string;
+  label: string;
+  kind: "simulation" | "kubernetes";
+  provider: string | null;
+  region: string | null;
+}
 
 async function read<T>(path: string): Promise<T> {
   const response = await fetch(root + path, { cache: "no-store" });
@@ -21,8 +27,8 @@ export async function logout() {
   if (!response.ok) throw new Error("Logout failed");
 }
 
-export async function changeNode(name: string, capacity: number | null) {
-  const response = await fetch(root + "/nodes/" + encodeURIComponent(name), capacity === null
+export async function changeNode(cluster: string, name: string, capacity: number | null) {
+  const response = await fetch(root + clusterPrefix(cluster) + "/nodes/" + encodeURIComponent(name), capacity === null
     ? { method: "DELETE" }
     : { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ capacity }) });
   if (!response.ok) {
@@ -32,10 +38,10 @@ export async function changeNode(name: string, capacity: number | null) {
 }
 
 function clusterPrefix(cluster: string) {
-  return cluster === "simulation" ? "" : "/clusters/" + encodeURIComponent(cluster);
+  return "/clusters/" + encodeURIComponent(cluster);
 }
 
-export async function readOverview(cluster = "simulation"): Promise<Overview | null> {
+export async function readOverview(cluster: string): Promise<Overview | null> {
   try {
     const response = await fetch(`${root}${clusterPrefix(cluster)}/overview`, { cache: "no-store" });
     return response.ok ? await response.json() as Overview : null;
@@ -46,7 +52,7 @@ export async function readOverview(cluster = "simulation"): Promise<Overview | n
 
 export async function mutate(
   command: { kind: "submit"; input: SubmitInput } | { kind: FinishAction; id: string },
-  cluster = "simulation",
+  cluster: string,
   requestId?: string,
 ): Promise<OperationResult> {
   const submit = command.kind === "submit";

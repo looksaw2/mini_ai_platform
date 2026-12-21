@@ -2,7 +2,8 @@ import { Activity, Layers3, ListTodo, Plus, RefreshCw, Server, Timer } from "luc
 import { useCallback, useEffect, useRef, useState } from "react";
 import { mutate, readOverview, readSession, readClusters, logout, type Cluster, type ConsoleSession } from "./api";
 import { ConsoleHero, ConsoleNav } from "./components/ConsoleHeader";
-import { Button, Select } from "./components/ui/Controls";
+import { ConsoleSidebar } from "./components/ConsoleSidebar";
+import { Button } from "./components/ui/Controls";
 import { Notice } from "./components/ui/Notice";
 import { NodeEditor } from "./components/NodeEditor";
 import { NodeUsage } from "./components/NodeUsage";
@@ -14,7 +15,9 @@ import { beginRead, initialReadState, settleRead } from "./overview-state";
 export default function App() {
   const [session, setSession] = useState<ConsoleSession | null>(null);
   const [clusters, setClusters] = useState<Cluster[]>([]);
-  const [selected, setSelected] = useState("simulation");
+  const [selectedId, setSelectedId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [catalogLoading, setCatalogLoading] = useState(true);
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
@@ -23,42 +26,52 @@ export default function App() {
         const result = await readSession();
         if (!active) return;
         setSession(result);
-        if (result.user) {
+        if (!result.enabled || result.user) {
           const available = await readClusters();
           if (active) setClusters(available);
         }
       } catch {
         if (active) setError("无法读取登录或集群状态，请刷新页面。");
+      } finally {
+        if (active) setCatalogLoading(false);
       }
     })();
     return () => { active = false; };
   }, []);
 
+  const selected = clusters.find((cluster) => cluster.id === selectedId)
+    ?? clusters.find((cluster) => cluster.id === "simulation")
+    ?? clusters[0];
+
   return (
-    <main className="mx-auto max-w-7xl px-4 pb-14 sm:px-8">
+    <main className="mx-auto max-w-[96rem] px-4 pb-14 sm:px-8">
       <ConsoleNav username={session?.user?.username} onLogout={async () => {
         try {
           await logout();
           setSession({ enabled: true, user: null });
           setClusters([]);
-          setSelected("simulation");
+          setSelectedId("");
           setError("");
         } catch { setError("退出失败，请重试。"); }
       }} />
-      <div className="mt-5 space-y-5 sm:mt-7 sm:space-y-6">
-        {error && <Notice>{error}</Notice>}
-        {session?.enabled && !session.user && <ConsoleHero guest />}
-        {session && (!session.enabled || session.user) &&
-          <Dashboard key={selected} cluster={selected} clusters={clusters}
-            select={setSelected} admin={session.user?.admin === true} />}
+      <div className="mt-5 grid items-start gap-4 sm:mt-7 lg:grid-cols-[14rem_minmax(0,1fr)] lg:gap-5 xl:grid-cols-[15rem_minmax(0,1fr)]">
+        <ConsoleSidebar clusters={clusters} selected={selected} onSelect={setSelectedId} busy={busy}
+          signedOut={session?.enabled === true && !session.user} loading={catalogLoading} />
+        <div className="min-w-0 space-y-5 sm:space-y-6">
+          {error && <Notice>{error}</Notice>}
+          {session?.enabled && !session.user && <ConsoleHero guest />}
+          {selected && <Dashboard key={selected.id} cluster={selected} admin={session?.user?.admin === true}
+            onBusy={setBusy} />}
+          {!catalogLoading && !selected && session && (!session.enabled || session.user) && !error &&
+            <Notice>此部署没有配置可用集群。</Notice>}
+        </div>
       </div>
     </main>
   );
 }
 
-function Dashboard({ cluster, clusters, select, admin }: {
-  cluster: string; clusters: Cluster[];
-  select: (value: string) => void; admin: boolean;
+function Dashboard({ cluster, admin, onBusy }: {
+  cluster: Cluster; admin: boolean; onBusy: (busy: boolean) => void;
 }) {
   const [read, setRead] = useState(initialReadState);
   const [busy, setBusy] = useState(false);
@@ -70,11 +83,11 @@ function Dashboard({ cluster, clusters, select, admin }: {
   const refresh = useCallback(async () => {
     const seq = ++readSeq.current;
     setRead((state) => beginRead(state, seq));
-    const result = await readOverview(cluster);
+    const result = await readOverview(cluster.id);
     if (seq === readSeq.current && mounted.current) {
       setRead((state) => settleRead(state, seq, result));
     }
-  }, [cluster]);
+  }, [cluster.id]);
 
   useEffect(() => {
     mounted.current = true;
@@ -86,12 +99,13 @@ function Dashboard({ cluster, clusters, select, admin }: {
   }, [refresh]);
 
   const pending = useRef<{ signature: string; id: string } | null>(null);
-  const simulation = cluster === "simulation";
+  const simulation = cluster.kind === "simulation";
 
   async function write(command: Parameters<typeof mutate>[0]) {
     if (writing.current) return;
     writing.current = true;
     setBusy(true);
+    onBusy(true);
     setFeedback(null);
     try {
       if (command.kind === "submit" && !simulation) {
@@ -100,13 +114,14 @@ function Dashboard({ cluster, clusters, select, admin }: {
           pending.current = { signature, id: crypto.randomUUID() };
         }
       }
-      const result = await mutate(command, cluster, pending.current?.id);
+      const result = await mutate(command, cluster.id, pending.current?.id);
       if (result.kind === "accepted") pending.current = null;
       if (!mounted.current) return;
       setFeedback({ operation: command.kind, result });
       if (shouldRefresh(result)) await refresh();
     } finally {
       writing.current = false;
+      onBusy(false);
       if (mounted.current) setBusy(false);
     }
   }
@@ -116,12 +131,8 @@ function Dashboard({ cluster, clusters, select, admin }: {
 
   return (
     <>
-      <ConsoleHero label={simulation ? "模拟调度" : "Kubernetes Job"}>
-        <div className="mt-6 flex flex-wrap items-center gap-2 sm:gap-3">
-          {clusters.length > 0 && <Select aria-label="集群" value={cluster} className="max-w-full sm:min-w-40"
-            onChange={(event) => select(event.target.value)} disabled={busy}>
-            {clusters.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
-          </Select>}
+      <ConsoleHero label={cluster.label}>
+        <div className="mt-6">
           <Button type="button" variant="accent" onClick={() => void refresh()} disabled={loading}>
             <RefreshCw aria-hidden="true" className={`size-4 ${loading ? "motion-safe:animate-spin" : ""}`} />刷新状态
           </Button>
@@ -154,7 +165,7 @@ function Dashboard({ cluster, clusters, select, admin }: {
             <Server aria-hidden="true" className="size-4 text-forest" />节点资源
           </h2>
           {snapshot && <NodeUsage nodes={snapshot.nodes} />}
-          {admin && simulation && snapshot && <NodeEditor nodes={snapshot.nodes} onChanged={refresh} />}
+          {admin && simulation && snapshot && <NodeEditor cluster={cluster.id} nodes={snapshot.nodes} onChanged={refresh} />}
         </section>
 
         <section className="min-w-0 space-y-4 rounded-2xl border border-line bg-white p-4 sm:p-5" aria-labelledby="submit-title">

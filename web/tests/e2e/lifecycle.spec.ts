@@ -18,7 +18,7 @@ test("browser drives the scheduler and checks each visible transition against th
   async function submit(name: string, count: number) {
     await page.getByLabel("任务名称").fill(name);
     await page.getByLabel("GPU 卡数").fill(String(count));
-    const response = page.waitForResponse((res) => res.url().endsWith("/api/v1/tasks") && res.request().method() === "POST");
+    const response = page.waitForResponse((res) => res.url().endsWith("/api/v1/clusters/simulation/tasks") && res.request().method() === "POST");
     await page.getByRole("button", { name: "提交任务" }).click();
     expect((await response).status()).toBe(201);
   }

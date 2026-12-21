@@ -237,3 +237,67 @@ async fn overview(client: &reqwest::Client, base_url: &str) -> serde_json::Value
         .await
         .unwrap()
 }
+
+#[tokio::test]
+async fn configured_simulated_clusters_isolate_nodes_tasks_and_idempotency() {
+    with_database(|url, primary| async move {
+        with_database(move |_, secondary| async move {
+            let mut inventory = serde_json::json!({
+                "simulation": {"schema":primary, "label":"模拟一区", "provider":"local", "initial_nodes":{"worker": 2}},
+                "sim-edge": {"schema":secondary, "label":"模拟边缘", "provider":"volcengine", "region":"cn-beijing", "initial_nodes":{"worker": 8}}
+            });
+            let launch = async |config: &serde_json::Value| {
+                let mut child = application(&url, &primary)
+                    .env("SIM_CLUSTERS_JSON", config.to_string())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+                let line = timeout(Duration::from_secs(10), lines.next_line())
+                    .await.unwrap().unwrap().expect("startup address");
+                let address = line.strip_prefix("LISTENING ").unwrap();
+                (child, format!("http://{address}/api/v1"))
+            };
+            let (mut child, base) = launch(&inventory).await;
+            let client = reqwest::Client::new();
+            let catalog: serde_json::Value = client.get(format!("{base}/clusters")).send().await.unwrap().json().await.unwrap();
+            let edge = catalog.as_array().unwrap().iter().find(|item| item["id"] == "sim-edge").unwrap();
+            assert_eq!(edge["kind"], "simulation");
+            assert_eq!(edge["provider"], "volcengine");
+            assert_eq!(edge["region"], "cn-beijing");
+
+            let first = format!("{base}/clusters/simulation");
+            let second = format!("{base}/clusters/sim-edge");
+            assert_eq!(overview(&client, &first).await["nodes"][0]["total"], 2);
+            assert_eq!(overview(&client, &second).await["nodes"][0]["total"], 8);
+            let mut ids = Vec::new();
+            for cluster in [&first, &second] {
+                let response = client.post(format!("{cluster}/tasks"))
+                    .header("idempotency-key", "same-key")
+                    .json(&serde_json::json!({"name":"isolated", "gpu_count":2}))
+                    .send().await.unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+                ids.push(response.json::<serde_json::Value>().await.unwrap()["task"]["id"].clone());
+            }
+            assert_ne!(ids[0], ids[1]);
+            let id = ids[0].as_str().unwrap();
+            let wrong_cluster = client.post(format!("{second}/tasks/{id}/cancel")).send().await.unwrap();
+            assert_eq!(wrong_cluster.status(), reqwest::StatusCode::NOT_FOUND);
+            assert_eq!(overview(&client, &first).await["nodes"][0]["free"], 0);
+            assert_eq!(overview(&client, &second).await["nodes"][0]["free"], 6);
+            assert_eq!(overview(&client, &base).await, overview(&client, &first).await);
+            child.kill().await.unwrap();
+
+            let store = mini_ai_platform::store::PgStore::new(store_for_probe(&url, &secondary).await);
+            store.change_node(&"worker".parse().unwrap(), Some(10)).await.unwrap();
+            inventory["sim-edge"]["initial_nodes"]["worker"] = serde_json::json!(16);
+
+            let (mut restarted, base) = launch(&inventory).await;
+            let reloaded = overview(&client, &format!("{base}/clusters/sim-edge")).await;
+            assert_eq!(reloaded["nodes"][0]["total"], 10);
+            assert_eq!(reloaded["nodes"][0]["allocated"], 2);
+            assert_eq!(reloaded["tasks"][0]["id"], ids[1]);
+            restarted.kill().await.unwrap();
+        }).await;
+    }).await;
+}

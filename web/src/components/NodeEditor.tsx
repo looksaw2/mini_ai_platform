@@ -6,7 +6,7 @@ import type { NodeView } from "../api-types";
 import { Button, Select, fieldClass } from "./ui/Controls";
 import { Notice } from "./ui/Notice";
 
-export function NodeEditor({ nodes, onChanged }: { nodes: NodeView[]; onChanged: () => Promise<void> }) {
+export function NodeEditor({ cluster, nodes, onChanged }: { cluster: string; nodes: NodeView[]; onChanged: () => Promise<void> }) {
   const [selected, setSelected] = useState("");
   const [name, setName] = useState("");
   const [capacity, setCapacity] = useState("1");
@@ -32,7 +32,7 @@ export function NodeEditor({ nodes, onChanged }: { nodes: NodeView[]; onChanged:
     setError("");
     setNotice("");
     try {
-      await changeNode(name, remove ? null : Number(capacity));
+      await changeNode(cluster, name, remove ? null : Number(capacity));
       if (remove) select("");
       await onChanged();
       setNotice(remove ? "节点已移除。" : "节点已保存。");

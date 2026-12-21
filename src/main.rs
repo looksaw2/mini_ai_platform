@@ -15,14 +15,14 @@ async fn run() -> Result<(), String> {
     let database = config
         .database_options()
         .map_err(|error| error.to_string())?;
-    let pool = store::connect(database, &config.db_schema)
+    let pool = store::connect(database.clone(), &config.db_schema)
         .await
         .map_err(|error| match error {
             store::StoreError::InvalidSchema => "DB_SCHEMA: target schema is unavailable",
             store::StoreError::Migration(_) => "DB_SCHEMA: migrations failed",
             _ => "DATABASE_URL or DB_SCHEMA: database startup failed",
         })?;
-    let router = http::configured_router(pool)?;
+    let router = http::configured_router(pool, database, &config.db_schema).await?;
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|_| "BIND_ADDR: cannot bind configured address")?;

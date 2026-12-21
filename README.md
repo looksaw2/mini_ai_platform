@@ -73,6 +73,19 @@ Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署�
 
 Keycloak 客户端配置见 [OIDC 端点与流程](https://www.keycloak.org/securing-apps/oidc-layers)，Job 与级联清理行为见 [Kubernetes Jobs](https://kubernetes.io/docs/concepts/workloads/controllers/job/)。
 
+### 部署时注入集群目录
+
+| 环境变量 | 配置 |
+| --- | --- |
+| `SIM_CLUSTERS_JSON` | 模拟集群目录，每项包含 `label`、`schema`，以及可选的 `provider`、`region` 和 `initial_nodes`。每个模拟集群使用同一个 `DATABASE_URL` 下的独立 PostgreSQL schema。 |
+| `KUBE_CLUSTERS_JSON` | Kubernetes 集群目录，每项包含 `label`、`api_url`、`namespace`、`gpu_resource`、`job_image` 和 `token_env`，以及可选的 `provider`、`region`、`ca_pem_env`、`job_command` 和 `job_args`。 |
+
+- 两份目录的键是稳定的集群 ID，须全局唯一。前端侧边栏从 API 取目录。真实集群的地址、证书和 Token 仅由后端读取。提供商和地域是显示信息，可分别填 `alicloud`、`aws`、`volcengine` 或自定义名称。后端使用 Kubernetes API 和 Kubernetes RBAC。部署环境需要访问目标 API Server。可通过环境变量引用 Kubernetes ServiceAccount Bearer Token，并按有效期滚动更新凭据。各云的网络入口由部署方配置。[阿里云 ACK](https://www.alibabacloud.com/help/en/ack/ack-managed-and-ack-dedicated/user-guide/access-clusters) · [AWS EKS](https://docs.aws.amazon.com/us_en/eks/latest/userguide/cluster-endpoint.html) · [火山引擎 VKE](https://docs.volcengine.com/docs/vke/connecting-to-a-cluster?lang=zh)
+- 模拟集群的 schema 由部署方预建。首次绑定时，`initial_nodes` 可给空闲且未修改过的初始库存指定节点和容量。之后库存、任务、幂等键和调度锁都在该集群的 schema 中，重启保留管理员调整与历史。
+- 未设置 `SIM_CLUSTERS_JSON` 时，现有部署继续用 `DB_SCHEMA` 上的默认模拟集群。显式配置为空对象时不展示模拟集群。保留 ID `simulation` 可以继续使用旧的无集群前缀的模拟 API。
+
+将配置从 [环境变量样例](.env.example) 注入 API 进程，完成配置后重启 API 实例。
+
 ### Keycloak 和 kind 验收
 
 使用启用自助注册的测试 Realm、上述管理员账号以及一个专用 kind 工作负载命名空间。验收集群需要两个节点分别暴露 4 和 2 单位的测试扩展资源，工作负载镜像须能启动长运行进程。测试会在测试 Realm 注册账号，并创建和清除验收用 Job。设置 `E2E_WEB_BASE_URL`、`E2E_ADMIN_USERNAME`、`E2E_ADMIN_PASSWORD`、`E2E_KUBECTL`、`E2E_KUBECONFIG`、`E2E_JOB_NAMESPACE`、`E2E_JOB_CLUSTER` 和 `E2E_GPU_RESOURCE` 后，从 `web/` 执行下面的验收命令。

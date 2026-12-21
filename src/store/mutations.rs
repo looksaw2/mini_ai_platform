@@ -98,6 +98,63 @@ impl PgStore {
         finish_transaction(transaction, result).await
     }
 
+    pub async fn bind_simulation(
+        &self,
+        cluster_id: &str,
+        initial_nodes: Option<&std::collections::BTreeMap<String, u16>>,
+        bind: bool,
+    ) -> Result<(), StoreError> {
+        let mut transaction = self.begin_write().await?;
+        let registered: Option<String> = sqlx::query_scalar(
+            "SELECT cluster_id FROM simulation_inventory_binding WHERE singleton",
+        )
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if let Some(registered) = registered {
+            if registered != cluster_id {
+                return Err(StoreError::Invariant);
+            }
+            return Ok(());
+        }
+
+        if !bind {
+            return Ok(());
+        }
+
+        if let Some(initial_nodes) = initial_nodes {
+            let nodes: Vec<(String, i16, bool)> =
+                sqlx::query_as("SELECT id, capacity, active FROM nodes ORDER BY id COLLATE \"C\"")
+                    .fetch_all(&mut *transaction)
+                    .await?;
+            let has_tasks: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tasks)")
+                .fetch_one(&mut *transaction)
+                .await?;
+            let untouched = nodes
+                .iter()
+                .map(|(id, cards, active)| (id.as_str(), *cards, *active))
+                .eq([("node-a", 4, true), ("node-b", 2, true)]);
+            if !has_tasks && untouched {
+                sqlx::query("DELETE FROM nodes")
+                    .execute(&mut *transaction)
+                    .await?;
+                for (name, &capacity) in initial_nodes {
+                    let capacity =
+                        i16::try_from(capacity).map_err(|_| StoreError::InvalidNodeCapacity)?;
+                    sqlx::query("INSERT INTO nodes (id, capacity) VALUES ($1, $2)")
+                        .bind(name)
+                        .bind(capacity)
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+            }
+        }
+        sqlx::query("INSERT INTO simulation_inventory_binding (cluster_id) VALUES ($1)")
+            .bind(cluster_id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await.map_err(StoreError::Commit)
+    }
+
     pub async fn change_node(&self, id: &NodeId, capacity: Option<u16>) -> Result<(), StoreError> {
         let capacity = capacity
             .map(|value| {
