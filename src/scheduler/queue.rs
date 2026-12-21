@@ -11,7 +11,7 @@ pub struct QueuedTask {
     pub gpu_count: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub task_id: TaskId,
     pub node_id: NodeId,

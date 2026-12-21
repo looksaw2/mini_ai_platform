@@ -52,7 +52,7 @@ pub fn best_fit(nodes: &[NodeCapacity], gpu_count: u16) -> Option<NodeId> {
     eligible_nodes(nodes, gpu_count)
         .into_iter()
         .min_by_key(|node| (node.free - gpu_count, node.id.as_str()))
-        .map(|node| node.id)
+        .map(|node| node.id.clone())
 }
 
 #[cfg(test)]
@@ -90,7 +90,7 @@ mod scoring_tests {
             free: 2,
             ..EMPTY_A
         };
-        for nodes in [[EMPTY_B, partial_a], [partial_a, EMPTY_B]] {
+        for nodes in [[EMPTY_B, partial_a.clone()], [partial_a, EMPTY_B]] {
             assert_eq!(best_fit(&nodes, 1), Some(NodeId::A));
         }
     }

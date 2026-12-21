@@ -45,6 +45,7 @@ impl PgStore {
                  ), node_usage AS (
                     SELECT nodes.id, nodes.capacity, coalesce(usage_by_node.allocated, 0) AS allocated
                     FROM nodes LEFT JOIN usage_by_node ON usage_by_node.assigned_node_id = nodes.id
+                    WHERE nodes.active
                  )
                  SELECT
                     (SELECT coalesce(jsonb_agg(to_jsonb(tasks) ORDER BY queue_seq), '[]'::jsonb)

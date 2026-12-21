@@ -9,11 +9,8 @@ use serde_json::Value;
 
 use super::error::{ApiError, ApiErrorCode};
 use crate::{
-    domain::{
-        cluster::{FIXED_NODES, max_node_capacity},
-        task::{
-            EndDecision, FinishAction, Task, TaskId, TaskStatus, ValidatedSubmit, validate_submit,
-        },
+    domain::task::{
+        EndDecision, FinishAction, Task, TaskId, TaskStatus, ValidatedSubmit, validate_submit,
     },
     store::{PgStore, StoreError, SubmitResult},
 };
@@ -33,12 +30,12 @@ pub(super) struct TaskView {
     name: String,
     gpu_count: u16,
     status: ApiTaskStatus,
-    current_node: Option<&'static str>,
+    current_node: Option<String>,
 }
 
 impl From<Task> for TaskView {
     fn from(task: Task) -> Self {
-        let current_node = task.current_node().map(|node| node.as_str());
+        let current_node = task.current_node().map(|node| node.to_string());
         Self {
             id: task.id.to_string(),
             name: task.name,
@@ -121,8 +118,7 @@ fn parse_submission(value: &Value) -> Result<ValidatedSubmit, StoreError> {
         .get("gpu_count")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    validate_submit(name, count, max_node_capacity(&FIXED_NODES))
-        .map_err(StoreError::InvalidSubmission)
+    validate_submit(name, count, i16::MAX as u16).map_err(StoreError::InvalidSubmission)
 }
 
 #[derive(Serialize)]

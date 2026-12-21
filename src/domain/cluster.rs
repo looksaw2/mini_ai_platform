@@ -1,19 +1,16 @@
-use std::{fmt, str::FromStr};
+use std::{borrow::Cow, fmt, str::FromStr};
 
 use super::task::{InvariantError, Task};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NodeId {
-    A,
-    B,
-}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(Cow<'static, str>);
 
 impl NodeId {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::A => "node-a",
-            Self::B => "node-b",
-        }
+    pub const A: Self = Self(Cow::Borrowed("node-a"));
+    pub const B: Self = Self(Cow::Borrowed("node-b"));
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -30,15 +27,21 @@ impl FromStr for NodeId {
     type Err = UnknownNode;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "node-a" => Ok(Self::A),
-            "node-b" => Ok(Self::B),
-            _ => Err(UnknownNode),
+        if value.is_empty()
+            || value.len() > 63
+            || value.starts_with('-')
+            || value.ends_with('-')
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(UnknownNode);
         }
+        Ok(Self(Cow::Owned(value.into())))
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSpec {
     pub id: NodeId,
     pub capacity: u16,
@@ -73,11 +76,12 @@ mod tests {
         assert_eq!(FIXED_NODES.iter().map(|node| node.capacity).sum::<u16>(), 6);
         assert_eq!(max_node_capacity(&FIXED_NODES), 4);
         assert_eq!("node-b".parse(), Ok(NodeId::B));
-        assert!("node-c".parse::<NodeId>().is_err());
+        assert!("node-c".parse::<NodeId>().is_ok());
+        assert!("node/c".parse::<NodeId>().is_err());
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeCapacity {
     pub id: NodeId,
     pub total: u16,
@@ -92,13 +96,13 @@ pub fn node_capacities(
     let mut capacities: Vec<_> = nodes
         .iter()
         .map(|node| NodeCapacity {
-            id: node.id,
+            id: node.id.clone(),
             total: node.capacity,
             allocated: 0,
             free: node.capacity,
         })
         .collect();
-    capacities.sort_unstable_by_key(|node| node.id);
+    capacities.sort_unstable_by(|left, right| left.id.cmp(&right.id));
     for task in tasks {
         task.validate_assignment()?;
         let Some(allocation) = task.active_allocation() else {
@@ -111,7 +115,7 @@ pub fn node_capacities(
         node.free = node
             .free
             .checked_sub(allocation.gpu_count)
-            .ok_or(InvariantError::CapacityExceeded(node.id))?;
+            .ok_or(InvariantError::CapacityExceeded(node.id.clone()))?;
         node.allocated = node.total - node.free;
     }
     Ok(capacities)

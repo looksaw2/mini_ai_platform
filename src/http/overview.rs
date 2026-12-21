@@ -6,7 +6,7 @@ use crate::{domain::cluster::NodeCapacity, store::PgStore};
 
 #[derive(Serialize)]
 struct NodeView {
-    name: &'static str,
+    name: String,
     total: u16,
     allocated: u16,
     free: u16,
@@ -15,7 +15,7 @@ struct NodeView {
 impl From<NodeCapacity> for NodeView {
     fn from(node: NodeCapacity) -> Self {
         Self {
-            name: node.id.as_str(),
+            name: node.id.to_string(),
             total: node.total,
             allocated: node.allocated,
             free: node.free,

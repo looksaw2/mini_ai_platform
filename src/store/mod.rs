@@ -21,6 +21,10 @@ pub enum StoreError {
     InvalidSubmission(crate::domain::task::InputError),
     IdempotencyKeyConflict,
     NotFound,
+    NodeNotFound,
+    InvalidNodeCapacity,
+    NodeInUse,
+    QueueWouldStrand,
     Invariant,
     Commit(sqlx::Error),
 }

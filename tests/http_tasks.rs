@@ -349,3 +349,85 @@ async fn simulated_inventory_names_and_limits_come_from_the_database() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn inventory_changes_preserve_allocations_and_history() {
+    common::with_database(|url, schema| async move {
+        let pool = mini_ai_platform::store::connect(url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let store = mini_ai_platform::store::PgStore::new(pool);
+        use mini_ai_platform::{
+            domain::task::{FinishAction, TaskStatus, validate_submit},
+            store::StoreError,
+        };
+        let node = "gpu-test-west".parse().unwrap();
+        store.change_node(&node, Some(8)).await.unwrap();
+        let first = store
+            .submit(validate_submit("占用", 8, 8).unwrap())
+            .await
+            .unwrap();
+        let second = store
+            .submit(validate_submit("排队", 8, 8).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(second.status, TaskStatus::Queued);
+        assert!(matches!(
+            store.change_node(&node, Some(7)).await,
+            Err(StoreError::NodeInUse)
+        ));
+        assert!(matches!(
+            store.change_node(&node, None).await,
+            Err(StoreError::NodeInUse)
+        ));
+        store
+            .change_node(&"gpu-test-east".parse().unwrap(), Some(8))
+            .await
+            .unwrap();
+        store.end(first.id, FinishAction::Complete).await.unwrap();
+        store.change_node(&node, None).await.unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        assert!(snapshot.nodes.iter().all(|item| item.id != node));
+        assert_eq!(snapshot.tasks[0].assigned_node_id, Some(node));
+        assert_eq!(snapshot.tasks[1].status, TaskStatus::Running);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn inventory_resize_and_submission_cannot_overallocate_a_node() {
+    common::with_database(|url, schema| async move {
+        use mini_ai_platform::{
+            domain::task::{InputError, TaskStatus, validate_submit},
+            store::{PgStore, StoreError},
+        };
+        let pool = mini_ai_platform::store::connect(url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool);
+        let node = "gpu-test-race".parse().unwrap();
+        store.change_node(&node, Some(8)).await.unwrap();
+        let (resized, submitted) = tokio::join!(
+            store.change_node(&node, Some(5)),
+            store.submit(validate_submit("并发申请", 8, 8).unwrap()),
+        );
+        let snapshot = store.snapshot().await.unwrap();
+        let capacity = snapshot
+            .nodes
+            .iter()
+            .find(|entry| entry.id == node)
+            .unwrap();
+        match (resized, submitted) {
+            (Err(StoreError::NodeInUse), Ok(task)) => {
+                assert_eq!(task.status, TaskStatus::Running);
+                assert_eq!((capacity.total, capacity.allocated), (8, 8));
+            }
+            (Ok(()), Err(StoreError::InvalidSubmission(InputError::GpuRequestExceedsNode))) => {
+                assert!(snapshot.tasks.is_empty());
+                assert_eq!((capacity.total, capacity.allocated), (5, 0));
+            }
+            other => panic!("unexpected concurrent results: {other:?}"),
+        }
+    })
+    .await;
+}

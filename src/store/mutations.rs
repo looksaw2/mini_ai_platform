@@ -4,8 +4,11 @@ use uuid::Uuid;
 use super::StoreError;
 use crate::{
     domain::{
-        cluster::{NodeSpec, node_capacities},
-        task::{EndDecision, FinishAction, Task, TaskId, TaskStatus, ValidatedSubmit, decide_end},
+        cluster::{NodeId, NodeSpec, node_capacities},
+        task::{
+            EndDecision, FinishAction, InputError, Task, TaskId, TaskStatus, ValidatedSubmit,
+            decide_end,
+        },
     },
     scheduler::queue::{QueuedTask, plan_queue},
 };
@@ -95,6 +98,46 @@ impl PgStore {
         finish_transaction(transaction, result).await
     }
 
+    pub async fn change_node(&self, id: &NodeId, capacity: Option<u16>) -> Result<(), StoreError> {
+        let capacity = capacity
+            .map(|value| {
+                i16::try_from(value)
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or(StoreError::InvalidNodeCapacity)
+            })
+            .transpose()?;
+        let mut transaction = self.begin_write().await?;
+        let result = async {
+            let allocated: i64 = sqlx::query_scalar(
+                "SELECT coalesce(sum(gpu_count), 0) FROM tasks WHERE assigned_node_id = $1 AND status = 'RUNNING'",
+            ).bind(id.as_str()).fetch_one(&mut *transaction).await?;
+            if allocated > i64::from(capacity.unwrap_or(0)) {
+                return Err(StoreError::NodeInUse);
+            }
+            if let Some(capacity) = capacity {
+                sqlx::query(
+                    "INSERT INTO nodes (id, capacity) VALUES ($1, $2)
+                     ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity, active = TRUE",
+                ).bind(id.as_str()).bind(capacity).execute(&mut *transaction).await?;
+            } else if sqlx::query("UPDATE nodes SET active = FALSE WHERE id = $1")
+                .bind(id.as_str()).execute(&mut *transaction).await?.rows_affected() == 0
+            {
+                return Err(StoreError::NodeNotFound);
+            }
+
+            let largest = max_capacity(&mut transaction).await?;
+            let would_strand: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE status = 'QUEUED' AND gpu_count > $1)",
+            ).bind(largest).fetch_one(&mut *transaction).await?;
+            if would_strand {
+                return Err(StoreError::QueueWouldStrand);
+            }
+            schedule_pending(&mut transaction).await
+        }.await;
+        finish_transaction(transaction, result).await
+    }
+
     pub async fn end(&self, id: TaskId, action: FinishAction) -> Result<EndResult, StoreError> {
         let mut transaction = self.begin_write().await?;
         let result = async {
@@ -121,10 +164,23 @@ impl PgStore {
     }
 }
 
+async fn max_capacity(connection: &mut PgConnection) -> Result<i16, StoreError> {
+    Ok(
+        sqlx::query_scalar("SELECT coalesce(max(capacity), 0::smallint) FROM nodes WHERE active")
+            .fetch_one(connection)
+            .await?,
+    )
+}
+
 async fn insert_task(
     connection: &mut PgConnection,
     request: ValidatedSubmit,
 ) -> Result<Task, StoreError> {
+    if request.gpu_count > max_capacity(connection).await? as u16 {
+        return Err(StoreError::InvalidSubmission(
+            InputError::GpuRequestExceedsNode,
+        ));
+    }
     let id = TaskId::new();
     sqlx::query("INSERT INTO tasks (id, name, gpu_count, status) VALUES ($1, $2, $3, 'QUEUED')")
         .bind(id.as_uuid())
@@ -216,7 +272,7 @@ async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, St
 }
 
 async fn schedule_pending(connection: &mut PgConnection) -> Result<(), StoreError> {
-    let nodes = sqlx::query_as::<_, (String, i16)>("SELECT id, capacity FROM nodes")
+    let nodes = sqlx::query_as::<_, (String, i16)>("SELECT id, capacity FROM nodes WHERE active")
         .fetch_all(&mut *connection)
         .await?
         .into_iter()

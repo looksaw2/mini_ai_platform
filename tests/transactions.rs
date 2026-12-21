@@ -374,7 +374,7 @@ async fn snapshot_reports_history_and_idle_node() {
         let nodes: Vec<_> = snapshot
             .nodes
             .iter()
-            .map(|node| (node.id, node.total, node.allocated, node.free))
+            .map(|node| (node.id.clone(), node.total, node.allocated, node.free))
             .collect();
         assert_eq!(nodes, [(NodeId::A, 4, 3, 1), (NodeId::B, 2, 0, 2)]);
         assert_eq!(snapshot.tasks[0].id, finished.id);

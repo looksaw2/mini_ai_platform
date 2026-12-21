@@ -259,14 +259,14 @@ pub struct Task {
     pub assigned_node_id: Option<NodeId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveAllocation {
     pub task_id: TaskId,
     pub node_id: NodeId,
     pub gpu_count: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvariantError {
     InvalidTaskNode,
     UnknownNode(NodeId),
@@ -275,7 +275,7 @@ pub enum InvariantError {
 
 impl Task {
     pub fn validate_assignment(&self) -> Result<(), InvariantError> {
-        match (self.status, self.assigned_node_id) {
+        match (self.status, self.assigned_node_id.as_ref()) {
             (TaskStatus::Running | TaskStatus::Completed, None) | (TaskStatus::Queued, Some(_)) => {
                 Err(InvariantError::InvalidTaskNode)
             }
@@ -285,7 +285,7 @@ impl Task {
 
     pub fn current_node(&self) -> Option<NodeId> {
         if self.status == TaskStatus::Running {
-            self.assigned_node_id
+            self.assigned_node_id.clone()
         } else {
             None
         }
