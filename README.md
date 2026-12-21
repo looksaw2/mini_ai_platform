@@ -4,6 +4,36 @@
 
 Rust/Axum 提供 HTTP，SQLx/PostgreSQL 保存任务和跨进程调度锁。提交、结束、释放和补位在同一写事务处理；节点占用与任务列表来自一份快照。React 前端走同源 `/api/v1`，Vite 开发服务通过环境配置代理。API 进程可以使用同一个 schema 互相接替。
 
+## Workspace 结构
+
+| Crate | 职责 |
+| --- | --- |
+| `platform-domain` | 任务状态、节点容量和输入规则。 |
+| `platform-scheduler` | Best Fit 和跳过暂时无法放置的队首，计算过程只读取领域数据。 |
+| `platform-application` | 模拟任务、登录会话、Kubernetes Job 所需的接口，以及 Job 提交和取消用例。 |
+| `platform-postgres` | SQLx、迁移、模拟调度事务、Job 记录和会话持久化。 |
+| `platform-oidc` | OIDC 协议、授权码交换、令牌和用户信息校验。 |
+| `platform-kubernetes` | Kubernetes API、Job 清单、节点和 Job 状态读取。 |
+| `platform-http` | Axum 路由、认证中间件、API 请求与响应。运行时接收应用层接口。 |
+| `mini_ai_platform` | 读取环境配置，组装适配器并启动服务。 |
+
+```mermaid
+graph TD
+    Server[mini_ai_platform] --> HTTP[platform-http]
+    Server --> PG[platform-postgres]
+    Server --> OIDC[platform-oidc]
+    Server --> Kube[platform-kubernetes]
+    HTTP --> App[platform-application]
+    PG --> App
+    OIDC --> App
+    Kube --> App
+    PG --> Scheduler[platform-scheduler]
+    Scheduler --> Domain[platform-domain]
+    App --> Domain
+```
+
+模拟调度的幂等键、任务状态和容量分配仍共用 PostgreSQL 事务。Job 记录的锁也覆盖同一次 Kubernetes 提交或取消。迁移保存在根目录 `migrations/`，发布二进制仍名为 `mini_ai_platform`。前端位于 `web/`。
+
 ## 准备环境
 
 需要 Rust 2024 工具链、Node.js 和 npm、PostgreSQL。离线 Kubernetes 清单检查需要 Python 3。浏览器验收使用 Playwright Chromium。实际复验版本见[验证记录](docs/verification.md)。
@@ -15,7 +45,7 @@ Rust/Axum 提供 HTTP，SQLx/PostgreSQL 保存任务和跨进程调度锁。提�
 | API | `BIND_ADDR` | `IP:port`；端口 0 可由系统选择。 |
 | Vite 开发与预览 | `WEB_HOST`、`WEB_PORT`、`API_TARGET` | 监听地址与 API 上游源地址。端口占用时报错。 |
 | 集成测试 | `TEST_DATABASE_URL`、`TEST_BIND_ADDR` | 独立测试库与监听地址。测试账号需要创建、使用及清理隔离 schema 的权限；双进程夹具使用动态端口。 |
-| 直接运行浏览器或代理测试 | `E2E_WEB_BASE_URL`、`E2E_API_BASE_URL` | 同一轮独立夹具启动的 Web 和 API 地址。用 `cargo test --test web_runtime` 时由夹具注入。 |
+| 直接运行浏览器或代理测试 | `E2E_WEB_BASE_URL`、`E2E_API_BASE_URL` | 同一轮独立夹具启动的 Web 和 API 地址。用 `cargo test -p mini_ai_platform --test web_runtime` 时由夹具注入。 |
 
 开发和测试使用不同 PostgreSQL 数据库。用已配置的客户端身份创建开发 schema，例如 `CREATE SCHEMA mini_ai_dev;`，并确认连接身份可迁移它。将 [.env.example](.env.example) 中的占位值替换后显式导出，程序只读取进程环境。不要把含密码的配置纳入版本库。
 
@@ -24,7 +54,7 @@ Rust/Axum 提供 HTTP，SQLx/PostgreSQL 保存任务和跨进程调度锁。提�
 模拟演示前，启用环境变量样例中的 `SIM_CLUSTERS_JSON` 并预建所用 schema。然后从仓库根目录分别启动后端和 Web。
 
 ```sh
-cargo run --locked
+cargo run --locked -p mini_ai_platform
 ```
 
 ```sh
@@ -45,21 +75,21 @@ npm --prefix web run dev
 ```sh
 npm --prefix web ci
 (cd web && npx playwright install chromium)
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
 npm --prefix web run test -- --run
 (cd web && npx tsc --noEmit)
 npm --prefix web run build
 python3 tests/test_kubernetes_manifest.py
 ```
 
-`cargo test --locked` 使用专用数据库和监听配置，覆盖真实 API、单进程及双进程竞态、实例交接、Web 代理和 Chromium。仅运行纯 Rust 单测可用 `cargo test --locked --lib`。仅运行浏览器与真实代理验收可用 `cargo test --locked --test web_runtime -- --nocapture`。
+`cargo test --locked --workspace` 使用专用数据库和监听配置，覆盖真实 API、单进程及双进程竞态、实例交接、Web 代理和 Chromium。仅运行纯 Rust 单测可用 `cargo test --locked --workspace --lib`。仅运行浏览器与真实代理验收可用 `cargo test --locked -p mini_ai_platform --test web_runtime -- --nocapture`。
 
 Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署静态产物时，由服务端代理将同源的 `/api/v1` 路由到后端。
 
 ## GitHub Actions
 
-仓库根目录是 Rust API crate。前端独立位于 `web/`，运行时数据结构位于 `migrations/`，集成验收位于 `tests/`。借鉴 [tyrchen/rust-template 的工作流](https://github.com/tyrchen/rust-template/blob/master/.github/workflows/build.yml)，按项目实际的依赖与运行方式组织检查和发布。
+流水线以 workspace 为 Rust 的检查范围，发布物使用 `crates/server` 构建的 API。集成验收集中在 `crates/server/tests/`，真实 Keycloak/kind 夹具在 `tests/ci/`。借鉴 [tyrchen/rust-template 的工作流](https://github.com/tyrchen/rust-template/blob/master/.github/workflows/build.yml)，按项目实际的依赖与运行方式组织检查和发布。
 
 - [CI](.github/workflows/ci.yml) 在 PR、`main` 或 `master` 推送和手动触发时执行。依次检查 Rust 格式、Clippy、前端类型和单测，运行 PostgreSQL 与 Chromium 回归、离线 Job 模板检查，并用临时 Keycloak 和独立 kind 集群验证注册、节点管理，以及真实 Kubernetes Job 的提交、重放与取消。kind 使用模拟扩展资源。Chaos Mesh 故障注入继续由 [独立验收](tests/chaos/README.md) 执行。
 - [Release](.github/workflows/release.yml) 由 `vX.Y.Z` 标签触发。标签须指向默认分支历史中的提交，并与 `Cargo.toml` 和 `web/package.json` 的版本一致。通过同一套 CI 后，生成 Linux x86-64 API 压缩包、Web 静态文件压缩包及 `SHA256SUMS`，然后创建 GitHub Release 草稿，供人工审核发布。部署时继续从运行环境注入数据库、SSO 和 Kubernetes 配置。

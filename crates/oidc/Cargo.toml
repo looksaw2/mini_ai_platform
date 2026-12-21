@@ -1,0 +1,14 @@
+[package]
+name = "platform-oidc"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+openidconnect.workspace = true
+platform-application.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true

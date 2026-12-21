@@ -6,12 +6,12 @@
 
 | 路径 | 计划职责 |
 |---|---|
-| `src/config.rs`、`src/lib.rs`、`src/main.rs` | 启动时从进程环境读取并校验配置，初始化数据库连接、应用迁移、绑定地址。测试使用同一个 Axum 入口。 |
-| `src/domain/{task,cluster}.rs` | 任务、节点、校验和纯状态规则。 |
-| `src/scheduler/{placement,queue}.rs` | 对容量视图和等待队列做纯决策。 |
-| `src/store/{mod,mutations,overview}.rs` | SQLx、PostgreSQL 写事务和快照查询。 |
+| `crates/server/src/{config,composition,main}.rs` | 启动时从进程环境读取并校验配置，初始化数据库连接、应用迁移、绑定地址。测试使用同一个 Axum 路由构造入口。 |
+| `crates/domain/src/{task,cluster}.rs` | 任务、节点、校验和纯状态规则。 |
+| `crates/scheduler/src/{placement,queue}.rs` | 对容量视图和等待队列做纯决策。 |
+| `crates/postgres/src/{lib,mutations,overview}.rs` | SQLx、PostgreSQL 写事务和快照查询。 |
 | `migrations/0001_initial.sql` | 节点、任务、调度锁和初始数据。 |
-| `src/http/{mod,tasks,overview,error}.rs` | Axum 路由、操作和查询 DTO、HTTP 错误映射。 |
+| `crates/http/src/{lib,tasks,overview,error}.rs` | Axum 路由、操作和查询 DTO、HTTP 错误映射。 |
 | `web/` | React、TypeScript、Vite、Vitest 和 Playwright。开发代理将同源 `/api` 请求送给后端。 |
 | `tests/{common,fixtures}`、`tests/*.rs` | 隔离 PostgreSQL、真实 HTTP 请求、场景检查和复验标准。 |
 | `docs/kubernetes.md`、`examples/kubernetes/render_gpu_job.py` | 未来集群设计与单 Pod Job 示例。 |
@@ -88,8 +88,8 @@
 
 证据中的 `milestone_id` 表示 M0–M9，和调度模型的 `node_id` 无关。测试、逐节点证据、PR 审批均用 `candidate_sha` 绑定被测或被审版本。交付清单用 `delivery_sha` 标出实际交付版本，最终复验记录的 `candidate_sha` 与其相等。测试实例的临时地址和 PID 作为 `targets: [{ pid, base_url }]` 成对记录，避免两份平行清单错配。这些都是验收或审查工件。
 
-- 领域和调度测试用 `cargo test --lib <测试名>`。跨 PostgreSQL 的用例要求显式 `TEST_DATABASE_URL` 指向专用测试数据库。辅助模块 `tests/common/mod.rs` 为每个用例创建唯一 schema，连接池的每条连接都设置该 schema，迁移和清理都在该命名空间内。缺失配置、迁移失败或清理失败须可见。
-- `tests/common/mod.rs` 准备隔离数据库和按 `TEST_BIND_ADDR` 监听的实际 Axum 服务。HTTP 集成用例借同一个 `router(pool)` 进入生产路由，并在结束时关闭该测试进程或服务任务。断言使用明确预期值，测试辅助函数只负责发请求、建夹具和读取实际状态。T12b 从两个独立进程接收实际监听地址，确认 PID 不同且连接同一隔离 schema，在两进程结束后清理该 schema。
+- 领域和调度测试用 `cargo test --workspace --lib <测试名>`。跨 PostgreSQL 的用例要求显式 `TEST_DATABASE_URL` 指向专用测试数据库。辅助模块 `crates/server/tests/common/mod.rs` 为每个用例创建唯一 schema，连接池的每条连接都设置该 schema，迁移和清理都在该命名空间内。缺失配置、迁移失败或清理失败须可见。
+- `crates/server/tests/common/mod.rs` 准备隔离数据库和按 `TEST_BIND_ADDR` 监听的实际 Axum 服务。HTTP 集成用例借同一个 `platform_http::router` 进入生产路由，并在结束时关闭该测试进程或服务任务。断言使用明确预期值，测试辅助函数只负责发请求、建夹具和读取实际状态。T12b 从两个独立进程接收实际监听地址，确认 PID 不同且连接同一隔离 schema，在两进程结束后清理该 schema。
 - P0 并发测试使用专用池，控制连接在准备数据后占住调度锁，放行两条真实 HTTP 请求，用有超时的 PostgreSQL 等待状态检查确认两请求均到达锁边界，再释放锁。单实例和两个真实进程模式分别保留 HTTP 结果、查询快照、数据库独立读取与实际地址。跨进程模式要证明请求分别到了不同进程且竞争同一个数据库锁。到不了竞争窗口的测试应失败，超时也要释放锁并清理。
 - 前端组件命令为 `npm --prefix web run test -- --run <测试文件>`。Web T12a 用 `npm --prefix web run test:runtime-env` 检查独立 Vite 进程、真实 API 代理和静态包。真实浏览器命令在 `web/` 运行 `npx playwright test tests/e2e/lifecycle.spec.ts`。两种运行时验收均使用本轮夹具创建的测试 schema 与启动的真实 Axum。测试启动步骤核对数据库来源及路由，地址经 `E2E_WEB_BASE_URL`、`E2E_API_BASE_URL` 注入，而非从一个任意已运行服务推断测试数据库归属。
 - 各文件中的命令是实施后的验证入口。计划评审记录区分预期、已验证和失败，始终关联实际 commit。子计划在所属节点以当期证据验收。下游集成用例按 M4、M5–M6 等所属节点执行和复验，上游合并需要明确后续验收归属。

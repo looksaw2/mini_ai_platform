@@ -18,6 +18,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-trait"
+version = "0.1.92"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "atoi"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1358,8 +1369,13 @@ name = "mini_ai_platform"
 version = "0.1.0"
 dependencies = [
  "axum",
- "openidconnect",
  "percent-encoding",
+ "platform-application",
+ "platform-domain",
+ "platform-http",
+ "platform-kubernetes",
+ "platform-oidc",
+ "platform-postgres",
  "reqwest",
  "serde",
  "serde_json",
@@ -1627,6 +1643,81 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "platform-application"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "platform-domain",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "platform-domain"
+version = "0.1.0"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
+name = "platform-http"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "platform-application",
+ "platform-domain",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "platform-kubernetes"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "platform-application",
+ "reqwest",
+ "serde_json",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "platform-oidc"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "openidconnect",
+ "platform-application",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "platform-postgres"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "platform-application",
+ "platform-domain",
+ "platform-scheduler",
+ "serde",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "platform-scheduler"
+version = "0.1.0"
+dependencies = [
+ "platform-domain",
+]
 
 [[package]]
 name = "portable-atomic"

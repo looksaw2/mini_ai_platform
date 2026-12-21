@@ -1,0 +1,434 @@
+use platform_application::simulation::SimulationStore;
+
+mod common;
+
+use axum::http::StatusCode;
+use common::with_database;
+use platform_postgres as store;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::{net::TcpListener, task::JoinHandle};
+
+async fn serve(pool: PgPool) -> (String, JoinHandle<()>) {
+    let bind = std::env::var("TEST_BIND_ADDR").expect("set TEST_BIND_ADDR");
+    let listener = TcpListener::bind(bind).await.unwrap();
+    let url = format!("http://{}/api/v1/tasks", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, common::simulation_router(pool))
+            .await
+            .unwrap();
+    });
+    (url, handle)
+}
+
+#[tokio::test]
+async fn submit_reports_running_or_queued() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+
+        for (count, status, node) in [
+            (4, "RUNNING", json!("node-a")),
+            (2, "RUNNING", json!("node-b")),
+            (1, "QUEUED", Value::Null),
+        ] {
+            let response = client
+                .post(&url)
+                .json(&json!({"name": " 训练 ", "gpu_count": count}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let task = &response.json::<Value>().await.unwrap()["task"];
+            assert!(uuid::Uuid::parse_str(task["id"].as_str().unwrap()).is_ok());
+            assert_eq!(task["name"], "训练");
+            assert_eq!(task["gpu_count"], count);
+            assert_eq!(task["status"], status);
+            assert_eq!(task["current_node"], node);
+        }
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn submit_reports_input_errors_without_writes() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+
+        for (body, status, code) in [
+            ("{", StatusCode::BAD_REQUEST, "INVALID_JSON"),
+            ("[]", StatusCode::BAD_REQUEST, "INVALID_JSON"),
+            (
+                r#"{"name":" ","gpu_count":1.5}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_NAME",
+            ),
+            (
+                r#"{"name":"训练","gpu_count":1.5}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_GPU_COUNT",
+            ),
+            (
+                r#"{"name":"训练","gpu_count":"1"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_GPU_COUNT",
+            ),
+            (
+                r#"{"name":"训练"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_GPU_COUNT",
+            ),
+            (
+                r#"{"gpu_count":1}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_NAME",
+            ),
+            (
+                r#"{"name":"训练","gpu_count":5}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "GPU_REQUEST_EXCEEDS_NODE",
+            ),
+        ] {
+            let response = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{body}");
+            let value = response.json::<Value>().await.unwrap();
+            assert_eq!(value["error"]["code"], code);
+            assert_eq!(
+                value["error"].as_object().unwrap().get("task"),
+                Some(&Value::Null)
+            );
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn end_reports_replay_and_conflict() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+        let submitted = client
+            .post(&url)
+            .json(&json!({"name":"训练","gpu_count":4}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let id = submitted["task"]["id"].as_str().unwrap();
+        for (action, outcome) in [("complete", "applied"), ("complete", "already_applied")] {
+            let response = client
+                .post(format!("{url}/{id}/{action}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.json::<Value>().await.unwrap();
+            assert_eq!(body["outcome"], outcome);
+            assert_eq!(body["task"]["status"], "COMPLETED");
+            assert_eq!(body["task"]["current_node"], Value::Null);
+        }
+        let response = client
+            .post(format!("{url}/{id}/cancel"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(body["error"]["code"], "TASK_STATE_CONFLICT");
+        assert_eq!(body["error"]["task"]["id"], id);
+        assert_eq!(body["error"]["task"]["status"], "COMPLETED");
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn end_rejects_missing_id() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+        let unknown = uuid::Uuid::new_v4().to_string();
+        for action in ["complete", "cancel"] {
+            for (id, status, code) in [
+                ("broken", StatusCode::BAD_REQUEST, "INVALID_TASK_ID"),
+                (unknown.as_str(), StatusCode::NOT_FOUND, "TASK_NOT_FOUND"),
+            ] {
+                let response = client
+                    .post(format!("{url}/{id}/{action}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                let body = response.json::<Value>().await.unwrap();
+                assert_eq!(body["error"]["code"], code);
+                assert_eq!(
+                    body["error"].as_object().unwrap().get("task"),
+                    Some(&Value::Null)
+                );
+            }
+        }
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotency_replay_returns_original_task_after_it_completes() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let original = client
+            .post(&url)
+            .header("Idempotency-Key", "replay-completed")
+            .json(&json!({"name":"训练甲","gpu_count":1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(original.status(), StatusCode::CREATED);
+        let original: Value = original.json().await.unwrap();
+        let id = original["task"]["id"].as_str().unwrap();
+        let complete = client
+            .post(format!("{url}/{id}/complete"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(complete.status(), StatusCode::OK);
+
+        let replay = client
+            .post(&url)
+            .header("Idempotency-Key", "replay-completed")
+            .header("Content-Type", "application/json")
+            .body(r#"{ "gpu_count": 1, "name": "训练甲" }"#)
+            .send()
+            .await
+            .unwrap();
+        let status = replay.status();
+        let replay: Value = replay.json().await.unwrap();
+        assert_eq!(replay["task"]["id"], id);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["task"]["status"], "COMPLETED");
+        assert_eq!(replay["task"]["current_node"], Value::Null);
+        let counts: (i64, i64) =
+            sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE status='RUNNING') FROM tasks")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(counts, (1, 0));
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotency_rejects_different_body_without_creating_task() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let submit = |body| {
+            client
+                .post(&url)
+                .header("Idempotency-Key", "conflicting-body")
+                .json(&body)
+                .send()
+        };
+        let original = submit(json!({"name":"训练甲","gpu_count":1}))
+            .await
+            .unwrap();
+        assert_eq!(original.status(), StatusCode::CREATED);
+        let original: Value = original.json().await.unwrap();
+        for changed in [
+            json!({"name":"训练乙","gpu_count":1}),
+            json!({"name":"训练甲","gpu_count":2}),
+            json!({"name":"训练甲","gpu_count":0}),
+            json!([]),
+            json!({"name":"训练甲","gpu_count":1,"metadata":{"version":2}}),
+        ] {
+            let conflict = submit(changed).await.unwrap();
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            let conflict: Value = conflict.json().await.unwrap();
+            assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_KEY_CONFLICT");
+            assert!(conflict["error"]["task"].is_null());
+        }
+        let malformed = client
+            .post(&url)
+            .header("Idempotency-Key", "conflicting-body")
+            .header("Content-Type", "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::CONFLICT);
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM tasks")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids,
+            [uuid::Uuid::parse_str(original["task"]["id"].as_str().unwrap()).unwrap()]
+        );
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotency_key_can_be_reused_after_invalid_submission() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+        for (count, expected) in [(0, 422), (1, 201), (1, 200)] {
+            let response = client
+                .post(&url)
+                .header("Idempotency-Key", "retry-after-validation")
+                .json(&json!({"name":"训练","gpu_count":count}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+        }
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn simulated_inventory_names_and_limits_come_from_the_database() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO nodes (id, capacity) VALUES ('gpu-worker-west', 8)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let response = reqwest::Client::new()
+            .post(&url)
+            .json(&json!({"name":"八卡训练","gpu_count":8}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let task: Value = response.json().await.unwrap();
+        assert_eq!(task["task"]["current_node"], "gpu-worker-west");
+        assert_eq!(task["task"]["status"], "RUNNING");
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn inventory_changes_preserve_allocations_and_history() {
+    common::with_database(|url, schema| async move {
+        let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let store = platform_postgres::PgStore::new(pool);
+        use platform_application::StoreError;
+        use platform_domain::task::{FinishAction, TaskStatus, validate_submit};
+        let node = "gpu-test-west".parse().unwrap();
+        store.change_node(&node, Some(8)).await.unwrap();
+        let first = store
+            .submit(validate_submit("占用", 8, 8).unwrap())
+            .await
+            .unwrap();
+        let second = store
+            .submit(validate_submit("排队", 8, 8).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(second.status, TaskStatus::Queued);
+        assert!(matches!(
+            store.change_node(&node, Some(7)).await,
+            Err(StoreError::NodeInUse)
+        ));
+        assert!(matches!(
+            store.change_node(&node, None).await,
+            Err(StoreError::NodeInUse)
+        ));
+        store
+            .change_node(&"gpu-test-east".parse().unwrap(), Some(8))
+            .await
+            .unwrap();
+        store.end(first.id, FinishAction::Complete).await.unwrap();
+        store.change_node(&node, None).await.unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        assert!(snapshot.nodes.iter().all(|item| item.id != node));
+        assert_eq!(snapshot.tasks[0].assigned_node_id, Some(node));
+        assert_eq!(snapshot.tasks[1].status, TaskStatus::Running);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn inventory_resize_and_submission_cannot_overallocate_a_node() {
+    common::with_database(|url, schema| async move {
+        use platform_application::StoreError;
+        use platform_domain::task::{InputError, TaskStatus, validate_submit};
+        use platform_postgres::PgStore;
+        let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool);
+        let node = "gpu-test-race".parse().unwrap();
+        store.change_node(&node, Some(8)).await.unwrap();
+        let (resized, submitted) = tokio::join!(
+            store.change_node(&node, Some(5)),
+            store.submit(validate_submit("并发申请", 8, 8).unwrap()),
+        );
+        let snapshot = store.snapshot().await.unwrap();
+        let capacity = snapshot
+            .nodes
+            .iter()
+            .find(|entry| entry.id == node)
+            .unwrap();
+        match (resized, submitted) {
+            (Err(StoreError::NodeInUse), Ok(task)) => {
+                assert_eq!(task.status, TaskStatus::Running);
+                assert_eq!((capacity.total, capacity.allocated), (8, 8));
+            }
+            (Ok(()), Err(StoreError::InvalidSubmission(InputError::GpuRequestExceedsNode))) => {
+                assert!(snapshot.tasks.is_empty());
+                assert_eq!((capacity.total, capacity.allocated), (5, 0));
+            }
+            other => panic!("unexpected concurrent results: {other:?}"),
+        }
+    })
+    .await;
+}

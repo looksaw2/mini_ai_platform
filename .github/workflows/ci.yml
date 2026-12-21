@@ -60,7 +60,7 @@ jobs:
       - name: Check Rust formatting and lint
         run: |
           cargo +stable fmt --all -- --check
-          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - name: Test and build Web
         run: |
           cd web
@@ -72,7 +72,7 @@ jobs:
           POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
         run: printf 'TEST_DATABASE_URL=postgresql://ci_user:ci_password@127.0.0.1:%s/mini_ai_ci\n' "$POSTGRES_PORT" >> "$GITHUB_ENV"
       - name: Run PostgreSQL and Chromium regression suite
-        run: cargo +stable test --locked
+        run: cargo +stable test --locked --workspace
       - name: Validate Kubernetes Job renderer
         run: python3 tests/test_kubernetes_manifest.py
       - name: Install kind and kubectl

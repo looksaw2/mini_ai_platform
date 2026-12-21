@@ -1,0 +1,13 @@
+[package]
+name = "platform-kubernetes"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+platform-application.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true

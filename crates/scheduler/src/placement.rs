@@ -1,0 +1,106 @@
+use platform_domain::cluster::{NodeCapacity, NodeId};
+
+pub fn eligible_nodes(nodes: &[NodeCapacity], gpu_count: u16) -> Vec<&NodeCapacity> {
+    nodes.iter().filter(|node| node.fits(gpu_count)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eligible_nodes_rejects_fragmentation() {
+        let nodes = [
+            NodeCapacity {
+                id: "node-a".parse().unwrap(),
+                total: 4,
+                allocated: 2,
+                free: 2,
+            },
+            NodeCapacity {
+                id: "node-b".parse().unwrap(),
+                total: 2,
+                allocated: 0,
+                free: 2,
+            },
+        ];
+        assert!(eligible_nodes(&nodes, 4).is_empty());
+    }
+
+    #[test]
+    fn eligible_nodes_exact_fit() {
+        let nodes = [
+            NodeCapacity {
+                id: "node-a".parse().unwrap(),
+                total: 4,
+                allocated: 3,
+                free: 1,
+            },
+            NodeCapacity {
+                id: "node-b".parse().unwrap(),
+                total: 2,
+                allocated: 0,
+                free: 2,
+            },
+        ];
+        assert_eq!(eligible_nodes(&nodes, 2), vec![&nodes[1]]);
+    }
+}
+
+pub fn best_fit(nodes: &[NodeCapacity], gpu_count: u16) -> Option<NodeId> {
+    eligible_nodes(nodes, gpu_count)
+        .into_iter()
+        .min_by_key(|node| (node.free - gpu_count, node.id.as_str()))
+        .map(|node| node.id.clone())
+}
+
+#[cfg(test)]
+mod scoring_tests {
+    use super::*;
+
+    fn empty_a() -> NodeCapacity {
+        NodeCapacity {
+            id: "node-a".parse().unwrap(),
+            total: 4,
+            allocated: 0,
+            free: 4,
+        }
+    }
+    fn empty_b() -> NodeCapacity {
+        NodeCapacity {
+            id: "node-b".parse().unwrap(),
+            total: 2,
+            allocated: 0,
+            free: 2,
+        }
+    }
+
+    #[test]
+    fn best_fit_keeps_four_gpu_node() {
+        assert_eq!(
+            best_fit(&[empty_a(), empty_b()], 2),
+            Some("node-b".parse().unwrap())
+        );
+        let occupied_b = NodeCapacity {
+            allocated: 2,
+            free: 0,
+            ..empty_b()
+        };
+        assert_eq!(
+            best_fit(&[empty_a(), occupied_b], 4),
+            Some("node-a".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn best_fit_tie_by_node_name() {
+        let partial_a = NodeCapacity {
+            allocated: 2,
+            free: 2,
+            ..empty_a()
+        };
+        for nodes in [[empty_b(), partial_a.clone()], [partial_a, empty_b()]] {
+            assert_eq!(best_fit(&nodes, 1), Some("node-a".parse().unwrap()));
+        }
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "platform-scheduler"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+platform-domain.workspace = true

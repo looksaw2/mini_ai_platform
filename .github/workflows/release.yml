@@ -49,7 +49,7 @@ jobs:
       - name: Build release artifacts
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable build --locked --release --bin mini_ai_platform
+          cargo +stable build --locked --release --package mini_ai_platform --bin mini_ai_platform
           npm --prefix web ci
           npm --prefix web run build
       - name: Archive and checksum

@@ -1,0 +1,8 @@
+[package]
+name = "platform-domain"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+uuid.workspace = true

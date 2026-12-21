@@ -2,7 +2,7 @@
 # Package the current Linux x86_64 binary and its matching local glibc runtime.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo build --locked --bin mini_ai_platform
+cargo build --locked --package mini_ai_platform --bin mini_ai_platform
 binary="${CARGO_TARGET_DIR:-target}/debug/mini_ai_platform"
 staging="$(mktemp -d)"
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$staging"' EXIT

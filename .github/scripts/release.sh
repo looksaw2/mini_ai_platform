@@ -22,12 +22,15 @@ import tomllib
 from pathlib import Path
 
 version = sys.argv[1][1:]
-with Path("Cargo.toml").open("rb") as source:
+with Path("crates/server/Cargo.toml").open("rb") as source:
     api = tomllib.load(source)["package"]["version"]
+if isinstance(api, dict) and api.get("workspace"):
+    with Path("Cargo.toml").open("rb") as source:
+        api = tomllib.load(source)["workspace"]["package"]["version"]
 with Path("web/package.json").open() as source:
     web = json.load(source)["version"]
 if (api, web) != (version, version):
-    sys.exit(f"Release tag version {version} must match Cargo.toml ({api}) and web/package.json ({web})")
+    sys.exit(f"Release tag version {version} must match the API package version ({api}) and web/package.json ({web})")
 PY
     ;;
   package)
