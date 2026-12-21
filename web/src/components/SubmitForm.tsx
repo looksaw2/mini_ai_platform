@@ -1,5 +1,9 @@
 import { useId, useState, type FormEvent } from "react";
 
+import { ArrowRight } from "lucide-react";
+import { Button, fieldClass } from "./ui/Controls";
+import { Notice } from "./ui/Notice";
+
 export interface SubmitInput {
   name: string;
   gpu_count: number;
@@ -30,18 +34,18 @@ export function SubmitForm({ busy, onSubmit }: { busy: boolean; onSubmit: (input
   }
 
   return (
-    <form className="submit-form" onSubmit={submit} noValidate>
-      <label htmlFor={nameId}>
+    <form className="space-y-3" onSubmit={submit} noValidate>
+      <label className="grid gap-1.5 text-sm font-medium" htmlFor={nameId}>
         任务名称
-        <input id={nameId} value={name} onChange={(event) => setName(event.target.value)} required />
+        <input className={fieldClass} id={nameId} value={name} onChange={(event) => setName(event.target.value)} required />
       </label>
-      <label htmlFor={countId}>
+      <label className="grid gap-1.5 text-sm font-medium" htmlFor={countId}>
         GPU 卡数
-        <input id={countId} type="number" min={1} step={1} value={count}
+        <input className={fieldClass} id={countId} type="number" min={1} step={1} value={count}
           onChange={(event) => setCount(event.target.value)} required />
       </label>
-      <button type="submit" disabled={busy}>提交任务</button>
-      {error && <p role="alert" className="form-error">{error}</p>}
+      <Button type="submit" disabled={busy} className="w-full">提交任务 <ArrowRight aria-hidden="true" className="size-4" /></Button>
+      {error && <Notice>{error}</Notice>}
     </form>
   );
 }

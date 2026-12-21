@@ -1,3 +1,4 @@
+import { Inbox } from "lucide-react";
 import type { TaskView } from "../api-types";
 import { TaskActions, type FinishAction } from "./TaskActions";
 
@@ -18,20 +19,49 @@ export const statusLabel = {
   UNCONFIRMED: "提交待确认",
 } as const;
 
+const statusTone: Record<TaskView["status"], string> = {
+  QUEUED: "bg-amber-50 text-amber-900 ring-amber-200",
+  RUNNING: "bg-emerald-50 text-emerald-900 ring-emerald-200",
+  COMPLETED: "bg-sky-50 text-sky-900 ring-sky-200",
+  CANCELED: "bg-canvas text-muted ring-line",
+  FAILED: "bg-rose-50 text-rose-900 ring-rose-200",
+  UNKNOWN: "bg-canvas text-muted ring-line",
+  UNCONFIRMED: "bg-amber-50 text-amber-900 ring-amber-200",
+};
+
 export function TaskTable({ tasks, busy, onAction, allowComplete = true }: TaskTableProps) {
+  if (tasks.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-line bg-canvas/50 py-9 text-center text-sm text-muted">
+        <Inbox aria-hidden="true" className="mx-auto mb-2 size-5" />暂无任务
+      </div>
+    );
+  }
+  const cell = "px-4 py-3";
   return (
-    <div className="table-scroll">
-      <table aria-label="任务列表">
-        <thead><tr><th>任务名称</th><th>GPU 卡数</th><th>状态</th>{allowComplete && <th>当前节点</th>}<th>操作</th></tr></thead>
-        <tbody>
-          {tasks.length === 0 && <tr><td colSpan={allowComplete ? 5 : 4}>暂无任务</td></tr>}
+    <div className="overflow-x-auto rounded-xl border border-line" tabIndex={0} role="region" aria-label="任务表格">
+      <table className="w-full min-w-[32rem] table-fixed text-left text-sm" aria-label="任务列表">
+        <thead className="border-b border-line bg-canvas text-xs whitespace-nowrap text-muted">
+          <tr>
+            <th className={`${cell} w-[32%]`}>任务名称</th>
+            <th className={cell}>GPU 卡数</th>
+            <th className={cell}>状态</th>
+            {allowComplete && <th className={cell}>当前节点</th>}
+            <th className={`${cell} w-28 text-right`}>操作</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
           {tasks.map((task) => (
-            <tr key={task.id}>
-              <th scope="row">{task.name}</th>
-              <td>{task.gpu_count}</td>
-              <td><span className="task-status" data-status={task.status}>{statusLabel[task.status]}</span></td>
-              {allowComplete && <td>{task.current_node ?? "未分配"}</td>}
-              <td><TaskActions task={task} busy={busy} allowComplete={allowComplete} onAction={onAction} /></td>
+            <tr key={task.id} className="hover:bg-canvas/65 motion-safe:transition-colors">
+              <th scope="row" className={`${cell} font-medium wrap-anywhere`}>{task.name}</th>
+              <td className={`${cell} tabular-nums`}>{task.gpu_count}</td>
+              <td className={cell}>
+                <span key={task.status} className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset motion-safe:animate-enter ${statusTone[task.status]}`}>
+                  <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current opacity-70" />{statusLabel[task.status]}
+                </span>
+              </td>
+              {allowComplete && <td className={`${cell} font-mono text-xs text-muted wrap-anywhere`}>{task.current_node ?? "未分配"}</td>}
+              <td className={cell}><TaskActions task={task} busy={busy} allowComplete={allowComplete} onAction={onAction} /></td>
             </tr>
           ))}
         </tbody>

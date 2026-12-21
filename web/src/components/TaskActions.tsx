@@ -1,3 +1,4 @@
+import { Button } from "./ui/Controls";
 import type { TaskView } from "../api-types";
 
 export type FinishAction = "complete" | "cancel";
@@ -11,13 +12,13 @@ export type TaskActionsProps = {
 export function TaskActions({ task, busy, onAction, allowComplete = true }: TaskActionsProps) {
   if (task.status !== "QUEUED" && task.status !== "RUNNING" && task.status !== "UNCONFIRMED") return null;
   return (
-    <div className="task-actions">
+    <div className="flex flex-wrap justify-end gap-1">
       {allowComplete && task.status === "RUNNING" && (
-        <button type="button" disabled={busy} aria-label={`完成 ${task.name}`}
-          onClick={() => onAction(task.id, "complete")}>完成</button>
+        <Button variant="ghost" compact type="button" disabled={busy} aria-label={`完成 ${task.name}`}
+          onClick={() => onAction(task.id, "complete")}>完成</Button>
       )}
-      <button type="button" disabled={busy} aria-label={`取消 ${task.name}`}
-        onClick={() => onAction(task.id, "cancel")}>取消</button>
+      <Button variant="ghost" compact type="button" disabled={busy} aria-label={`取消 ${task.name}`}
+        onClick={() => onAction(task.id, "cancel")}>取消</Button>
     </div>
   );
 }

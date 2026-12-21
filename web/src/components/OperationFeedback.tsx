@@ -1,3 +1,4 @@
+import { Notice } from "./ui/Notice";
 import type { TaskView } from "../api-types";
 import type { FinishAction } from "./TaskActions";
 import { statusLabel } from "./TaskTable";
@@ -40,6 +41,5 @@ function feedbackText(operation: Operation, result: OperationResult): string {
 
 export function OperationFeedback({ operation, result }: { operation: Operation; result: OperationResult }) {
   const okay = result.kind === "accepted" || result.kind === "ended";
-  return <p className={okay ? "feedback feedback-success" : "feedback feedback-error"}
-    role={okay ? "status" : "alert"}>{feedbackText(operation, result)}</p>;
+  return <Notice success={okay}>{feedbackText(operation, result)}</Notice>;
 }

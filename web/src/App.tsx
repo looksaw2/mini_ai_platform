@@ -1,5 +1,9 @@
+import { Activity, Layers3, ListTodo, Plus, RefreshCw, Server, Timer } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { mutate, readOverview, readSession, readClusters, logout, type Cluster, type ConsoleSession } from "./api";
+import { ConsoleHero, ConsoleNav } from "./components/ConsoleHeader";
+import { Button, Select } from "./components/ui/Controls";
+import { Notice } from "./components/ui/Notice";
 import { NodeEditor } from "./components/NodeEditor";
 import { NodeUsage } from "./components/NodeUsage";
 import { OperationFeedback, shouldRefresh, type Operation, type OperationResult } from "./components/OperationFeedback";
@@ -30,44 +34,30 @@ export default function App() {
     return () => { active = false; };
   }, []);
 
-  const label = clusters.find((cluster) => cluster.id === selected)?.label ?? "模拟集群";
   return (
-    <main className="console">
-      <nav className="console-nav" aria-label="控制台">
-        <a className="brand" href="#console-title">
-          <span className="brand-mark" aria-hidden="true" />
-          Mini AI Platform
-        </a>
-        <div className="console-links">
-          {session?.user && <>
-            <span>{session.user.username}</span>
-            <button type="button" onClick={async () => {
-              try {
-                await logout();
-                setSession({ enabled: true, user: null });
-                setClusters([]);
-                setSelected("simulation");
-              } catch { setError("退出失败，请重试。"); }
-            }}>退出登录</button>
-          </>}
-        </div>
-      </nav>
-      {error && <p role="alert" className="snapshot-notice">{error}</p>}
-      {session?.enabled && !session.user && (
-        <header className="page-header">
-          <div><h1 id="console-title">GPU 任务调度</h1><p>登录后选择集群并提交任务。</p></div>
-          <a href="/api/v1/auth/login">登录或注册</a>
-        </header>
-      )}
-      {session && (!session.enabled || session.user) &&
-        <Dashboard key={selected} cluster={selected} label={label} clusters={clusters}
-          select={setSelected} admin={session.user?.admin === true} />}
+    <main className="mx-auto max-w-7xl px-4 pb-14 sm:px-8">
+      <ConsoleNav username={session?.user?.username} onLogout={async () => {
+        try {
+          await logout();
+          setSession({ enabled: true, user: null });
+          setClusters([]);
+          setSelected("simulation");
+          setError("");
+        } catch { setError("退出失败，请重试。"); }
+      }} />
+      <div className="mt-5 space-y-5 sm:mt-7 sm:space-y-6">
+        {error && <Notice>{error}</Notice>}
+        {session?.enabled && !session.user && <ConsoleHero guest />}
+        {session && (!session.enabled || session.user) &&
+          <Dashboard key={selected} cluster={selected} clusters={clusters}
+            select={setSelected} admin={session.user?.admin === true} />}
+      </div>
     </main>
   );
 }
 
-function Dashboard({ cluster, label, clusters, select, admin }: {
-  cluster: string; label: string; clusters: Cluster[];
+function Dashboard({ cluster, clusters, select, admin }: {
+  cluster: string; clusters: Cluster[];
   select: (value: string) => void; admin: boolean;
 }) {
   const [read, setRead] = useState(initialReadState);
@@ -121,42 +111,67 @@ function Dashboard({ cluster, label, clusters, select, admin }: {
     }
   }
 
+  const snapshot = read.overview;
+  const loading = read.phase === "loading";
+
   return (
     <>
-      <header className="page-header">
-        <div>
-          <span className="mode"><span aria-hidden="true" />{label}</span>
-          <h1 id="console-title">GPU 任务调度</h1>
-        </div>
-        <div className="cluster-controls">
-          {clusters.length > 0 && <label>集群 <select value={cluster}
+      <ConsoleHero label={simulation ? "模拟调度" : "Kubernetes Job"}>
+        <div className="mt-6 flex flex-wrap items-center gap-2 sm:gap-3">
+          {clusters.length > 0 && <Select aria-label="集群" value={cluster} className="max-w-full sm:min-w-40"
             onChange={(event) => select(event.target.value)} disabled={busy}>
             {clusters.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
-          </select></label>}
-          <button type="button" className="refresh" onClick={() => void refresh()}>刷新状态</button>
+          </Select>}
+          <Button type="button" variant="accent" onClick={() => void refresh()} disabled={loading}>
+            <RefreshCw aria-hidden="true" className={`size-4 ${loading ? "motion-safe:animate-spin" : ""}`} />刷新状态
+          </Button>
         </div>
-      </header>
+      </ConsoleHero>
 
-      {read.phase === "stale" && <p role="alert" className="snapshot-notice">数据未刷新，当前显示上次成功读取的记录。</p>}
-      {read.phase === "error" && <p role="alert" className="snapshot-notice">读取状态失败，请刷新重试。</p>}
-      {read.phase === "loading" && !read.overview && <p role="status">正在读取任务和节点状态…</p>}
+      {read.phase === "stale" && <Notice>数据未刷新，当前显示上次成功读取的记录。</Notice>}
+      {read.phase === "error" && <Notice>读取状态失败，请刷新重试。</Notice>}
+      {loading && !snapshot && <p role="status" className="text-sm text-muted">正在读取任务和节点状态…</p>}
+      {snapshot && (
+        <dl className="grid grid-cols-3 divide-x divide-line overflow-hidden rounded-2xl border border-line bg-white motion-safe:animate-enter">
+          {[
+            { title: "GPU 容量", value: snapshot.nodes.reduce((total, node) => total + node.total, 0), icon: Layers3 },
+            { title: "运行任务", value: snapshot.tasks.filter(({ status }) => status === "RUNNING").length, icon: Activity },
+            { title: "排队任务", value: snapshot.tasks.filter(({ status }) => status === "QUEUED").length, icon: Timer },
+          ].map(({ title, value, icon: Icon }) => (
+            <div key={title} className="px-3 py-3.5 sm:px-5 sm:py-4">
+              <dt className="flex items-center gap-2 text-xs font-medium text-muted sm:text-sm">
+                <Icon aria-hidden="true" className="hidden size-4 text-forest sm:block" />{title}
+              </dt>
+              <dd className="mt-1 text-2xl font-semibold tabular-nums sm:text-3xl">{value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
 
-      <section aria-labelledby="cluster-title">
-        <h2 id="cluster-title">节点资源</h2>
-        {read.overview && <NodeUsage nodes={read.overview.nodes} />}
-        {admin && simulation && read.overview &&
-          <NodeEditor nodes={read.overview.nodes} onChanged={refresh} />}
-      </section>
+      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.8fr)_minmax(19rem,1fr)]">
+        <section className="min-w-0 space-y-4 rounded-2xl border border-line bg-white p-4 sm:p-5" aria-labelledby="cluster-title">
+          <h2 id="cluster-title" className="flex items-center gap-2 font-semibold">
+            <Server aria-hidden="true" className="size-4 text-forest" />节点资源
+          </h2>
+          {snapshot && <NodeUsage nodes={snapshot.nodes} />}
+          {admin && simulation && snapshot && <NodeEditor nodes={snapshot.nodes} onChanged={refresh} />}
+        </section>
 
-      <section className="submission" aria-labelledby="submit-title">
-        <h2 id="submit-title">新建任务</h2>
-        <SubmitForm busy={busy} onSubmit={(input) => void write({ kind: "submit", input })} />
-        {feedback && <OperationFeedback {...feedback} />}
-      </section>
+        <section className="min-w-0 space-y-4 rounded-2xl border border-line bg-white p-4 sm:p-5" aria-labelledby="submit-title">
+          <h2 id="submit-title" className="flex items-center gap-2 font-semibold">
+            <Plus aria-hidden="true" className="size-4 text-forest" />新建任务
+          </h2>
+          <SubmitForm busy={busy} onSubmit={(input) => void write({ kind: "submit", input })} />
+          {feedback?.operation === "submit" && <OperationFeedback {...feedback} />}
+        </section>
+      </div>
 
-      <section aria-labelledby="tasks-title">
-        <h2 id="tasks-title">任务列表</h2>
-        {read.overview && <TaskTable tasks={read.overview.tasks} busy={busy} allowComplete={simulation}
+      <section className="min-w-0 space-y-4 rounded-2xl border border-line bg-white p-4 sm:p-5" aria-labelledby="tasks-title">
+        <h2 id="tasks-title" className="flex items-center gap-2 font-semibold">
+          <ListTodo aria-hidden="true" className="size-4 text-forest" />任务列表
+        </h2>
+        {feedback && feedback.operation !== "submit" && <OperationFeedback {...feedback} />}
+        {snapshot && <TaskTable tasks={snapshot.tasks} busy={busy} allowComplete={simulation}
           onAction={(id, action) => void write({ kind: action, id })} />}
       </section>
     </>
