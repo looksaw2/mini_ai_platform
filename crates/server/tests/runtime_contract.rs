@@ -388,7 +388,7 @@ async fn migration_preserves_simulated_nodes_with_existing_tasks() {
         old.close().await.unwrap();
 
         let pool = store_for_probe(&url, &schema).await;
-        let store = platform_postgres::PgStore::new(pool);
+        let store = platform_postgres::PgStore::new(pool.clone());
         let snapshot = store.snapshot().await.unwrap();
         assert_eq!(snapshot.nodes.len(), 2);
         assert_eq!(
@@ -396,6 +396,22 @@ async fn migration_preserves_simulated_nodes_with_existing_tasks() {
             (4, 3)
         );
         assert_eq!(snapshot.tasks[0].id.as_uuid(), task);
+        let allocated_slots: Vec<(String, i16)> = sqlx::query_as(
+            "SELECT node_id, gpu_index FROM simulated_gpus
+             WHERE task_id = $1 ORDER BY node_id, gpu_index",
+        )
+        .bind(task)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            allocated_slots,
+            [
+                ("node-a".into(), 0),
+                ("node-a".into(), 1),
+                ("node-a".into(), 2)
+            ]
+        );
     })
     .await;
 }

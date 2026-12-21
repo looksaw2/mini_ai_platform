@@ -46,6 +46,15 @@ where
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO simulated_gpus (node_id, gpu_index)
+             SELECT nodes.id, slots.gpu_index::SMALLINT
+             FROM nodes
+             CROSS JOIN LATERAL generate_series(0, nodes.capacity::INTEGER - 1) AS slots(gpu_index)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         pool.close().await;
         test(url, schema).await;
     })

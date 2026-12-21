@@ -13,6 +13,10 @@ pub struct ApiProcess {
 
 impl ApiProcess {
     pub async fn launch(database_url: &str, schema: &str) -> Self {
+        Self::launch_with_strategy(database_url, schema, "global").await
+    }
+
+    pub async fn launch_with_strategy(database_url: &str, schema: &str, strategy: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut bind: SocketAddr = std::env::var("TEST_BIND_ADDR")
             .expect("set TEST_BIND_ADDR")
@@ -25,6 +29,7 @@ impl ApiProcess {
             .env("DATABASE_URL", database_url)
             .env("MINI_AI_DISABLE_DOTENV", "1")
             .env("DB_SCHEMA", schema)
+            .env("SCHEDULER_CONCURRENCY_STRATEGY", strategy)
             .env(
                 "SIM_CLUSTERS_JSON",
                 crate::common::simulation_fixture(schema),

@@ -4,13 +4,14 @@ use percent_encoding::percent_decode_str;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use url::Url;
 
-use platform_postgres::{PoolSettings, valid_schema_name};
+use platform_postgres::{PoolSettings, SchedulerConcurrencyStrategy, valid_schema_name};
 
 pub struct AppConfig {
     pub database_url: String,
     pub db_schema: String,
     pub bind_addr: SocketAddr,
     pub pool: PoolSettings,
+    pub scheduler_concurrency_strategy: SchedulerConcurrencyStrategy,
 }
 
 #[derive(Debug)]
@@ -54,6 +55,12 @@ impl AppConfig {
             variable: "BIND_ADDR",
             reason: "expected an IP address and port",
         })?;
+        let strategy = read("SCHEDULER_CONCURRENCY_STRATEGY").unwrap_or_else(|| "node".into());
+        let scheduler_concurrency_strategy =
+            SchedulerConcurrencyStrategy::parse(&strategy).ok_or(ConfigError {
+                variable: "SCHEDULER_CONCURRENCY_STRATEGY",
+                reason: "expected global, node or gpu",
+            })?;
         let number = |name, default| numeric_setting(read(name), name, default);
         let pool = PoolSettings {
             max_connections: number("DB_POOL_MAX_CONNECTIONS", 10)?,
@@ -75,6 +82,7 @@ impl AppConfig {
             db_schema,
             bind_addr,
             pool,
+            scheduler_concurrency_strategy,
         })
     }
 
@@ -261,5 +269,39 @@ mod tests {
         ] {
             assert!(parse_database_url(dsn).is_none(), "{dsn}");
         }
+    }
+
+    #[test]
+    fn scheduler_concurrency_strategy_is_selected_from_environment() {
+        let load = |strategy: Option<&str>| {
+            AppConfig::load(|name| {
+                Some(
+                    match name {
+                        "DATABASE_URL" => "postgres://user@db.example:5432/demo",
+                        "DB_SCHEMA" => "example",
+                        "BIND_ADDR" => "127.0.0.1:0",
+                        "SCHEDULER_CONCURRENCY_STRATEGY" => return strategy.map(str::to_owned),
+                        _ => return None,
+                    }
+                    .into(),
+                )
+            })
+        };
+        assert_eq!(
+            load(None).unwrap().scheduler_concurrency_strategy,
+            SchedulerConcurrencyStrategy::Node
+        );
+        assert_eq!(
+            load(Some("global")).unwrap().scheduler_concurrency_strategy,
+            SchedulerConcurrencyStrategy::Global
+        );
+        assert_eq!(
+            load(Some("gpu")).unwrap().scheduler_concurrency_strategy,
+            SchedulerConcurrencyStrategy::Gpu
+        );
+        assert_eq!(
+            load(Some("unknown")).err().unwrap().to_string(),
+            "SCHEDULER_CONCURRENCY_STRATEGY: expected global, node or gpu"
+        );
     }
 }

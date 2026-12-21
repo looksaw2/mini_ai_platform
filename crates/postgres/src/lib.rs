@@ -9,6 +9,32 @@ pub use identity::PgSessions;
 pub use jobs::PgJobs;
 pub use mutations::PgStore;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulerConcurrencyStrategy {
+    Global,
+    Node,
+    Gpu,
+}
+
+impl SchedulerConcurrencyStrategy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "global" => Some(Self::Global),
+            "node" => Some(Self::Node),
+            "gpu" => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Node => "node",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
 use platform_application::StoreError;
 use sqlx::{
     Connection, PgPool,

@@ -37,6 +37,8 @@ graph TD
 
 模拟调度用 Best Fit 让本次分配后剩余卡数最少的节点先接任务，尽量保留完整的大节点给大任务；队列按受理顺序扫描，但暂时放不下的队首会跳过，以免小任务闲置其他节点。代价是持续到来的小任务可能延长大任务等待。
 
+模拟调度的并发实现可通过 `SCHEDULER_CONCURRENCY_STRATEGY` 切换：`global` 保留单 guard 基线，`node` 按节点协调，`gpu` 按模拟 GPU 槽位协调。默认 `node`；细粒度模式以短周期队列重试修复锁争用产生的暂时排队。设计和可复现实测见[调度并发方案](docs/scheduler-concurrency.md)。
+
 ## 准备环境
 
 需要 Rust 2024 工具链、Node.js 和 npm、PostgreSQL。离线 Kubernetes 清单检查需要 Python 3。浏览器验收使用 Playwright Chromium。实际复验版本见[验证记录](docs/verification.md)。
@@ -46,6 +48,8 @@ graph TD
 | API | `DATABASE_URL` | 包含主机、端口、用户和数据库的 PostgreSQL URL；密码通过 URL 提供。支持 `application_name`、`sslmode`、`sslrootcert`、`sslcert`、`sslkey` 查询选项。 |
 | API | `DB_SCHEMA` | 数据库中预先创建且该身份有使用与迁移权限的 schema；小写 ASCII 标识符。 |
 | API | `BIND_ADDR` | `IP:port`；端口 0 可由系统选择。 |
+| API | `SCHEDULER_CONCURRENCY_STRATEGY` | `global`、`node` 或 `gpu`；默认 `node`。基准对比时为所有 API 副本设置相同值。 |
+| API | `SCHEDULER_RECONCILE_INTERVAL_MS` | 细粒度模式队列重试间隔，正整数毫秒，默认 `100`。 |
 | Vite 开发与预览 | `WEB_HOST`、`WEB_PORT`、`API_TARGET` | 监听地址与 API 上游源地址。端口占用时报错。 |
 | 集成测试 | `TEST_DATABASE_URL`、`TEST_BIND_ADDR` | 独立测试库与监听地址。测试账号需要创建、使用及清理隔离 schema 的权限；双进程夹具使用动态端口。 |
 | 直接运行浏览器或代理测试 | `E2E_WEB_BASE_URL`、`E2E_API_BASE_URL` | 同一轮独立夹具启动的 Web 和 API 地址。用 `cargo test -p mini_ai_platform --test web_runtime` 时由夹具注入。 |
@@ -170,6 +174,7 @@ mini-ai status --cluster research --task 8d85a735-c266-4f51-8a20-1fc30027c7af
 | 运行参数 | 环境变量与默认值 |
 | --- | --- |
 | 每个 PostgreSQL schema 连接池 | `DB_POOL_MAX_CONNECTIONS=10`、`DB_POOL_ACQUIRE_TIMEOUT_SECONDS=30`、`DB_POOL_IDLE_TIMEOUT_SECONDS=600`、`DB_POOL_MAX_LIFETIME_SECONDS=1800` |
+| 模拟调度并发与队列重试 | `SCHEDULER_CONCURRENCY_STRATEGY=node`、`SCHEDULER_RECONCILE_INTERVAL_MS=100`；方案含义和基准命令见[调度并发方案](docs/scheduler-concurrency.md) |
 | OIDC | `OIDC_HTTP_TIMEOUT_SECONDS=10`、`OIDC_LOGIN_TTL_SECONDS=600`、`OIDC_SESSION_TTL_SECONDS=3600`、`OIDC_GROUPS_CLAIM=groups`。会话仍受 ID Token 到期时间限制。 |
 | Kubernetes | `KUBE_HTTP_TIMEOUT_SECONDS=10`。也可在各集群 JSON 中单独设置 `request_timeout_seconds`。Job 失败重试次数通过每个集群的 `job_backoff_limit` 配置，默认 0 次。 |
 | Vite 开发与预览 | 两种模式都读取 `WEB_HOST`、`WEB_PORT` 和 `API_TARGET`。`API_TARGET` 填 API 服务源地址，例如 `http://127.0.0.1:8080`。纯静态构建不写入部署地址，部署时由同源反向代理转发 `/api`。 |

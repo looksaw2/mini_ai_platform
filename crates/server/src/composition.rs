@@ -14,7 +14,8 @@ use platform_http::{Authentication, Cluster, ClusterKind, RouterConfig};
 use platform_kubernetes::{Kubernetes, KubernetesConfig};
 use platform_oidc::{OidcConfig, OidcProvider, endpoint};
 use platform_postgres::{
-    PgJobs, PgSessions, PgStore, PoolSettings, connect_with_settings, valid_schema_name,
+    PgJobs, PgSessions, PgStore, PoolSettings, SchedulerConcurrencyStrategy, connect_with_settings,
+    valid_schema_name,
 };
 use serde::Deserialize;
 use sqlx::{PgPool, postgres::PgConnectOptions};
@@ -285,6 +286,7 @@ pub async fn router(
     database: PgConnectOptions,
     default_schema: &str,
     settings: PoolSettings,
+    scheduler_strategy: SchedulerConcurrencyStrategy,
 ) -> Result<axum::Router, &'static str> {
     let auth = authentication(&pool)?;
     let (real_catalog, kubernetes) = kubernetes()?;
@@ -292,6 +294,10 @@ pub async fn router(
         return Err("KUBE_CLUSTERS_JSON requires OIDC configuration");
     }
     let definitions = simulations()?;
+    let reconcile_interval = Duration::from_millis(u64::from(positive_env(
+        "SCHEDULER_RECONCILE_INTERVAL_MS",
+        100,
+    )?));
     if kubernetes.keys().any(|id| definitions.contains_key(id)) {
         return Err("duplicate cluster ID in SIM_CLUSTERS_JSON and KUBE_CLUSTERS_JSON");
     }
@@ -320,7 +326,18 @@ pub async fn router(
                 .await
                 .map_err(|_| "SIM_CLUSTERS_JSON: could not open or migrate configured schema")?
         };
-        let store = PgStore::new(simulation_pool);
+        let store = PgStore::with_strategy(simulation_pool, scheduler_strategy);
+        if scheduler_strategy != SchedulerConcurrencyStrategy::Global {
+            let reconciler = store.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(reconcile_interval).await;
+                    if let Err(error) = reconciler.reconcile_pending().await {
+                        eprintln!("scheduler queue reconciliation failed: {error:?}");
+                    }
+                }
+            });
+        }
         let node_locations = definition
             .node_locations
             .as_ref()
