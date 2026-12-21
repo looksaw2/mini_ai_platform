@@ -12,9 +12,9 @@
 | M5 | `codex/feat/console` | `4a263a4093a363a463278e1048afad8c036d7a34` | M2–M4 | Web T12a、组件与真实浏览器 | 待审 |
 | M6 | `codex/feat/console` | `4a263a4093a363a463278e1048afad8c036d7a34` | M2–M4 | 核心验收与跨模块复验 | 待审 |
 | M7 | `codex/docs/kubernetes` | `972352af2a93d269e113ed6633f2af1ea55d6c6e` | M0 | 设计五问、离线清单检查 | 待审 |
-| M10 | `codex/implement/m10-console-clusters` | 待提交 | M2–M7（已在本地 main） | Keycloak + kind 浏览器验收、CLI、Rust/Web 测试与构建 | 待审 |
+| M10 | `codex/implement/m10-console-clusters` | `0cdc8a212727a654d5779ed8e269bbee4956afc3` | M2–M7（已在 main） | [PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)；Keycloak + kind 浏览器验收、CLI、Rust/Web 测试与构建，见[复验记录](verification.md#m10-用户追加范围复验) | 草稿，待用户逐 PR 审批 |
 
-M9 的历史本地候选为 `codex/docs/handoff`，该分支的复验结果见[分支复验记录](verification.md#分支候选复验)。M8 在 M6 后由用户决定是否纳入。M10 由用户后来追加，当前独立分支基于 `471b321`；工作区改动尚未提交。`origin` 指向 [looksaw2/mini_ai_platform](https://github.com/looksaw2/mini_ai_platform)；核查时远端只有 `main`，GitHub PR 查询无结果。提交和推送后将把实际候选 SHA 与草稿 PR 链接补入此表。
+M9 的历史本地候选为 `codex/docs/handoff`，该分支的复验结果见[分支复验记录](verification.md#分支候选复验)。M8 在 M6 后由用户决定是否纳入。M10 由用户后来追加，独立分支从 `471b321` 的 main 基线创建，代码提交已推送至 `origin` 并建立[草稿 PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)。表中 SHA 是实现及验收对应的代码提交；PR 后续仅补充本交付记录。PR 尚未合并，等待用户按该 PR 的当前 head 人工审批。
 
 ## 审阅与签收记录
 

@@ -41,3 +41,18 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 | M5–M6 | `4a263a4093a363a463278e1048afad8c036d7a34` | 60 项 Rust 测试通过，含真实 Chromium 和 Web T12a；24 项 Web 单测、Clippy、TypeScript 检查和静态构建通过。 |
 | M7 | `972352af2a93d269e113ed6633f2af1ea55d6c6e` | 两项离线 Kubernetes YAML 检查通过。 |
 | M8 选做 | `fc72ae23f9d702a3ef3bcc43b0620853e7d20258` | 重启、压力和两项 P0 并发测试通过，独立记录。 |
+
+## M10 用户追加范围复验
+
+本节记录独立分支 `codex/implement/m10-console-clusters` 的实现提交 `0cdc8a212727a654d5779ed8e269bbee4956afc3`；该分支已推送并提交为[草稿 PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)，仍需用户逐 PR 人工审批。M10 以 M2–M7 已在 main 为前置，不改变 M0–M9 编号。
+
+| 检查 | 实际结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过。 |
+| `TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:32786/mini_ai_ci TEST_BIND_ADDR=127.0.0.1:0 cargo test --locked --workspace` | 83 项 Rust 测试通过，使用隔离 PostgreSQL。 |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | 通过。 |
+| Web 单测、TypeScript 检查、生产构建 | 8 个测试文件、35 项通过；`npx tsc --noEmit` 和 `npm run build` 通过。 |
+| `python3 tests/test_kubernetes_manifest.py` | 2 项检查通过。 |
+| `bash tests/ci/console-e2e.sh` | 隔离 PostgreSQL、Keycloak 26.8.3、kind v1.37.0、kubectl 和 BusyBox 下，6 项 Playwright 浏览器测试通过；CLI YAML 提交、同请求重放、状态查询和仅创建一个 Job 的验收通过。 |
+
+端到端验收以实际 API 和 PostgreSQL 记录核对同一请求重试未产生重复任务；kind 里的 GPU 是模拟 extended resource，用于验证 Kubernetes 工作流，不代表已连真实 GPU 或生产云集群。该限制已写入 PR 描述。PR 合并和最终交付仍待用户审批。
