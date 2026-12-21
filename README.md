@@ -99,7 +99,7 @@ Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署�
 流水线以 workspace 为 Rust 的检查范围，发布物使用 `crates/server` 构建的 API。集成验收集中在 `crates/server/tests/`，真实 Keycloak/kind 夹具在 `tests/ci/`。借鉴 [tyrchen/rust-template 的工作流](https://github.com/tyrchen/rust-template/blob/master/.github/workflows/build.yml)，按项目实际的依赖与运行方式组织检查和发布。
 
 - [CI](.github/workflows/ci.yml) 在 PR、`main` 或 `master` 推送和手动触发时执行。依次检查 Rust 格式、Clippy、前端类型和单测，运行 PostgreSQL 与 Chromium 回归、离线 Job 模板检查，并用临时 Keycloak 和独立 kind 集群验证注册、模拟 GPU 地点、Mock YAML 调度、真实 Job / Deployment YAML 提交、幂等重放与取消。kind 使用模拟扩展资源。Chaos Mesh 故障注入继续由 [独立验收](tests/chaos/README.md) 执行。
-- [Release](.github/workflows/release.yml) 由 `vX.Y.Z` 标签触发。标签须指向默认分支历史中的提交，并与 `Cargo.toml` 和 `web/package.json` 的版本一致。通过同一套 CI 后，生成 Linux x86-64 API、CLI 和 Web 静态文件压缩包及 `SHA256SUMS`，然后创建 GitHub Release 草稿，供人工审核发布。部署时继续从运行环境注入数据库、SSO 和 Kubernetes 配置。
+- [Release](.github/workflows/release.yml) 由 `vX.Y.Z` 标签触发。标签须指向默认分支历史中的提交，并与 `Cargo.toml` 和 `web/package.json` 的版本一致。通过同一套 CI 后，生成 Linux x86-64、Windows x86-64、macOS Intel x86-64 和 macOS Apple Silicon arm64 的 API 与 CLI 压缩包，以及一份通用 Web 静态文件包和 `SHA256SUMS`，然后创建 GitHub Release 草稿，供人工审核发布。API/CLI 包是未签名的命令行服务程序，不是 Windows 安装器或 macOS `.app`。部署时继续从运行环境注入数据库、SSO 和 Kubernetes 配置。
 
 GitHub 上配置受保护分支时，可把 `Rust, Web and integration tests` 设为必需检查，同时保留逐 PR 人工审批。发布产物中的 Linux API 在 Ubuntu 24.04 上构建，部署主机须提供兼容的系统运行库。
 

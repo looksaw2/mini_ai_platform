@@ -35,20 +35,12 @@ PY
     ;;
   package)
     : "${RELEASE_DIR:?Set the release output directory}"
-    binary="${CARGO_TARGET_DIR:-target}/release/mini_ai_platform"
-    cli_binary="${CARGO_TARGET_DIR:-target}/release/mini-ai"
-    test -x "$binary"
-    test -x "$cli_binary"
     test -s web/dist/index.html
     mkdir -p "$RELEASE_DIR"
     prefix="mini-ai-platform-$RELEASE_TAG"
-    archive_root="$(mktemp -d)"
-    trap 'rm -rf -- "$archive_root"' EXIT
-    install -m 755 "$binary" "$archive_root/mini_ai_platform"
-    install -m 755 "$cli_binary" "$archive_root/mini-ai"
-    install -m 644 .env.example README.md "$archive_root/"
-    tar -C "$archive_root" -czf "$RELEASE_DIR/$prefix-linux-x86_64.tar.gz" mini_ai_platform .env.example README.md
-    tar -C "$archive_root" -czf "$RELEASE_DIR/$prefix-cli-linux-x86_64.tar.gz" mini-ai
+    python3 .github/scripts/package_platform_release.py \
+      --tag "$RELEASE_TAG" --platform linux-x86_64 \
+      --binary-dir "${CARGO_TARGET_DIR:-target}/release" --output-dir "$RELEASE_DIR"
     tar -C web/dist -czf "$RELEASE_DIR/$prefix-web.tar.gz" .
     (
       cd "$RELEASE_DIR"

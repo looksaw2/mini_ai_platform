@@ -32,7 +32,7 @@ jobs:
     needs: validate
     uses: ./.github/workflows/ci.yml
 
-  package:
+  package-linux:
     name: Package Linux API, CLI and static Web
     needs: verify
     runs-on: ubuntu-24.04
@@ -59,13 +59,57 @@ jobs:
         run: bash .github/scripts/release.sh package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release
+          name: release-linux-x86_64
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  package-native:
+    name: Package ${{ matrix.platform }} API and CLI
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            platform: windows-x86_64
+            artifact: release-windows-x86_64
+          - runner: macos-15-intel
+            platform: macos-x86_64
+            artifact: release-macos-x86_64
+          - runner: macos-15
+            platform: macos-aarch64
+            artifact: release-macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build API and CLI
+        run: cargo +stable build --locked --release --package mini_ai_platform --bin mini_ai_platform --package mini_ai_cli --bin mini-ai
+      - name: Package Windows API and CLI
+        if: runner.os == 'Windows'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_DIR: ${{ runner.temp }}/release
+        run: py -3 .github/scripts/package_platform_release.py --tag "$env:RELEASE_TAG" --platform "${{ matrix.platform }}" --binary-dir target/release --output-dir "$env:RELEASE_DIR"
+      - name: Package macOS API and CLI
+        if: runner.os == 'macOS'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_DIR: ${{ runner.temp }}/release
+        run: python3 .github/scripts/package_platform_release.py --tag "$RELEASE_TAG" --platform "${{ matrix.platform }}" --binary-dir target/release --output-dir "$RELEASE_DIR"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/release/
           if-no-files-found: error
 
   draft:
     name: Create GitHub Release draft
-    needs: package
+    needs: [package-linux, package-native]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -73,8 +117,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release
+          pattern: release-*
           path: release
+          merge-multiple: true
       - name: Verify and attach artifacts to draft
         working-directory: release
         env:
@@ -82,5 +127,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          shopt -s nullglob
+          assets=( *.tar.gz *.zip )
+          (( ${#assets[@]} > 0 ))
+          sha256sum "${assets[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
-          gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes -- *.tar.gz SHA256SUMS
+          gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes -- "${assets[@]}" SHA256SUMS
