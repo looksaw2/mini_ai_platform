@@ -7,7 +7,7 @@
 | 实现及依赖 | [README](../README.md)、[环境示例](../.env.example) |
 | 模块分支与计划 | [实施清单](IMPLEMENT.md)、[候选和合并前置](review-status.md) |
 | 验收结果 | [干净副本验证](verification.md) |
-| Kubernetes | [五问](kubernetes.md)、[Job 示例](../examples/kubernetes/gpu-job.yaml) |
+| Kubernetes | [五问](kubernetes.md)、[Job 示例](../examples/kubernetes/render_gpu_job.py) |
 | AI 使用 | [AI 使用说明](ai-usage.md) |
 | 远端仓库、各 PR、评审身份读权限 | 当前 Git 仓库无远端配置。待提供远端和发布授权后记录真实链接及读权限。 |
 | 人工批准与签收 | 待用户逐 PR 审阅具体版本，并确认最终交付版本。 |

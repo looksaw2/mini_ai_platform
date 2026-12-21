@@ -67,3 +67,15 @@ test("T12a static build needs no host, port or API target and embeds no deployme
     assert.ok(!contents.includes(marker));
   }
 });
+
+test("Vite preview uses the injected listener and API origin", { timeout: 15_000 }, async (t) => {
+  const target = apiTarget();
+  const proxy = await startProxy(target, true);
+  t.after(proxy.stop);
+  const [direct, forwarded] = await Promise.all([
+    fetch(`${target}/api/v1/overview`),
+    fetch(`${proxy.url}/api/v1/overview`),
+  ]);
+  assert.equal(forwarded.status, 200);
+  assert.deepEqual(await forwarded.json(), await direct.json());
+});

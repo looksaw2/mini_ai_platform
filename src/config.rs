@@ -1,15 +1,16 @@
-use std::{env, fmt, net::SocketAddr};
+use std::{env, fmt, net::SocketAddr, time::Duration};
 
 use percent_encoding::percent_decode_str;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use url::Url;
 
-use crate::store::valid_schema_name;
+use crate::store::{PoolSettings, valid_schema_name};
 
 pub struct AppConfig {
     pub database_url: String,
     pub db_schema: String,
     pub bind_addr: SocketAddr,
+    pub pool: PoolSettings,
 }
 
 #[derive(Debug)]
@@ -26,7 +27,7 @@ impl fmt::Display for ConfigError {
 
 impl AppConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::load(|name| env::var(name).ok())
+        Self::load(|name| env::var_os(name).map(|value| value.into_string().unwrap_or_default()))
     }
 
     fn load(read: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
@@ -53,10 +54,27 @@ impl AppConfig {
             variable: "BIND_ADDR",
             reason: "expected an IP address and port",
         })?;
+        let number = |name, default| numeric_setting(read(name), name, default);
+        let pool = PoolSettings {
+            max_connections: number("DB_POOL_MAX_CONNECTIONS", 10)?,
+            acquire_timeout: Duration::from_secs(u64::from(number(
+                "DB_POOL_ACQUIRE_TIMEOUT_SECONDS",
+                30,
+            )?)),
+            idle_timeout: Duration::from_secs(u64::from(number(
+                "DB_POOL_IDLE_TIMEOUT_SECONDS",
+                600,
+            )?)),
+            max_lifetime: Duration::from_secs(u64::from(number(
+                "DB_POOL_MAX_LIFETIME_SECONDS",
+                1800,
+            )?)),
+        };
         Ok(Self {
             database_url,
             db_schema,
             bind_addr,
+            pool,
         })
     }
 
@@ -90,6 +108,33 @@ impl AppConfig {
         }
         Ok(options)
     }
+}
+
+fn numeric_setting(
+    value: Option<String>,
+    name: &'static str,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    match value {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or(ConfigError {
+                variable: name,
+                reason: "expected a positive integer",
+            }),
+    }
+}
+
+pub(crate) fn positive_env(name: &'static str, default: u32) -> Result<u32, &'static str> {
+    let value = match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => return Err(name),
+    };
+    numeric_setting(value, name, default).map_err(|_| name)
 }
 
 fn invalid_database_url() -> ConfigError {
@@ -179,6 +224,31 @@ mod tests {
         assert_eq!(db.password, "p:q");
         assert_eq!(db.name, "a db");
         assert_eq!(db.application_name, "probe");
+    }
+
+    #[test]
+    fn database_pool_settings_use_injected_values() {
+        let config = AppConfig::load(|name| {
+            Some(
+                match name {
+                    "DATABASE_URL" => "postgres://user@db.example:5432/demo",
+                    "DB_SCHEMA" => "example",
+                    "BIND_ADDR" => "127.0.0.1:0",
+                    "DB_POOL_MAX_CONNECTIONS" => "3",
+                    "DB_POOL_ACQUIRE_TIMEOUT_SECONDS" => "7",
+                    "DB_POOL_IDLE_TIMEOUT_SECONDS" => "70",
+                    "DB_POOL_MAX_LIFETIME_SECONDS" => "350",
+                    _ => return None,
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(config.pool.max_connections, 3);
+        assert_eq!(config.pool.acquire_timeout.as_secs(), 7);
+        assert_eq!(config.pool.idle_timeout.as_secs(), 70);
+        assert_eq!(config.pool.max_lifetime.as_secs(), 350);
+        assert!(numeric_setting(Some("0".into()), "DB_POOL_MAX_CONNECTIONS", 10).is_err());
     }
 
     #[test]

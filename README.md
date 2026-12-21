@@ -1,19 +1,19 @@
 # Mini AI Computing Platform
 
-用浏览器提交 GPU 任务、查看等待与节点占用，并完成或取消模拟任务。登录后可切换到预配置的 Kubernetes 集群，查看 GPU 容量并提交或取消 Job。模拟库存初始为 `node-a` 4 卡、`node-b` 2 卡，管理员可在控制台增删节点、调整容量。申请只在同一节点足额分配。调度从数据库受理序号最早的任务开始扫描，临时放不下的任务保留原位；每次分配按 Best Fit，余量并列时按节点名称。
+用浏览器提交 GPU 任务、查看等待与节点占用，并完成或取消模拟任务。登录后可切换到预配置的 Kubernetes 集群，查看 GPU 容量并提交或取消 Job。模拟库存由 `SIM_CLUSTERS_JSON` 的初始节点配置建立，管理员可在控制台增删节点、调整容量。申请只在同一节点足额分配。调度从数据库受理序号最早的任务开始扫描，临时放不下的任务保留原位；每次分配按 Best Fit，余量并列时按节点名称。
 
 Rust/Axum 提供 HTTP，SQLx/PostgreSQL 保存任务和跨进程调度锁。提交、结束、释放和补位在同一写事务处理；节点占用与任务列表来自一份快照。React 前端走同源 `/api/v1`，Vite 开发服务通过环境配置代理。API 进程可以使用同一个 schema 互相接替。
 
 ## 准备环境
 
-需要 Rust 2024 工具链、Node.js 和 npm、PostgreSQL。离线 Kubernetes 清单检查需要 Python 3 与 PyYAML。浏览器验收使用 Playwright Chromium。实际复验版本见[验证记录](docs/verification.md)。
+需要 Rust 2024 工具链、Node.js 和 npm、PostgreSQL。离线 Kubernetes 清单检查需要 Python 3。浏览器验收使用 Playwright Chromium。实际复验版本见[验证记录](docs/verification.md)。
 
 | 使用方 | 环境变量 | 值 |
 |---|---|---|
 | API | `DATABASE_URL` | 包含主机、端口、用户和数据库的 PostgreSQL URL；密码通过 URL 提供。支持 `application_name`、`sslmode`、`sslrootcert`、`sslcert`、`sslkey` 查询选项。 |
 | API | `DB_SCHEMA` | 数据库中预先创建且该身份有使用与迁移权限的 schema；小写 ASCII 标识符。 |
 | API | `BIND_ADDR` | `IP:port`；端口 0 可由系统选择。 |
-| Vite 开发服务 | `WEB_HOST`、`WEB_PORT`、`API_TARGET` | 开发服务监听地址与 API 上游。端口占用时报错。 |
+| Vite 开发与预览 | `WEB_HOST`、`WEB_PORT`、`API_TARGET` | 监听地址与 API 上游源地址。端口占用时报错。 |
 | 集成测试 | `TEST_DATABASE_URL`、`TEST_BIND_ADDR` | 独立测试库与监听地址。测试账号需要创建、使用及清理隔离 schema 的权限；双进程夹具使用动态端口。 |
 | 直接运行浏览器或代理测试 | `E2E_WEB_BASE_URL`、`E2E_API_BASE_URL` | 同一轮独立夹具启动的 Web 和 API 地址。用 `cargo test --test web_runtime` 时由夹具注入。 |
 
@@ -21,7 +21,7 @@ Rust/Axum 提供 HTTP，SQLx/PostgreSQL 保存任务和跨进程调度锁。提�
 
 ## 启动与演示
 
-从仓库根目录执行，后端和 Web 分别运行在两个终端：
+模拟演示前，启用环境变量样例中的 `SIM_CLUSTERS_JSON` 并预建所用 schema。然后从仓库根目录分别启动后端和 Web。
 
 ```sh
 cargo run --locked
@@ -32,11 +32,11 @@ npm --prefix web ci
 npm --prefix web run dev
 ```
 
-把后端启动输出中的 `LISTENING` 地址用于 `API_TARGET`，再打开 Vite 输出的页面地址。用 `curl "$API_TARGET/api/v1/overview"` 可独立读取同一个快照。先提交 4 卡任务甲、2 卡任务乙，再提交 1 卡任务丙。丙应显示等待。完成甲后丙自动在 A 运行，A 已分配 1 卡，B 已分配 2 卡。取消乙后 B 变为空闲。
+把后端启动输出中的 `LISTENING` 地址用于 `API_TARGET`，再打开 Vite 输出的页面地址。复用环境变量样例中的模拟库存时，可切换到 `simulation` 后提交 4 卡、2 卡和 1 卡任务验证排队与补位。需要直接核对模拟快照时，请求 `/api/v1/clusters/simulation/overview`。
 
 ## 提交重试
 
-调用 `POST /api/v1/tasks` 时，可以为一次逻辑提交设置一个 `Idempotency-Key`。首次受理返回 `201`。同一个键配相同 JSON 请求体会返回 `200`、原任务 ID 和当前任务状态。对象字段顺序与 JSON 格式空白不参与比较。同一个键配不同请求体会返回 `409 IDEMPOTENCY_KEY_CONFLICT`。未提供此标头的提交仍按独立任务处理。
+调用 `POST /api/v1/clusters/<集群 ID>/tasks` 时，可以为一次逻辑提交设置一个 `Idempotency-Key`。首次受理返回 `201`。同一个键配相同 JSON 请求体会返回 `200`、原任务 ID 和当前任务状态。对象字段顺序与 JSON 格式空白不参与比较。同一个键配不同请求体会返回 `409 IDEMPOTENCY_KEY_CONFLICT`。未提供此标头的提交仍按独立任务处理。
 
 键和任务一同保存在该 PostgreSQL schema 内。发生客户端超时时，重试应沿用原键和请求体。[故障验收](tests/chaos/README.md)
 
@@ -59,13 +59,13 @@ Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署�
 
 ## 范围与审查
 
-- 当前任务结束由人工触发。固定库存、单节点整卡分配和无抢占都来自 v0.2 题设。持续的小任务可能延长大任务等待。
-- [Kubernetes 接入设计](docs/kubernetes.md)和[Job 示例](examples/kubernetes/gpu-job.yaml)描述真实集群的职责、状态与诊断。
+- 当前任务结束由人工触发。模拟调度保留 v0.2 的单节点整卡分配和无抢占。持续的小任务可能延长大任务等待。
+- [Kubernetes 接入设计](docs/kubernetes.md)和[Job 生成示例](examples/kubernetes/render_gpu_job.py)描述真实集群的职责、状态与诊断。
 - [一级规划 v0.2](docs/mini-ai-platform-plan-v0.2.md) · [实施与测试清单](docs/IMPLEMENT.md) · [验收索引](docs/implementation-evidence.md) · [候选与审批](docs/review-status.md)
 
 ## 登录与集群接入
 
-- 在 Keycloak 建立应用专用 Realm，按需启用 User registration。创建启用 Standard flow 的机密 OIDC 客户端，要求 S256 PKCE，将有效重定向 URI 设为 `APP_PUBLIC_URL/api/v1/auth/callback`。给客户端配置 Group Membership mapper，将完整组路径作为 `groups` 写入 UserInfo。将模拟节点管理员加入 `OIDC_ADMIN_GROUP`，注册用户默认使用普通权限。也可接入提供相同 UserInfo 声明的 OIDC 服务。
+- 在 Keycloak 建立应用专用 Realm，按需启用 User registration。创建启用 Standard flow 的机密 OIDC 客户端，要求 S256 PKCE，将有效重定向 URI 设为 `APP_PUBLIC_URL/api/v1/auth/callback`。给客户端配置 Group Membership mapper，将完整组路径写入 UserInfo 中由 `OIDC_GROUPS_CLAIM` 配置的数组字段。将模拟节点管理员加入 `OIDC_ADMIN_GROUP`，注册用户默认使用普通权限。也可接入提供相同 UserInfo 声明的 OIDC 服务。
 - 通过环境变量配置 OIDC、公开源地址和集群名单。正式环境的公开地址与 issuer 使用 HTTPS，前端同源反代 `/api`，保留浏览器 `Origin`。认证后的写请求必须携带正确的 `Origin`。登录事务和会话存于 PostgreSQL，会话有效期受 ID Token 到期时间限制。控制台退出会清除平台会话。
 - 集群名单由管理员部署时配置。每个集群的服务账号需要对 Nodes 的 `list` 权限，以及在工作负载命名空间对 Jobs 的 `list`、`get`、`create`、`delete` 权限。可给该 Namespace 配置资源配额与 Pod 安全策略。使用环境变量注入证书和 Token，在 Token 到期前滚动更新 API 实例。
 - 节点卡数读取 Kubernetes `status.allocatable` 中配置的扩展资源。默认示例资源使用 `nvidia.com/gpu`，调度、GPU 分配与进程运行由 Kubernetes 和设备插件负责。任务用集群预配置镜像，按卡数生成 GPU requests/limits。用户可操作自己提交的真实集群任务。取消调用 Kubernetes 前台级联删除，Pod 回收由 Kubernetes 异步执行。
@@ -78,17 +78,24 @@ Keycloak 客户端配置见 [OIDC 端点与流程](https://www.keycloak.org/secu
 | 环境变量 | 配置 |
 | --- | --- |
 | `SIM_CLUSTERS_JSON` | 模拟集群目录，每项包含 `label`、`schema`，以及可选的 `provider`、`region` 和 `initial_nodes`。每个模拟集群使用同一个 `DATABASE_URL` 下的独立 PostgreSQL schema。 |
-| `KUBE_CLUSTERS_JSON` | Kubernetes 集群目录，每项包含 `label`、`api_url`、`namespace`、`gpu_resource`、`job_image` 和 `token_env`，以及可选的 `provider`、`region`、`ca_pem_env`、`job_command` 和 `job_args`。 |
+| `KUBE_CLUSTERS_JSON` | Kubernetes 集群目录，每项包含 `label`、`api_url`、`namespace`、`gpu_resource`、`job_image` 和 `token_env`，以及可选的 `provider`、`region`、`ca_pem_env`、`job_command`、`job_args`、`request_timeout_seconds` 和 `job_backoff_limit`。 |
 
 - 两份目录的键是稳定的集群 ID，须全局唯一。前端侧边栏从 API 取目录。真实集群的地址、证书和 Token 仅由后端读取。提供商和地域是显示信息，可分别填 `alicloud`、`aws`、`volcengine` 或自定义名称。后端使用 Kubernetes API 和 Kubernetes RBAC。部署环境需要访问目标 API Server。可通过环境变量引用 Kubernetes ServiceAccount Bearer Token，并按有效期滚动更新凭据。各云的网络入口由部署方配置。[阿里云 ACK](https://www.alibabacloud.com/help/en/ack/ack-managed-and-ack-dedicated/user-guide/access-clusters) · [AWS EKS](https://docs.aws.amazon.com/us_en/eks/latest/userguide/cluster-endpoint.html) · [火山引擎 VKE](https://docs.volcengine.com/docs/vke/connecting-to-a-cluster?lang=zh)
-- 模拟集群的 schema 由部署方预建。首次绑定时，`initial_nodes` 可给空闲且未修改过的初始库存指定节点和容量。之后库存、任务、幂等键和调度锁都在该集群的 schema 中，重启保留管理员调整与历史。
-- 未设置 `SIM_CLUSTERS_JSON` 时，现有部署继续用 `DB_SCHEMA` 上的默认模拟集群。显式配置为空对象时不展示模拟集群。保留 ID `simulation` 可以继续使用旧的无集群前缀的模拟 API。
+- 模拟集群的 schema 由部署方预建。首次绑定时，`initial_nodes` 为没有节点和任务的 schema 指定启动库存。之后库存、任务、幂等键和调度锁都在该集群的 schema 中，重启保留管理员调整与历史。
+- 未设置 `SIM_CLUSTERS_JSON` 或设为空对象时，不创建模拟集群和示例库存。部署升级时请将原模拟集群的 ID 和 schema 放入目录。迁移只清理没有绑定、没有任务且精确匹配旧示例的节点，已绑定库存和历史数据会保留。通过 `SIM_LEGACY_CLUSTER_ID` 显式指定模拟集群，可继续使用旧的无集群前缀 API。通过 `DEFAULT_CLUSTER_ID` 可指定侧边栏初始集群。
 
-将配置从 [环境变量样例](.env.example) 注入 API 进程，完成配置后重启 API 实例。
+| 运行参数 | 环境变量与默认值 |
+| --- | --- |
+| 每个 PostgreSQL schema 连接池 | `DB_POOL_MAX_CONNECTIONS=10`、`DB_POOL_ACQUIRE_TIMEOUT_SECONDS=30`、`DB_POOL_IDLE_TIMEOUT_SECONDS=600`、`DB_POOL_MAX_LIFETIME_SECONDS=1800` |
+| OIDC | `OIDC_HTTP_TIMEOUT_SECONDS=10`、`OIDC_LOGIN_TTL_SECONDS=600`、`OIDC_SESSION_TTL_SECONDS=3600`、`OIDC_GROUPS_CLAIM=groups`。会话仍受 ID Token 到期时间限制。 |
+| Kubernetes | `KUBE_HTTP_TIMEOUT_SECONDS=10`。也可在各集群 JSON 中单独设置 `request_timeout_seconds`。Job 失败重试次数通过每个集群的 `job_backoff_limit` 配置，默认 0 次。 |
+| Vite 开发与预览 | 两种模式都读取 `WEB_HOST`、`WEB_PORT` 和 `API_TARGET`。`API_TARGET` 填 API 服务源地址，例如 `http://127.0.0.1:8080`。纯静态构建不写入部署地址，部署时由同源反向代理转发 `/api`。 |
+
+将配置从 [环境变量样例](.env.example) 注入相应的进程，修改后重启进程。
 
 ### Keycloak 和 kind 验收
 
-使用启用自助注册的测试 Realm、上述管理员账号以及一个专用 kind 工作负载命名空间。验收集群需要两个节点分别暴露 4 和 2 单位的测试扩展资源，工作负载镜像须能启动长运行进程。测试会在测试 Realm 注册账号，并创建和清除验收用 Job。设置 `E2E_WEB_BASE_URL`、`E2E_ADMIN_USERNAME`、`E2E_ADMIN_PASSWORD`、`E2E_KUBECTL`、`E2E_KUBECONFIG`、`E2E_JOB_NAMESPACE`、`E2E_JOB_CLUSTER` 和 `E2E_GPU_RESOURCE` 后，从 `web/` 执行下面的验收命令。
+使用启用自助注册的测试 Realm、上述管理员账号以及一个专用 kind 工作负载命名空间。验收集群需要两个节点分别暴露 4 和 2 单位的测试扩展资源，工作负载镜像须能启动长运行进程。测试会在测试 Realm 注册账号，并创建和清除验收用 Job。设置 `E2E_WEB_BASE_URL`、`E2E_ADMIN_USERNAME`、`E2E_ADMIN_PASSWORD`、`E2E_KUBECTL`、`E2E_KUBECONFIG`、`E2E_JOB_NAMESPACE`、`E2E_JOB_CLUSTER` 和 `E2E_GPU_RESOURCE` 后，从 `web/` 执行下面的验收命令。如果测试集群设置了非默认重试次数，通过 `E2E_JOB_BACKOFF_LIMIT` 提供预期值。
 
 ```sh
 npx playwright test tests/e2e/console.spec.ts --trace off

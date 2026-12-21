@@ -14,7 +14,7 @@
 | `src/http/{mod,tasks,overview,error}.rs` | Axum 路由、操作和查询 DTO、HTTP 错误映射。 |
 | `web/` | React、TypeScript、Vite、Vitest 和 Playwright。开发代理将同源 `/api` 请求送给后端。 |
 | `tests/{common,fixtures}`、`tests/*.rs` | 隔离 PostgreSQL、真实 HTTP 请求、场景检查和复验标准。 |
-| `docs/kubernetes.md`、`examples/kubernetes/gpu-job.yaml` | 未来集群设计与单 Pod Job 示例。 |
+| `docs/kubernetes.md`、`examples/kubernetes/render_gpu_job.py` | 未来集群设计与单 Pod Job 示例。 |
 
 运行方式拟采用 Rust 2024、Cargo、Axum、Tokio、SQLx 和 PostgreSQL。前端使用 npm 锁依赖。精确工具链与依赖版本随实现分支写入锁文件和 README。模拟只维护两个同构整卡节点 `node-a=4`、`node-b=2`。任务通过人工结束。
 

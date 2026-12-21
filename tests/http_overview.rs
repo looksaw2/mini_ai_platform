@@ -11,7 +11,12 @@ async fn start(pool: PgPool) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind(address).await.unwrap();
     let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        axum::serve(listener, http::router(pool)).await.unwrap();
+        axum::serve(
+            listener,
+            http::simulation_router(pool, &"simulation".parse().unwrap(), "测试模拟集群"),
+        )
+        .await
+        .unwrap();
     });
     (url, server)
 }

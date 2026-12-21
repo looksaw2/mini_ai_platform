@@ -101,6 +101,7 @@ test("configured kind cluster creates one Kubernetes Job on replay and cancels i
   const podSelector = `batch.kubernetes.io/job-name=${jobName}`;
   const job = JSON.parse(kubectl("get", "job", jobName, "-o", "json"));
   const resource = required("E2E_GPU_RESOURCE");
+  expect(job.spec.backoffLimit).toBe(Number(process.env.E2E_JOB_BACKOFF_LIMIT ?? "0"));
   expect(job.spec.template.spec.containers[0].resources).toEqual({
     limits: { [resource]: "2" }, requests: { [resource]: "2" },
   });

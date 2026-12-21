@@ -48,7 +48,7 @@ export async function copyProject() {
   const root = await mkdtemp(join(tmpdir(), "mini-ai-web-test-"));
   const remove = () => rm(root, { recursive: true, force: true });
   try {
-    for (const name of ["vite.config.ts", "runtime-config.ts", "index.html", "src", "package.json"]) {
+    for (const name of ["vite.config.ts", "runtime-config.ts", "index.html", "src", "public", "package.json"]) {
       await cp(join(webDirectory, name), join(root, name), { recursive: true });
     }
     await symlink(join(webDirectory, "node_modules"), join(root, "node_modules"), "dir");
@@ -59,14 +59,23 @@ export async function copyProject() {
   }
 }
 
-export async function startProxy(target) {
+export async function startProxy(target, preview = false) {
   const host = "127.0.0.1";
   const reservation = await reservePort(host);
   const port = reservation.port;
   const url = `http://${host}:${port}`;
   await reservation.release();
   const project = await copyProject();
-  const vite = launchVite([], { WEB_HOST: host, WEB_PORT: String(port), API_TARGET: target }, project.root);
+  if (preview) {
+    const build = await launchVite(["build"], {}, project.root).exit;
+    if (build.code !== 0) {
+      await project.remove();
+      throw new Error(build.log);
+    }
+  }
+  const vite = launchVite(preview ? ["preview"] : [], {
+    WEB_HOST: host, WEB_PORT: String(port), API_TARGET: target,
+  }, project.root);
   async function stop() {
     try {
       return await vite.stop();

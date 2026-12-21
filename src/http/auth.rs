@@ -17,6 +17,8 @@ use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
 
+use crate::config::positive_env;
+
 use super::{
     ConsoleState,
     error::{ApiError, ApiErrorCode},
@@ -31,6 +33,9 @@ pub(super) struct Oidc {
     origin: String,
     secure: bool,
     admin_group: String,
+    groups_claim: String,
+    login_ttl: u32,
+    session_ttl: u32,
     http: reqwest::Client,
 }
 
@@ -46,8 +51,8 @@ pub(super) struct Identity {
 struct UserInfo {
     sub: String,
     preferred_username: Option<String>,
-    #[serde(default)]
-    groups: Vec<String>,
+    #[serde(flatten)]
+    additional: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Oidc {
@@ -82,6 +87,11 @@ impl Oidc {
         if secure && issuer_url.scheme() != "https" {
             return Err("OIDC_ISSUER_URL must use HTTPS with an HTTPS APP_PUBLIC_URL");
         }
+        let groups_claim = match env::var("OIDC_GROUPS_CLAIM") {
+            Ok(value) if !value.trim().is_empty() => value,
+            Err(env::VarError::NotPresent) => "groups".into(),
+            _ => return Err("OIDC_GROUPS_CLAIM"),
+        };
         Ok(Some(Self {
             issuer: IssuerUrl::new(issuer).map_err(|_| "invalid OIDC_ISSUER_URL")?,
             client_id: ClientId::new(required("OIDC_CLIENT_ID")?),
@@ -91,8 +101,14 @@ impl Oidc {
             origin: public.origin().ascii_serialization(),
             secure,
             admin_group: required("OIDC_ADMIN_GROUP")?,
+            groups_claim,
+            login_ttl: positive_env("OIDC_LOGIN_TTL_SECONDS", 600)?,
+            session_ttl: positive_env("OIDC_SESSION_TTL_SECONDS", 3600)?,
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(u64::from(positive_env(
+                    "OIDC_HTTP_TIMEOUT_SECONDS",
+                    10,
+                )?)))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|_| "cannot initialize OIDC HTTP client")?,
@@ -268,12 +284,13 @@ pub(super) async fn login(State(state): State<ConsoleState>) -> Result<Response,
         .await
         .map_err(crate::store::StoreError::from)?;
     sqlx::query(
-        "INSERT INTO oidc_login_attempts VALUES ($1, $2, $3, $4, now() + interval '10 minutes')",
+        "INSERT INTO oidc_login_attempts VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
     )
     .bind(id)
     .bind(csrf.secret())
     .bind(nonce.secret())
     .bind(verifier.secret())
+    .bind(f64::from(oidc.login_ttl))
     .execute(&mut *tx)
     .await
     .map_err(crate::store::StoreError::from)?;
@@ -281,7 +298,7 @@ pub(super) async fn login(State(state): State<ConsoleState>) -> Result<Response,
     let mut response = Redirect::to(url.as_str()).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        oidc.cookie("console_login", &id.to_string(), 600),
+        oidc.cookie("console_login", &id.to_string(), i64::from(oidc.login_ttl)),
     );
     response
         .headers_mut()
@@ -358,6 +375,15 @@ pub(super) async fn callback(
     if user.sub != claims.subject().as_str() {
         return Err(invalid_login());
     }
+    let admin = user
+        .additional
+        .get(&oidc.groups_claim)
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|groups| {
+            groups
+                .iter()
+                .any(|group| group.as_str() == Some(&oidc.admin_group))
+        });
     let expiry = claims.expiration().timestamp();
     let id = Uuid::new_v4();
 
@@ -371,16 +397,20 @@ pub(super) async fn callback(
         .execute(&mut *tx)
         .await
         .map_err(crate::store::StoreError::from)?;
-    sqlx::query("INSERT INTO console_sessions VALUES ($1, $2, $3, $4, $5, least(to_timestamp($6), now() + interval '1 hour'))")
+    sqlx::query("INSERT INTO console_sessions VALUES ($1, $2, $3, $4, $5, least(to_timestamp($6), now() + make_interval(secs => $7)))")
         .bind(id).bind(oidc.issuer.as_str()).bind(format!("{}|{}", oidc.issuer.as_str(), user.sub))
         .bind(user.preferred_username.unwrap_or(user.sub))
-        .bind(user.groups.iter().any(|group| group == &oidc.admin_group)).bind(expiry as f64)
+        .bind(admin).bind(expiry as f64).bind(f64::from(oidc.session_ttl))
         .execute(&mut *tx).await.map_err(crate::store::StoreError::from)?;
     tx.commit().await.map_err(crate::store::StoreError::from)?;
     let mut response = Redirect::to("/").into_response();
     response.headers_mut().append(
         header::SET_COOKIE,
-        oidc.cookie("console_session", &id.to_string(), 3600),
+        oidc.cookie(
+            "console_session",
+            &id.to_string(),
+            i64::from(oidc.session_ttl),
+        ),
     );
     response
         .headers_mut()

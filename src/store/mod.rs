@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 mod mutations;
 mod overview;
 
@@ -17,6 +19,7 @@ pub enum StoreError {
     Database(sqlx::Error),
     Migration(MigrateError),
     InvalidSchema,
+    StartupTimeout,
     InvalidSubmissionJson,
     InvalidSubmission(crate::domain::task::InputError),
     IdempotencyKeyConflict,
@@ -46,12 +49,44 @@ pub fn valid_schema_name(schema: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+#[derive(Clone, Copy)]
+pub struct PoolSettings {
+    pub max_connections: u32,
+    pub acquire_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub max_lifetime: Duration,
+}
+
+impl Default for PoolSettings {
+    fn default() -> Self {
+        Self {
+            max_connections: 10,
+            acquire_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(600),
+            max_lifetime: Duration::from_secs(1800),
+        }
+    }
+}
+
 pub async fn connect(database: PgConnectOptions, schema: &str) -> Result<PgPool, StoreError> {
+    connect_with_settings(database, schema, PoolSettings::default()).await
+}
+
+pub async fn connect_with_settings(
+    database: PgConnectOptions,
+    schema: &str,
+    settings: PoolSettings,
+) -> Result<PgPool, StoreError> {
     if !valid_schema_name(schema) {
         return Err(StoreError::InvalidSchema);
     }
 
-    let mut probe = PgConnection::connect_with(&database).await?;
+    let mut probe = tokio::time::timeout(
+        settings.acquire_timeout,
+        PgConnection::connect_with(&database),
+    )
+    .await
+    .map_err(|_| StoreError::StartupTimeout)??;
     let available: bool = sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT 1 FROM pg_catalog.pg_namespace
@@ -68,6 +103,10 @@ pub async fn connect(database: PgConnectOptions, schema: &str) -> Result<PgPool,
 
     let schema = schema.to_owned();
     let pool = PgPoolOptions::new()
+        .max_connections(settings.max_connections)
+        .acquire_timeout(settings.acquire_timeout)
+        .idle_timeout(settings.idle_timeout)
+        .max_lifetime(settings.max_lifetime)
         .after_connect(move |connection, _| {
             let schema = schema.clone();
             Box::pin(async move {

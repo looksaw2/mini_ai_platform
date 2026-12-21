@@ -6,7 +6,9 @@ use super::task::{InvariantError, Task};
 pub struct NodeId(Cow<'static, str>);
 
 impl NodeId {
+    #[cfg(test)]
     pub const A: Self = Self(Cow::Borrowed("node-a"));
+    #[cfg(test)]
     pub const B: Self = Self(Cow::Borrowed("node-b"));
 
     pub fn as_str(&self) -> &str {
@@ -47,7 +49,8 @@ pub struct NodeSpec {
     pub capacity: u16,
 }
 
-pub const FIXED_NODES: [NodeSpec; 2] = [
+#[cfg(test)]
+const FIXED_NODES: [NodeSpec; 2] = [
     NodeSpec {
         id: NodeId::A,
         capacity: 4,
@@ -58,7 +61,8 @@ pub const FIXED_NODES: [NodeSpec; 2] = [
     },
 ];
 
-pub fn max_node_capacity(specs: &[NodeSpec]) -> u16 {
+#[cfg(test)]
+fn max_node_capacity(specs: &[NodeSpec]) -> u16 {
     specs.iter().map(|spec| spec.capacity).max().unwrap_or(0)
 }
 

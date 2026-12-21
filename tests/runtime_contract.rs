@@ -16,6 +16,11 @@ fn application(database_url: &str, schema: &str) -> Command {
         .env("DATABASE_URL", database_url)
         .env("DB_SCHEMA", schema)
         .env(
+            "SIM_CLUSTERS_JSON",
+            crate::common::simulation_fixture(schema),
+        )
+        .env("SIM_LEGACY_CLUSTER_ID", "simulation")
+        .env(
             "BIND_ADDR",
             std::env::var("TEST_BIND_ADDR").expect("set TEST_BIND_ADDR"),
         )
@@ -240,8 +245,8 @@ async fn overview(client: &reqwest::Client, base_url: &str) -> serde_json::Value
 
 #[tokio::test]
 async fn configured_simulated_clusters_isolate_nodes_tasks_and_idempotency() {
-    with_database(|url, primary| async move {
-        with_database(move |_, secondary| async move {
+    common::with_empty_database(|url, primary| async move {
+        common::with_empty_database(move |_, secondary| async move {
             let mut inventory = serde_json::json!({
                 "simulation": {"schema":primary, "label":"模拟一区", "provider":"local", "initial_nodes":{"worker": 2}},
                 "sim-edge": {"schema":secondary, "label":"模拟边缘", "provider":"volcengine", "region":"cn-beijing", "initial_nodes":{"worker": 8}}
@@ -249,6 +254,8 @@ async fn configured_simulated_clusters_isolate_nodes_tasks_and_idempotency() {
             let launch = async |config: &serde_json::Value| {
                 let mut child = application(&url, &primary)
                     .env("SIM_CLUSTERS_JSON", config.to_string())
+                    .env("SIM_LEGACY_CLUSTER_ID", "sim-edge")
+                    .env("DEFAULT_CLUSTER_ID", "sim-edge")
                     .stdout(Stdio::piped())
                     .spawn()
                     .unwrap();
@@ -262,6 +269,7 @@ async fn configured_simulated_clusters_isolate_nodes_tasks_and_idempotency() {
             let client = reqwest::Client::new();
             let catalog: serde_json::Value = client.get(format!("{base}/clusters")).send().await.unwrap().json().await.unwrap();
             let edge = catalog.as_array().unwrap().iter().find(|item| item["id"] == "sim-edge").unwrap();
+            assert_eq!(catalog[0]["id"], "sim-edge");
             assert_eq!(edge["kind"], "simulation");
             assert_eq!(edge["provider"], "volcengine");
             assert_eq!(edge["region"], "cn-beijing");
@@ -285,7 +293,7 @@ async fn configured_simulated_clusters_isolate_nodes_tasks_and_idempotency() {
             assert_eq!(wrong_cluster.status(), reqwest::StatusCode::NOT_FOUND);
             assert_eq!(overview(&client, &first).await["nodes"][0]["free"], 0);
             assert_eq!(overview(&client, &second).await["nodes"][0]["free"], 6);
-            assert_eq!(overview(&client, &base).await, overview(&client, &first).await);
+            assert_eq!(overview(&client, &base).await, overview(&client, &second).await);
             child.kill().await.unwrap();
 
             let store = mini_ai_platform::store::PgStore::new(store_for_probe(&url, &secondary).await);
@@ -300,4 +308,91 @@ async fn configured_simulated_clusters_isolate_nodes_tasks_and_idempotency() {
             restarted.kill().await.unwrap();
         }).await;
     }).await;
+}
+
+#[tokio::test]
+async fn startup_without_cluster_environment_has_no_catalog_or_seeded_inventory() {
+    common::with_empty_database(|url, schema| async move {
+        let mut child = application(&url, &schema)
+            .env_remove("SIM_CLUSTERS_JSON")
+            .env_remove("SIM_LEGACY_CLUSTER_ID")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let line = timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("startup address");
+        let base = format!("http://{}/api/v1", line.strip_prefix("LISTENING ").unwrap());
+        let client = reqwest::Client::new();
+        let catalog: serde_json::Value = client
+            .get(format!("{base}/clusters"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(catalog, serde_json::json!([]));
+        assert_eq!(
+            client
+                .get(format!("{base}/overview"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        let pool = store_for_probe(&url, &schema).await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        child.kill().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn migration_preserves_simulated_nodes_with_existing_tasks() {
+    common::with_empty_database(|url, schema| async move {
+        use sqlx::{Connection, migrate::Migrate, postgres::PgConnection};
+        let mut old = PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT set_config('search_path', quote_ident($1), false)")
+            .bind(&schema)
+            .execute(&mut old)
+            .await
+            .unwrap();
+        old.ensure_migrations_table().await.unwrap();
+        for migration in sqlx::migrate!()
+            .iter()
+            .filter(|migration| migration.version <= 5)
+        {
+            old.apply(migration).await.unwrap();
+        }
+        let task = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO tasks (id, name, gpu_count, status, assigned_node_id)
+             VALUES ($1, 'existing', 3, 'RUNNING', 'node-a')",
+        )
+        .bind(task)
+        .execute(&mut old)
+        .await
+        .unwrap();
+        old.close().await.unwrap();
+
+        let pool = store_for_probe(&url, &schema).await;
+        let store = mini_ai_platform::store::PgStore::new(pool);
+        let snapshot = store.snapshot().await.unwrap();
+        assert_eq!(snapshot.nodes.len(), 2);
+        assert_eq!(
+            (snapshot.nodes[0].total, snapshot.nodes[0].allocated),
+            (4, 3)
+        );
+        assert_eq!(snapshot.tasks[0].id.as_uuid(), task);
+    })
+    .await;
 }

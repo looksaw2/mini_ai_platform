@@ -1,9 +1,11 @@
+#![allow(dead_code)]
+
 use std::{env, future::Future};
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub async fn with_database<Test, Run>(test: Test)
+pub async fn with_empty_database<Test, Run>(test: Test)
 where
     Test: FnOnce(String, String) -> Run + Send + 'static,
     Run: Future<Output = ()> + Send + 'static,
@@ -29,4 +31,27 @@ where
         }
         panic!("test task canceled");
     }
+}
+
+pub async fn with_database<Test, Run>(test: Test)
+where
+    Test: FnOnce(String, String) -> Run + Send + 'static,
+    Run: Future<Output = ()> + Send + 'static,
+{
+    with_empty_database(move |url, schema| async move {
+        let pool = mini_ai_platform::store::connect(url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO nodes (id, capacity) VALUES ('node-a', 4), ('node-b', 2)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        test(url, schema).await;
+    })
+    .await;
+}
+
+pub fn simulation_fixture(schema: &str) -> String {
+    serde_json::json!({ "simulation": { "label": "测试模拟集群", "schema": schema } }).to_string()
 }

@@ -36,22 +36,11 @@ pub(super) struct Simulation {
 }
 
 impl Simulation {
-    pub fn from_env(default_schema: &str) -> Result<BTreeMap<String, Self>, &'static str> {
+    pub fn from_env() -> Result<BTreeMap<String, Self>, &'static str> {
         let entries = match env::var("SIM_CLUSTERS_JSON") {
             Ok(value) => serde_json::from_str::<BTreeMap<String, Self>>(&value)
                 .map_err(|_| "invalid SIM_CLUSTERS_JSON")?,
-            Err(env::VarError::NotPresent) => {
-                return Ok(BTreeMap::from([(
-                    "simulation".into(),
-                    Self {
-                        label: "模拟集群".into(),
-                        schema: default_schema.into(),
-                        provider: None,
-                        region: None,
-                        initial_nodes: None,
-                    },
-                )]));
-            }
+            Err(env::VarError::NotPresent) => return Ok(BTreeMap::new()),
             Err(_) => return Err("invalid SIM_CLUSTERS_JSON"),
         };
         let mut schemas = BTreeSet::new();

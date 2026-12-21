@@ -40,7 +40,6 @@ export default function App() {
   }, []);
 
   const selected = clusters.find((cluster) => cluster.id === selectedId)
-    ?? clusters.find((cluster) => cluster.id === "simulation")
     ?? clusters[0];
 
   return (

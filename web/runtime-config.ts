@@ -30,8 +30,11 @@ export function readWebDevConfig(env: Record<string, string | undefined>): WebDe
   } catch {
     throw new Error("API_TARGET: expected an HTTP or HTTPS URL");
   }
-  if (apiTarget.protocol !== "http:" && apiTarget.protocol !== "https:") {
-    throw new Error("API_TARGET: expected an HTTP or HTTPS URL");
+  if (
+    (apiTarget.protocol !== "http:" && apiTarget.protocol !== "https:") ||
+    apiTarget.pathname !== "/" || apiTarget.username || apiTarget.password || apiTarget.search || apiTarget.hash
+  ) {
+    throw new Error("API_TARGET: expected an HTTP or HTTPS origin");
   }
   return { host, port, apiTarget };
 }

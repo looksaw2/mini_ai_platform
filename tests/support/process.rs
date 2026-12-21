@@ -24,6 +24,11 @@ impl ApiProcess {
             .env_clear()
             .env("DATABASE_URL", database_url)
             .env("DB_SCHEMA", schema)
+            .env(
+                "SIM_CLUSTERS_JSON",
+                crate::common::simulation_fixture(schema),
+            )
+            .env("SIM_LEGACY_CLUSTER_ID", "simulation")
             .env("BIND_ADDR", bind.to_string())
             .stdout(Stdio::piped())
             .kill_on_drop(true)

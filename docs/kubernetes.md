@@ -8,7 +8,7 @@
 
 平台用自身任务 UUID 生成稳定的 Job 名称，在 Job 和 Pod 模板复制任务标签。创建返回后，把 `{task_id, namespace, job_name, job_uid}` 写入 PostgreSQL。若创建回包丢失，按命名空间和稳定名称读回并核对任务标签，再补记 UID。后续用 Job UID 与 Pod 的控制者 `ownerReferences` 做关联。资源重建时同名对象可能有不同 UID，先对账再更新映射。
 
-示例 [gpu-job.yaml](../examples/kubernetes/gpu-job.yaml) 使用一个带 CUDA 用户态工具的容器执行 `nvidia-smi -L`。手工复用时在目标命名空间内指定新 Job 名和对应任务标签。验证对象结构可先用离线清单测试，实际 GPU 能否分配应由目标集群上的结果确认。[Kubernetes Job](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
+[GPU Job 生成器](../examples/kubernetes/render_gpu_job.py) 从环境变量读取命名空间、镜像、资源名、卡数、任务 ID 和 Job 名称。按 [环境变量样例](../.env.example) 注入参数，运行 `python3 examples/kubernetes/render_gpu_job.py` 输出 Kubernetes Job。实际 GPU 分配结果以目标集群为准。[Kubernetes Job](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
 
 ## D2.1.2 两卡任务怎样申请设备
 

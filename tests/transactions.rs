@@ -5,7 +5,7 @@ use mini_ai_platform::store;
 use uuid::Uuid;
 
 #[tokio::test]
-async fn fresh_db_has_fixed_nodes() {
+async fn database_exposes_the_configured_fixture_inventory() {
     with_database(|url, schema| async move {
         for _ in 0..2 {
             let pool = store::connect(url.parse().expect("test DSN"), &schema)
@@ -116,13 +116,13 @@ async fn valid_submissions_run_or_queue_after_commit() {
             (
                 4,
                 TaskStatus::Running,
-                Some(NodeId::A),
+                Some("node-a".parse::<NodeId>().unwrap()),
                 ("RUNNING", Some("node-a")),
             ),
             (
                 2,
                 TaskStatus::Running,
-                Some(NodeId::B),
+                Some("node-b".parse::<NodeId>().unwrap()),
                 ("RUNNING", Some("node-b")),
             ),
             (1, TaskStatus::Queued, None, ("QUEUED", None)),
@@ -280,7 +280,10 @@ async fn replay_keeps_replacement_allocation() {
 
         let applied = store.end(original.id, FinishAction::Cancel).await.unwrap();
         assert_eq!(applied.decision, EndDecision::Apply(TaskStatus::Canceled));
-        assert_eq!(applied.task.assigned_node_id, Some(NodeId::B));
+        assert_eq!(
+            applied.task.assigned_node_id,
+            Some("node-b".parse::<NodeId>().unwrap())
+        );
 
         sqlx::raw_sql(
             "CREATE FUNCTION forbid_task_update() RETURNS trigger AS $$
@@ -376,13 +379,25 @@ async fn snapshot_reports_history_and_idle_node() {
             .iter()
             .map(|node| (node.id.clone(), node.total, node.allocated, node.free))
             .collect();
-        assert_eq!(nodes, [(NodeId::A, 4, 3, 1), (NodeId::B, 2, 0, 2)]);
+        assert_eq!(
+            nodes,
+            [
+                ("node-a".parse::<NodeId>().unwrap(), 4, 3, 1),
+                ("node-b".parse::<NodeId>().unwrap(), 2, 0, 2)
+            ]
+        );
         assert_eq!(snapshot.tasks[0].id, finished.id);
         assert_eq!(snapshot.tasks[0].status, TaskStatus::Completed);
-        assert_eq!(snapshot.tasks[0].assigned_node_id, Some(NodeId::A));
+        assert_eq!(
+            snapshot.tasks[0].assigned_node_id,
+            Some("node-a".parse::<NodeId>().unwrap())
+        );
         assert_eq!(snapshot.tasks[0].current_node(), None);
         assert_eq!(snapshot.tasks[1].id, current.id);
-        assert_eq!(snapshot.tasks[1].current_node(), Some(NodeId::A));
+        assert_eq!(
+            snapshot.tasks[1].current_node(),
+            Some("node-a".parse::<NodeId>().unwrap())
+        );
     })
     .await;
 }

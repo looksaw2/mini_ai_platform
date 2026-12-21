@@ -87,6 +87,10 @@ spec:
                   key: database-url
             - name: DB_SCHEMA
               value: public
+            - name: SIM_CLUSTERS_JSON
+              value: '{"simulation":{"label":"Chaos fixture","schema":"public","initial_nodes":{"node-a":4,"node-b":2}}}'
+            - name: SIM_LEGACY_CLUSTER_ID
+              value: simulation
             - name: BIND_ADDR
               value: "0.0.0.0:8080"
           readinessProbe:

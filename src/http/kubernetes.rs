@@ -18,6 +18,7 @@ use super::{
     error::{ApiError, ApiErrorCode},
 };
 use crate::{
+    config::positive_env,
     domain::{cluster::NodeId, task::validate_submit},
     store::StoreError,
 };
@@ -44,6 +45,9 @@ struct ClusterConfig {
     job_image: String,
     job_command: Option<Vec<String>>,
     job_args: Option<Vec<String>>,
+    request_timeout_seconds: Option<u32>,
+    #[serde(default)]
+    job_backoff_limit: i32,
     token_env: String,
     ca_pem_env: Option<String>,
 }
@@ -70,10 +74,10 @@ impl Clusters {
             Err(env::VarError::NotPresent) => return Ok(Self::default()),
             Err(_) => return Err("invalid KUBE_CLUSTERS_JSON"),
         };
+        let default_timeout = positive_env("KUBE_HTTP_TIMEOUT_SECONDS", 10)?;
         let mut clusters = BTreeMap::new();
         for (id, config) in entries {
-            if id == "simulation"
-                || id.parse::<NodeId>().is_err()
+            if id.parse::<NodeId>().is_err()
                 || config.namespace.parse::<NodeId>().is_err()
                 || config.api_url.scheme() != "https"
                 || config.api_url.host().is_none()
@@ -85,6 +89,8 @@ impl Clusters {
                 || config.label.trim().is_empty()
                 || !config.gpu_resource.contains('/')
                 || config.job_image.trim().is_empty()
+                || config.request_timeout_seconds == Some(0)
+                || config.job_backoff_limit < 0
             {
                 return Err("invalid cluster entry in KUBE_CLUSTERS_JSON");
             }
@@ -93,7 +99,9 @@ impl Clusters {
                 .filter(|v| !v.trim().is_empty())
                 .ok_or("missing Kubernetes token environment value")?;
             let mut builder = reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(u64::from(
+                    config.request_timeout_seconds.unwrap_or(default_timeout),
+                )))
                 .redirect(reqwest::redirect::Policy::none());
             if let Some(name) = &config.ca_pem_env {
                 let pem = env::var(name).map_err(|_| "missing Kubernetes CA environment value")?;
@@ -197,7 +205,7 @@ impl Kubernetes {
                 "labels": {"app.kubernetes.io/managed-by": "mini-ai-platform", "mini-ai-platform-task": job.id.to_string()}
             },
             "spec": {
-                "backoffLimit": 0, "template": { "spec": {
+                "backoffLimit": self.config.job_backoff_limit, "template": { "spec": {
                     "restartPolicy": "Never", "automountServiceAccountToken": false,
                     "containers": [container]
                 } }
