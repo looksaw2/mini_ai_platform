@@ -57,6 +57,15 @@ python3 tests/test_kubernetes_manifest.py
 
 Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署静态产物时，由服务端代理将同源的 `/api/v1` 路由到后端。
 
+## GitHub Actions
+
+仓库根目录是 Rust API crate。前端独立位于 `web/`，运行时数据结构位于 `migrations/`，集成验收位于 `tests/`。借鉴 [tyrchen/rust-template 的工作流](https://github.com/tyrchen/rust-template/blob/master/.github/workflows/build.yml)，按项目实际的依赖与运行方式组织检查和发布。
+
+- [CI](.github/workflows/ci.yml) 在 PR、`main` 或 `master` 推送和手动触发时执行。依次检查 Rust 格式、Clippy、前端类型和单测，运行 PostgreSQL 与 Chromium 回归、离线 Job 模板检查，并用临时 Keycloak 和独立 kind 集群验证注册、节点管理，以及真实 Kubernetes Job 的提交、重放与取消。kind 使用模拟扩展资源。Chaos Mesh 故障注入继续由 [独立验收](tests/chaos/README.md) 执行。
+- [Release](.github/workflows/release.yml) 由 `vX.Y.Z` 标签触发。标签须指向默认分支历史中的提交，并与 `Cargo.toml` 和 `web/package.json` 的版本一致。通过同一套 CI 后，生成 Linux x86-64 API 压缩包、Web 静态文件压缩包及 `SHA256SUMS`，然后创建 GitHub Release 草稿，供人工审核发布。部署时继续从运行环境注入数据库、SSO 和 Kubernetes 配置。
+
+GitHub 上配置受保护分支时，可把 `Rust, Web and integration tests` 设为必需检查，同时保留逐 PR 人工审批。发布产物中的 Linux API 在 Ubuntu 24.04 上构建，部署主机须提供兼容的系统运行库。
+
 ## 范围与审查
 
 - 当前任务结束由人工触发。模拟调度保留 v0.2 的单节点整卡分配和无抢占。持续的小任务可能延长大任务等待。

@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Rust, Web and integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      TEST_BIND_ADDR: 127.0.0.1:0
+      CI_KIND_NODE_IMAGE: kindest/node:v1.37.0
+      CI_KEYCLOAK_IMAGE: quay.io/keycloak/keycloak:26.8.3
+      CI_JOB_IMAGE: busybox:1.37.0
+      CI_POSTGRES_CLIENT_IMAGE: postgres:17-alpine
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: mini_ai_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U ci_user -d mini_ai_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Rust components
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Install Web dependencies and Chromium
+        run: |
+          npm --prefix web ci
+          cd web
+          npx --no-install playwright install --with-deps chromium
+      - name: Check Rust formatting and lint
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Test and build Web
+        run: |
+          cd web
+          npx --no-install tsc --noEmit
+          npm test -- --run
+          npm run build
+      - name: Configure the isolated PostgreSQL fixture
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: printf 'TEST_DATABASE_URL=postgresql://ci_user:ci_password@127.0.0.1:%s/mini_ai_ci\n' "$POSTGRES_PORT" >> "$GITHUB_ENV"
+      - name: Run PostgreSQL and Chromium regression suite
+        run: cargo +stable test --locked
+      - name: Validate Kubernetes Job renderer
+        run: python3 tests/test_kubernetes_manifest.py
+      - name: Install kind and kubectl
+        env:
+          KIND_VERSION: v0.33.0
+          KUBECTL_VERSION: v1.37.0
+        run: |
+          set -euo pipefail
+          tools_dir="$RUNNER_TEMP/mini-ai-tools"
+          mkdir -p "$tools_dir"
+          cd "$tools_dir"
+          curl -fsSLo kind-linux-amd64 "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-amd64"
+          curl -fsSLo kind-linux-amd64.sha256sum "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-amd64.sha256sum"
+          sha256sum -c kind-linux-amd64.sha256sum
+          mv kind-linux-amd64 kind
+          curl -fsSLo kubectl "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          curl -fsSLo kubectl.sha256 "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl.sha256"
+          printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum -c
+          chmod +x kind kubectl
+          printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
+      - name: Run isolated Keycloak and kind browser acceptance
+        run: bash tests/ci/console-e2e.sh

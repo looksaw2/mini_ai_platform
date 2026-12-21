@@ -44,8 +44,8 @@ export function launchVite(args, env, cwd = webDirectory) {
   return { child, exit, stop, log: () => log };
 }
 
-export async function copyProject() {
-  const root = await mkdtemp(join(tmpdir(), "mini-ai-web-test-"));
+export async function copyProject(directory = tmpdir()) {
+  const root = await mkdtemp(join(directory, "mini-ai-web-test-"));
   const remove = () => rm(root, { recursive: true, force: true });
   try {
     for (const name of ["vite.config.ts", "runtime-config.ts", "index.html", "src", "public", "package.json"]) {
