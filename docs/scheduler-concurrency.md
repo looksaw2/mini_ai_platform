@@ -10,6 +10,8 @@
 | `node` | 普通任务写事务对配置行取兼容的 `FOR SHARE`，只竞争候选节点行和所选 GPU 槽位；不同节点可并行，同一节点有独立互斥。 | 多节点调度的默认方案。 |
 | `gpu` | 普通任务写事务对配置行取 `FOR SHARE`，以 `simulated_gpus(node_id, gpu_index)` 行为分配单位；同节点上不同卡可以同时预留。 | 同一节点 GPU 争用下的细粒度对比。 |
 
+选用 `SCHEDULER_QUEUE_POLICY=strict_fifo` 时，三个模式都会独占配置行，防止并发请求越过尚未提交的队首。其他组合和选点对照数据见[策略说明](scheduling-policies.md)。
+
 任务仍只会完整分配到一台节点。设备槽位更新与任务状态更新在同一 PostgreSQL 事务中提交。任务结束按任务行加锁并释放它持有的槽位；相同幂等键按键取 advisory transaction lock。库存变更独占配置行，避免容量变化与任务分配交错。`global` 保留作基准；`node` 与 `gpu` 共享配置锁，依靠节点或 GPU 行锁避免超额分配。
 
 细粒度锁争用可能让一次提交先返回 `QUEUED`。调度器会按 `SCHEDULER_RECONCILE_INTERVAL_MS` 重试队列，默认 `100` 毫秒；该间隔要求为正整数。服务副本可替换，互斥与队列恢复状态都在 PostgreSQL，不依赖本地进程锁。

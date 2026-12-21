@@ -12,6 +12,8 @@ YAML 只能提交单个 Job 或 Deployment，并且容器必须请求该集群�
 
 [GPU Job YAML 示例](../examples/kubernetes/gpu-job.yaml) 展示两卡 Job 的资源声明。[生成器](../examples/kubernetes/render_gpu_job.py) 从环境变量读取命名空间、镜像、资源名、卡数、任务 ID 和 Job 名称；按 [环境变量样例](../.env.example) 注入参数，运行 `python3 examples/kubernetes/render_gpu_job.py` 可生成受管 Job JSON。平台提交时会接管名称、namespace 和任务标签。实际 GPU 分配结果以目标集群为准。[Kubernetes Job](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
 
+管理员可在 `KUBE_CLUSTERS_JSON` 的集群条目中注入 `"scheduler_name":"default-scheduler"` 或已安装的调度器名称。配置后，表单 Job 和上传的 Job / Deployment 均使用该值覆盖 `spec.template.spec.schedulerName`。省略时表单交给集群默认调度器，上传的清单保留自带的调度器选择。指定不存在的调度器可能使 Pod 一直 Pending，排查时先核对该字段及对应控制器是否运行。
+
 ## D2.1.2 两卡任务怎样申请设备
 
 单个容器在 `resources.limits` 下声明整数 `nvidia.com/gpu: 2`。只写 limits 时对应的 request 取相同值。如显式声明 requests，也写 2。管理员在 GPU 节点安装匹配的驱动、容器运行时配置和 NVIDIA device plugin。插件向 kubelet 注册扩展资源，kubelet 再报告该节点的可分配量。
@@ -24,15 +26,19 @@ Scheduler 比较同一节点可分配量与现有 Pod 请求，选择能容纳�
 |---|---|---|
 | 受理 | 平台校验并写入 PostgreSQL 队列 | 平台校验、写任务与对象关联、提交 Job |
 | 工作负载创建 | 平台处理状态转换 | Job 控制器维护 Pod |
-| 选点 | 平台按同一队列和 Best Fit 处理 | Kubernetes Scheduler 绑定 Pod；示例留空 `nodeName` |
+| 选点 | 平台按注入的队列与选点策略处理，默认 Best Fit | Kubernetes Scheduler 绑定 Pod；示例留空 `nodeName` |
 | 卡的分配和回收 | 平台在同一事务重算模拟占用 | kubelet 与设备插件管理容器运行期间的设备 |
-| 结束与对账 | 人工完成或取消，PostgreSQL 记终态 | 真实完成依据 Job；平台发起取消、观察 Pod 停止并写终态 |
+| 结束与对账 | 人工结束或定时完成，PostgreSQL 记终态 | 查询集群对象状态，取消按 UID 发起删除并记录请求结果 |
 
 YAML 提交 Job 和 Deployment 时，设备的最终选择和占用依然由 Kubernetes Scheduler、kubelet 与 device plugin 管理。Deployment 的 `availableReplicas` 用于前端状态，不代表平台自行锁住的卡数。
 
-模拟 Best Fit 及固定 4/2 库存留在模拟策略。真实模式沿用平台的受理与展示接口时，应以集群观察为设备事实。收到 Job 删除回包后继续确认受控 Pod 的状态，资源是否可重新使用以 kubelet 和集群观测为准。[Job 控制器与清理](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
+模拟库存和算法由环境注入，4/2 卡来自演示配置。真实模式沿用平台的受理与展示接口时，应以集群观察为设备事实。收到 Job 删除回包后继续确认受控 Pod 的状态，资源是否可重新使用以 kubelet 和集群观测为准。[Job 控制器与清理](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
 
 ## D2.2.1 怎样同步结果并确认取消
+
+当前实现随概览请求读取集群对象。Job 优先采用 `Complete` 和 `Failed` 条件，否则 `status.ready > 0` 时显示运行。Deployment 按 `availableReplicas` 是否达到目标判断。可用 `WEB_REFRESH_INTERVAL_MS` 配置页面轮询。取消时校验 UID 后请求删除并记录取消，实际 Pod 清理可能滞后。集群对象消失、UID 异常与未确认创建需要单独核对。
+
+下表和后续 LIST / WATCH 流程是增强设计，持续监听、Pod 级对账以及等待实际资源全部回收后才确认取消仍待实现。
 
 | 证据 | 平台显示或动作 |
 |---|---|
