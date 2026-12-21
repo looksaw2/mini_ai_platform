@@ -323,3 +323,29 @@ async fn idempotency_key_can_be_reused_after_invalid_submission() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn simulated_inventory_names_and_limits_come_from_the_database() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO nodes (id, capacity) VALUES ('gpu-worker-west', 8)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let response = reqwest::Client::new()
+            .post(&url)
+            .json(&json!({"name":"八卡训练","gpu_count":8}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let task: Value = response.json().await.unwrap();
+        assert_eq!(task["task"]["current_node"], "gpu-worker-west");
+        assert_eq!(task["task"]["status"], "RUNNING");
+        server.abort();
+    })
+    .await;
+}
