@@ -26,4 +26,10 @@
 
 M2、M3、M4 都要有证据。M5 提供自动化 Web T12a 和浏览器证据。M6 从当期候选复验单实例及跨实例 T9a/T9b、后端及 Web T12a、T12b。M8 选做结果独立归档，在被选中时列入 M9 合并前置。
 
+## M10 用户追加范围 PR
+
+| 节点 | 直接前置 | 需要的证据 |
+|---|---|---|
+| M10 | M2–M7 | 管理员和普通账号权限边界；节点 YAML 新增、调整和删除；模拟及真实集群 Job/Deployment YAML 的幂等提交、GPU 计数和取消；CLI 同 request id 重试及状态查询；环境注入的 provider/region/location；全量 Rust、Web、kind 和 Keycloak 结果。候选 SHA、环境和人工决定填在独立记录中。 |
+
 若审查后发生影响原判断的改动，以新 commit 更新证据并重新交审。交付审查须核对各 PR 的已审变更确实进入交付版本，并在实际交付 commit 上记录复验。逐项核对仓库链接、PR、访问、测试、Kubernetes 说明和 AI 使用文档。

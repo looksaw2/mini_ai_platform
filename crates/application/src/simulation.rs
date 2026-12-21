@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use platform_domain::{
-    cluster::{NodeCapacity, NodeId},
+    cluster::{NodeCapacity, NodeId, NodeLocation},
     task::{EndDecision, FinishAction, Task, TaskId, ValidatedSubmit},
 };
 
@@ -34,5 +34,10 @@ pub trait SimulationStore: Send + Sync {
         request: Result<ValidatedSubmit, StoreError>,
     ) -> Result<SubmitResult, StoreError>;
     async fn end(&self, id: TaskId, action: FinishAction) -> Result<EndResult, StoreError>;
-    async fn change_node(&self, id: &NodeId, capacity: Option<u16>) -> Result<(), StoreError>;
+    async fn change_node(
+        &self,
+        id: &NodeId,
+        capacity: Option<u16>,
+        location: Option<NodeLocation>,
+    ) -> Result<(), StoreError>;
 }

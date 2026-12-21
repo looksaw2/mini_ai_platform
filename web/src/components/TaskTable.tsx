@@ -15,7 +15,7 @@ export const statusLabel = {
   COMPLETED: "已完成",
   CANCELED: "已取消",
   FAILED: "失败",
-  UNKNOWN: "Job 已不可见",
+  UNKNOWN: "工作负载已不可见",
   UNCONFIRMED: "提交待确认",
 } as const;
 
@@ -44,6 +44,7 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true }: TaskT
         <thead className="border-b border-line bg-canvas text-xs whitespace-nowrap text-muted">
           <tr>
             <th className={`${cell} w-[32%]`}>任务名称</th>
+            <th className={cell}>类型</th>
             <th className={cell}>GPU 卡数</th>
             <th className={cell}>状态</th>
             {allowComplete && <th className={cell}>当前节点</th>}
@@ -54,6 +55,7 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true }: TaskT
           {tasks.map((task) => (
             <tr key={task.id} className="hover:bg-canvas/65 motion-safe:transition-colors">
               <th scope="row" className={`${cell} font-medium wrap-anywhere`}>{task.name}</th>
+              <td className={cell}><span className="rounded-full bg-canvas px-2 py-1 text-xs text-muted">{task.kind ?? "模拟任务"}</span></td>
               <td className={`${cell} tabular-nums`}>{task.gpu_count}</td>
               <td className={cell}>
                 <span key={task.status} className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset motion-safe:animate-enter ${statusTone[task.status]}`}>

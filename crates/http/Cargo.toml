@@ -10,4 +10,5 @@ platform-application.workspace = true
 platform-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+yaml_serde.workspace = true
 uuid = { workspace = true, features = ["serde"] }

@@ -35,6 +35,7 @@ pub enum IdentityError {
 #[async_trait]
 pub trait IdentityProvider: Send + Sync {
     fn issuer(&self) -> &str;
+    async fn authenticate_access_token(&self, token: &str) -> Result<Identity, IdentityError>;
     async fn start_login(&self) -> Result<LoginRedirect, IdentityError>;
     async fn verify_login(
         &self,

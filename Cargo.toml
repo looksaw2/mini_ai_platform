@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/application",
+    "crates/cli",
     "crates/domain",
     "crates/http",
     "crates/kubernetes",
@@ -26,6 +27,7 @@ platform-scheduler = { path = "crates/scheduler" }
 
 async-trait = "0.1"
 axum = "0.8"
+dotenvy = "0.15.7"
 openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -35,4 +37,5 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 tempfile = "3"
 tokio = { version = "1" }
 url = "2"
+yaml_serde = "0.10.7"
 uuid = { version = "1.29.3", features = ["v4"] }

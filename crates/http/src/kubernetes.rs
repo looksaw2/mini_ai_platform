@@ -5,8 +5,9 @@ use axum::{
 };
 use platform_application::{
     identity::Identity,
-    jobs::{JobError, JobStatus, JobView, Node, Workloads},
+    jobs::{JobError, JobStatus, JobView, Node, WorkloadKind, Workloads},
 };
+use platform_domain::cluster::NodeLocation;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,6 +22,13 @@ impl From<JobError> for ApiError {
         let message = match error {
             JobError::Store(error) => return error.into(),
             JobError::InvalidInput(error) => return error.into(),
+            JobError::InvalidManifest => {
+                return Self::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ApiErrorCode::InvalidManifest,
+                    "YAML 须为受管的 batch/v1 Job 或 apps/v1 Deployment，并申请已配置的 GPU 资源。",
+                );
+            }
             JobError::Unavailable => {
                 return Self::new(
                     StatusCode::BAD_GATEWAY,
@@ -36,9 +44,9 @@ impl From<JobError> for ApiError {
                 );
             }
             JobError::RequestConflict => "请求 ID 已用于其他任务参数。",
-            JobError::JobReplaced => "集群中的 Job 已被替换，无法取消。",
-            JobError::AlreadyFinished => "该 Kubernetes Job 已结束。",
-            JobError::Unconfirmed => "Job 创建结果尚未确认，请用相同参数重试提交。",
+            JobError::JobReplaced => "集群中的工作负载已被替换，无法取消。",
+            JobError::AlreadyFinished => "该 Kubernetes 工作负载已结束。",
+            JobError::Unconfirmed => "工作负载创建结果尚未确认，请用相同参数重试提交。",
         };
         Self::new(
             StatusCode::CONFLICT,
@@ -67,6 +75,7 @@ struct Task {
     id: Uuid,
     name: String,
     gpu_count: u16,
+    kind: &'static str,
     status: &'static str,
     current_node: Option<String>,
 }
@@ -86,6 +95,10 @@ impl From<JobView> for Task {
             id: job.id,
             name: job.name,
             gpu_count: job.gpu_count,
+            kind: match job.kind {
+                WorkloadKind::Job => "Job",
+                WorkloadKind::Deployment => "Deployment",
+            },
             status,
             current_node: None,
         }
@@ -96,6 +109,33 @@ impl From<JobView> for Task {
 struct NodeView {
     name: String,
     total: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<LocationView>,
+}
+
+#[derive(Serialize)]
+struct LocationView {
+    label: String,
+    region: Option<String>,
+    zone: Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+}
+
+impl From<NodeLocation> for LocationView {
+    fn from(location: NodeLocation) -> Self {
+        Self {
+            label: location.label,
+            region: location.region,
+            zone: location.zone,
+            latitude: location
+                .latitude_microdegrees
+                .map(|value| f64::from(value) / 1_000_000.0),
+            longitude: location
+                .longitude_microdegrees
+                .map(|value| f64::from(value) / 1_000_000.0),
+        }
+    }
 }
 
 impl From<Node> for NodeView {
@@ -103,6 +143,7 @@ impl From<Node> for NodeView {
         Self {
             name: node.name,
             total: node.total,
+            location: node.location.map(LocationView::from),
         }
     }
 }
@@ -128,8 +169,9 @@ pub(super) async fn overview(
 
 #[derive(Deserialize)]
 pub(super) struct Submission {
-    name: String,
-    gpu_count: i64,
+    name: Option<String>,
+    gpu_count: Option<i64>,
+    manifest_yaml: Option<String>,
     request_id: Uuid,
 }
 
@@ -145,9 +187,20 @@ pub(super) async fn submit(
     Json(input): Json<Submission>,
 ) -> Result<(StatusCode, Json<Submitted>), ApiError> {
     let Extension(user) = identity.ok_or_else(login_required)?;
-    let (task, created) = workloads(&state, &id, &user)?
-        .submit(&input.name, input.gpu_count, input.request_id)
-        .await?;
+    let workloads = workloads(&state, &id, &user)?;
+    let (task, created) = match (input.manifest_yaml, input.name, input.gpu_count) {
+        (Some(yaml), None, None) => workloads.submit_yaml(&yaml, input.request_id).await?,
+        (None, name, gpu_count) => {
+            workloads
+                .submit(
+                    &name.unwrap_or_default(),
+                    gpu_count.unwrap_or_default(),
+                    input.request_id,
+                )
+                .await?
+        }
+        _ => return Err(JobError::InvalidManifest.into()),
+    };
     let status = if created {
         StatusCode::CREATED
     } else {

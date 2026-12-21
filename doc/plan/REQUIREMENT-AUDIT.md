@@ -76,6 +76,19 @@
 | 交付 5　Kubernetes 设计与 YAML | [D2.1](D/D2.1.md)、[D2.2](D/D2.2.md) | 文档或图配套示例，可离线审查。 |
 | 交付 6　AI 使用说明 | [E2.2.1](E/E2.2.1.md) | 实际参与、纠错和验证记录。 |
 
+## 用户后来追加的交付范围 · M10
+
+这些条目是原题之外的明确要求，加入独立 M10 候选，不重排 M0–M9。直接前置为已在 `main` 的 M2–M7；M10 仍须单独 PR 和人工审批。
+
+| 追加要求 | 实现与验收证据 |
+|---|---|
+| SSO 登录、注册和管理员权限；Kubernetes 集群由管理员预配置 | Keycloak OIDC provider 抽象、groups claim 环境配置、普通用户与管理员真实登录及授权验收。 |
+| 模拟节点可编辑 YAML；模拟集群也能提交 YAML | 管理员在 Web 上传或编辑 `SimulatedNode` YAML，修改容量与地点并增删；Job/Deployment 清单在模拟 API 中转为幂等 GPU 任务。 |
+| 真实集群支持 Job 和 Deployment YAML 的提交与取消 | kind 浏览器验收检查 API 与 Kubernetes 对象，覆盖相同请求重放只创建一个对象及取消对象。 |
+| 提供可提交 YAML、查看状态的 CLI | Keycloak 设备授权、CLI YAML 提交、固定 request id 重试和任务状态查询由 CI CLI 验收实际执行。 |
+| 云集群 provider/region 与 GPU 节点地点可配置并呈现在地球 | `SIM_CLUSTERS_JSON` 与 `KUBE_CLUSTERS_JSON` 注入集群来源、region 及节点坐标；API 返回节点地点，Web globe 展示位置；真实容量从 Kubernetes 读取。 |
+| 所有外部变量来自环境变量，服务无状态 | 版本库提供 `.env.example`；本地 `.env` 忽略且不提交。API、CLI 和 Web 通过环境注入；任务、会话与共享调度状态留在 PostgreSQL。 |
+
 方向 A 的持续压力与进程重启保留为 P1，M6 后决定。高级调度、真实部署和高级体验保持 P2。无需真实 GPU、Kubernetes 集群和付费云，额外演示视频或截图可选。关键依赖和技术选型在 README 说明。
 
 ## 用户追加的 P0 约束

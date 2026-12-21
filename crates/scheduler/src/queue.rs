@@ -52,6 +52,7 @@ mod tests {
             total: 4,
             allocated: 4,
             free: 0,
+            location: None,
         }
     }
     fn empty_b() -> NodeCapacity {
@@ -60,6 +61,7 @@ mod tests {
             total: 2,
             allocated: 0,
             free: 2,
+            location: None,
         }
     }
 

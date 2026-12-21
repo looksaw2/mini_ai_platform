@@ -44,9 +44,19 @@ impl FromStr for NodeId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeLocation {
+    pub label: String,
+    pub region: Option<String>,
+    pub zone: Option<String>,
+    pub latitude_microdegrees: Option<i32>,
+    pub longitude_microdegrees: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSpec {
     pub id: NodeId,
     pub capacity: u16,
+    pub location: Option<NodeLocation>,
 }
 
 #[cfg(test)]
@@ -54,10 +64,12 @@ const FIXED_NODES: [NodeSpec; 2] = [
     NodeSpec {
         id: NodeId::A,
         capacity: 4,
+        location: None,
     },
     NodeSpec {
         id: NodeId::B,
         capacity: 2,
+        location: None,
     },
 ];
 
@@ -91,6 +103,7 @@ pub struct NodeCapacity {
     pub total: u16,
     pub allocated: u16,
     pub free: u16,
+    pub location: Option<NodeLocation>,
 }
 
 pub fn node_capacities(
@@ -104,6 +117,7 @@ pub fn node_capacities(
             total: node.capacity,
             allocated: 0,
             free: node.capacity,
+            location: node.location.clone(),
         })
         .collect();
     capacities.sort_unstable_by(|left, right| left.id.cmp(&right.id));
@@ -157,13 +171,15 @@ mod capacity_tests {
                     id: NodeId::A,
                     total: 4,
                     allocated: 1,
-                    free: 3
+                    free: 3,
+                    location: None,
                 },
                 NodeCapacity {
                     id: NodeId::B,
                     total: 2,
                     allocated: 0,
-                    free: 2
+                    free: 2,
+                    location: None,
                 },
             ])
         );
@@ -178,13 +194,15 @@ mod capacity_tests {
                     id: NodeId::A,
                     total: 4,
                     allocated: 0,
-                    free: 4
+                    free: 4,
+                    location: None,
                 },
                 NodeCapacity {
                     id: NodeId::B,
                     total: 2,
                     allocated: 0,
-                    free: 2
+                    free: 2,
+                    location: None,
                 },
             ])
         );
@@ -210,6 +228,24 @@ mod capacity_tests {
             Err(InvariantError::UnknownNode(NodeId::B))
         );
     }
+
+    #[test]
+    fn resource_view_keeps_node_location_with_gpu_capacity() {
+        let location = NodeLocation {
+            label: "London".into(),
+            region: Some("eu-west".into()),
+            zone: Some("eu-west-2a".into()),
+            latitude_microdegrees: Some(51_500_000),
+            longitude_microdegrees: Some(-120_000),
+        };
+        let nodes = [NodeSpec {
+            id: NodeId::A,
+            capacity: 4,
+            location: Some(location.clone()),
+        }];
+        let result = node_capacities(&nodes, &[]).unwrap();
+        assert_eq!(result[0].location, Some(location));
+    }
 }
 
 impl NodeCapacity {
@@ -229,12 +265,14 @@ mod fit_tests {
                 total: 4,
                 allocated: 2,
                 free: 2,
+                location: None,
             },
             NodeCapacity {
                 id: NodeId::B,
                 total: 2,
                 allocated: 0,
                 free: 2,
+                location: None,
             },
         ]
     }

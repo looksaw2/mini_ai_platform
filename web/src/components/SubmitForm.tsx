@@ -1,24 +1,105 @@
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 
 import { ArrowRight } from "lucide-react";
 import { Button, fieldClass } from "./ui/Controls";
 import { Notice } from "./ui/Notice";
 
-export interface SubmitInput {
-  name: string;
-  gpu_count: number;
-}
+export type SubmitInput = { name: string; gpu_count: number } | { manifest_yaml: string };
 
-export function SubmitForm({ busy, onSubmit }: { busy: boolean; onSubmit: (input: SubmitInput) => void }) {
+const exampleJob = `apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpu-training
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: example/trainer:latest
+          resources:
+            limits:
+              nvidia.com/gpu: 1`;
+
+const exampleDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: model-server
+  template:
+    metadata:
+      labels:
+        app: model-server
+    spec:
+      containers:
+        - name: model-server
+          image: example/model-server:latest
+          resources:
+            limits:
+              nvidia.com/gpu: 1`;
+
+export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesCluster = false, onSelectKubernetes, onSubmit }: {
+  busy: boolean;
+  workloadMode?: "simulation" | "kubernetes";
+  hasKubernetesCluster?: boolean;
+  onSelectKubernetes?: () => void;
+  onSubmit: (input: SubmitInput) => void;
+}) {
   const nameId = useId();
   const countId = useId();
   const [name, setName] = useState("");
   const [count, setCount] = useState("1");
+  const [yaml, setYaml] = useState("");
+  const [yamlFileName, setYamlFileName] = useState("");
+  const [mode, setMode] = useState<"form" | "yaml">("form");
   const [error, setError] = useState("");
+  const yamlFileInput = useRef<HTMLInputElement>(null);
+
+  async function loadYamlFile(file?: File) {
+    if (!file) return;
+    if (!/\.ya?ml$/i.test(file.name)) {
+      setError("请选择 .yaml 或 .yml 文件。");
+      setYamlFileName("");
+      return;
+    }
+    if (file.size > 128 * 1024) {
+      setError("YAML 文件不能超过 128 KiB。");
+      setYamlFileName("");
+      return;
+    }
+    try {
+      const contents = await file.text();
+      if (!contents.trim()) {
+        setError("YAML 文件为空，请选择其他文件或粘贴内容。");
+        setYamlFileName("");
+        return;
+      }
+      setYaml(contents);
+      setYamlFileName(file.name);
+      setError("");
+    } catch {
+      setError("无法读取 YAML 文件，请重试或直接粘贴内容。");
+      setYamlFileName("");
+    }
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
+    if (mode === "yaml") {
+      if (!yaml.trim()) {
+        setError("请粘贴 Job 或 Deployment YAML。");
+        return;
+      }
+      setError("");
+      onSubmit({ manifest_yaml: yaml });
+      return;
+    }
     const label = name.trim();
     const cards = Number(count);
     if (!label) {
@@ -35,6 +116,68 @@ export function SubmitForm({ busy, onSubmit }: { busy: boolean; onSubmit: (input
 
   return (
     <form className="space-y-3" onSubmit={submit} noValidate>
+      {workloadMode === "simulation" && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#b8c7ff] bg-[#f4f6ff] p-3.5">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-[#263668]">YAML 工作负载</p>
+            <p className="mt-1 text-xs leading-5 text-[#53618d]">Mock 按 GPU 请求模拟调度；真实集群会创建 Kubernetes 对象。</p>
+          </div>
+          {hasKubernetesCluster ? (
+            <Button type="button" variant="outline" compact onClick={() => onSelectKubernetes?.()} disabled={busy}>
+              切到真实集群 <ArrowRight aria-hidden="true" className="size-3.5" />
+            </Button>
+          ) : (
+            <span className="text-xs font-medium text-[#53618d]">Mock 模拟无需真实集群</span>
+          )}
+        </div>
+      )}
+      <div className="grid grid-cols-2 gap-1 rounded-xl bg-canvas p-1" role="tablist" aria-label="工作负载输入方式">
+          {([["form", "表单"], ["yaml", "YAML"]] as const).map(([value, label]) => (
+            <button key={value} type="button" role="tab" aria-selected={mode === value}
+              className={`min-h-9 rounded-lg px-3 text-sm font-medium motion-safe:transition-colors ${mode === value ? "bg-white text-ink shadow-xs" : "text-muted hover:text-ink"}`}
+              onClick={() => { setMode(value); setError(""); }} disabled={busy}>{label}</button>
+          ))}
+      </div>
+      {mode === "yaml" ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-canvas/65 p-3">
+            <div className="min-w-0">
+              <p className="text-sm font-medium">上传 YAML 文件，或粘贴到下方</p>
+              <p className="mt-0.5 text-xs text-muted">单份 Job 或 Deployment 清单，最大 128 KiB</p>
+            </div>
+            <input ref={yamlFileInput} className="sr-only" type="file" accept=".yaml,.yml,application/yaml,text/yaml"
+              aria-label="选择 YAML 文件" disabled={busy}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                void loadYamlFile(file);
+              }} />
+            <Button type="button" variant="outline" compact onClick={() => yamlFileInput.current?.click()} disabled={busy}>
+              选择 YAML 文件
+            </Button>
+          </div>
+          {yamlFileName && <p role="status" className="text-xs text-forest">已载入：{yamlFileName}</p>}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-muted">快速填入示例</span>
+            <div className="flex gap-1.5">
+              <Button type="button" variant="ghost" compact disabled={busy} onClick={() => {
+                setYaml(exampleJob); setYamlFileName(""); setError("");
+              }}>Job 示例</Button>
+              <Button type="button" variant="ghost" compact disabled={busy} onClick={() => {
+                setYaml(exampleDeployment); setYamlFileName(""); setError("");
+              }}>Deployment 示例</Button>
+            </div>
+          </div>
+          <label className="grid gap-1.5 text-sm font-medium" htmlFor={nameId + "-yaml"}>
+            Kubernetes YAML
+            <textarea id={nameId + "-yaml"} className={`${fieldClass} min-h-72 resize-y font-mono text-xs leading-5`}
+              spellCheck={false} autoCapitalize="off" autoCorrect="off" value={yaml}
+              onChange={(event) => { setYaml(event.target.value); setYamlFileName(""); }} disabled={busy}
+              placeholder="选择 .yaml/.yml 文件，或粘贴一个 batch/v1 Job / apps/v1 Deployment 清单。" />
+          </label>
+        </div>
+      ) : (
+        <>
       <label className="grid gap-1.5 text-sm font-medium" htmlFor={nameId}>
         任务名称
         <input className={fieldClass} id={nameId} value={name} onChange={(event) => setName(event.target.value)} required />
@@ -44,7 +187,9 @@ export function SubmitForm({ busy, onSubmit }: { busy: boolean; onSubmit: (input
         <input className={fieldClass} id={countId} type="number" min={1} step={1} value={count}
           onChange={(event) => setCount(event.target.value)} required />
       </label>
-      <Button type="submit" disabled={busy} className="w-full">提交任务 <ArrowRight aria-hidden="true" className="size-4" /></Button>
+        </>
+      )}
+      <Button type="submit" disabled={busy} className="w-full">{mode === "yaml" ? "提交 YAML" : "提交任务"} <ArrowRight aria-hidden="true" className="size-4" /></Button>
       {error && <Notice>{error}</Notice>}
     </form>
   );

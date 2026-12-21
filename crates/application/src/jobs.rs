@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use platform_domain::task::{InputError, MAX_GPU_COUNT, ValidatedSubmit, validate_submit};
+use platform_domain::{
+    cluster::NodeLocation,
+    task::{InputError, MAX_GPU_COUNT, validate_submit},
+};
 use uuid::Uuid;
 
 use crate::StoreError;
@@ -11,8 +14,44 @@ pub struct JobRecord {
     pub id: Uuid,
     pub name: String,
     pub gpu_count: u16,
+    pub kind: WorkloadKind,
+    pub manifest_yaml: Option<String>,
     pub job_uid: Option<String>,
     pub canceled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadKind {
+    Job,
+    Deployment,
+}
+
+impl WorkloadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Job => "job",
+            Self::Deployment => "deployment",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadSpec {
+    pub name: String,
+    pub gpu_count: u16,
+    pub kind: WorkloadKind,
+    pub manifest_yaml: Option<String>,
+}
+
+impl WorkloadSpec {
+    fn form_job(name: String, gpu_count: u16) -> Self {
+        Self {
+            name,
+            gpu_count,
+            kind: WorkloadKind::Job,
+            manifest_yaml: None,
+        }
+    }
 }
 
 pub enum JobUpdate {
@@ -36,7 +75,7 @@ pub trait JobStore: Send + Sync {
         cluster: &str,
         owner: &str,
         request_id: Uuid,
-        request: &ValidatedSubmit,
+        request: &WorkloadSpec,
     ) -> Result<Box<dyn LockedJob>, StoreError>;
     async fn lock(
         &self,
@@ -49,6 +88,7 @@ pub trait JobStore: Send + Sync {
 pub struct Node {
     pub name: String,
     pub total: u32,
+    pub location: Option<NodeLocation>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,15 +115,29 @@ pub struct BackendUnavailable;
 pub trait JobBackend: Send + Sync {
     async fn nodes(&self) -> Result<Vec<Node>, BackendUnavailable>;
     async fn jobs(&self) -> Result<BTreeMap<Uuid, LiveJob>, BackendUnavailable>;
-    async fn job(&self, id: Uuid) -> Result<Option<LiveJob>, BackendUnavailable>;
-    async fn create(&self, id: Uuid, gpu_count: u16) -> Result<LiveJob, BackendUnavailable>;
-    async fn delete(&self, id: Uuid, uid: &str) -> Result<(), BackendUnavailable>;
+    async fn job(
+        &self,
+        id: Uuid,
+        kind: WorkloadKind,
+    ) -> Result<Option<LiveJob>, BackendUnavailable>;
+    async fn create(&self, id: Uuid, spec: &WorkloadSpec) -> Result<LiveJob, BackendUnavailable>;
+    async fn delete(
+        &self,
+        id: Uuid,
+        uid: &str,
+        kind: WorkloadKind,
+    ) -> Result<(), BackendUnavailable>;
+    fn prepare_manifest(&self, yaml: &str) -> Result<WorkloadSpec, ManifestError>;
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct ManifestError;
 
 #[derive(Debug)]
 pub enum JobError {
     Store(StoreError),
     InvalidInput(InputError),
+    InvalidManifest,
     Unavailable,
     NotFound,
     RequestConflict,
@@ -108,6 +162,7 @@ pub struct JobView {
     pub id: Uuid,
     pub name: String,
     pub gpu_count: u16,
+    pub kind: WorkloadKind,
     pub status: JobStatus,
 }
 
@@ -155,12 +210,40 @@ impl Workloads<'_> {
     ) -> Result<(JobView, bool), JobError> {
         let request =
             validate_submit(name, gpu_count, MAX_GPU_COUNT).map_err(JobError::InvalidInput)?;
+        self.submit_spec(
+            WorkloadSpec::form_job(request.name, request.gpu_count),
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn submit_yaml(
+        &self,
+        yaml: &str,
+        request_id: Uuid,
+    ) -> Result<(JobView, bool), JobError> {
+        let request = self
+            .backend
+            .prepare_manifest(yaml)
+            .map_err(|_| JobError::InvalidManifest)?;
+        self.submit_spec(request, request_id).await
+    }
+
+    async fn submit_spec(
+        &self,
+        request: WorkloadSpec,
+        request_id: Uuid,
+    ) -> Result<(JobView, bool), JobError> {
         let lock = self
             .store
             .reserve(self.cluster, self.owner, request_id, &request)
             .await?;
         let record = lock.record().clone();
-        if record.name != request.name || record.gpu_count != request.gpu_count {
+        if record.name != request.name
+            || record.gpu_count != request.gpu_count
+            || record.kind != request.kind
+            || record.manifest_yaml != request.manifest_yaml
+        {
             return Err(JobError::RequestConflict);
         }
         if record.canceled {
@@ -170,12 +253,12 @@ impl Workloads<'_> {
         let (job, update, created) = if let Some(saved) = &record.job_uid {
             let existing = self
                 .backend
-                .job(record.id)
+                .job(record.id, record.kind)
                 .await?
                 .filter(|job| &job.uid == saved);
             (existing, JobUpdate::Unchanged, false)
         } else {
-            let job = self.backend.create(record.id, record.gpu_count).await?;
+            let job = self.backend.create(record.id, &request).await?;
             let uid = job.uid.clone();
             (Some(job), JobUpdate::Created(uid), true)
         };
@@ -193,7 +276,7 @@ impl Workloads<'_> {
         if record.canceled {
             return Ok((view(record, None), false));
         }
-        if let Some(job) = self.backend.job(id).await? {
+        if let Some(job) = self.backend.job(id, record.kind).await? {
             if record
                 .job_uid
                 .as_deref()
@@ -204,7 +287,7 @@ impl Workloads<'_> {
             if matches!(job.status, JobStatus::Completed | JobStatus::Failed) && !job.deleting {
                 return Err(JobError::AlreadyFinished);
             }
-            self.backend.delete(id, &job.uid).await?;
+            self.backend.delete(id, &job.uid, record.kind).await?;
         } else if record.job_uid.is_none() {
             return Err(JobError::Unconfirmed);
         }
@@ -228,6 +311,7 @@ fn view(record: JobRecord, job: Option<&LiveJob>) -> JobView {
         id: record.id,
         name: record.name,
         gpu_count: record.gpu_count,
+        kind: record.kind,
         status,
     }
 }
@@ -279,7 +363,7 @@ mod tests {
             _: &str,
             _: &str,
             _: Uuid,
-            request: &ValidatedSubmit,
+            request: &WorkloadSpec,
         ) -> Result<Box<dyn LockedJob>, StoreError> {
             let record = self
                 .saved
@@ -289,6 +373,8 @@ mod tests {
                     id: Uuid::new_v4(),
                     name: request.name.clone(),
                     gpu_count: request.gpu_count,
+                    kind: request.kind,
+                    manifest_yaml: request.manifest_yaml.clone(),
                     job_uid: None,
                     canceled: false,
                 })
@@ -329,14 +415,18 @@ mod tests {
         async fn jobs(&self) -> Result<BTreeMap<Uuid, LiveJob>, BackendUnavailable> {
             let id = self.saved.lock().unwrap().as_ref().unwrap().id;
             Ok(self
-                .job(id)
+                .job(id, WorkloadKind::Job)
                 .await?
                 .map(|job| (id, job))
                 .into_iter()
                 .collect())
         }
 
-        async fn job(&self, id: Uuid) -> Result<Option<LiveJob>, BackendUnavailable> {
+        async fn job(
+            &self,
+            id: Uuid,
+            _: WorkloadKind,
+        ) -> Result<Option<LiveJob>, BackendUnavailable> {
             assert_eq!(self.saved.lock().unwrap().as_ref().unwrap().id, id);
             Ok(self.live.lock().unwrap().as_ref().map(|job| LiveJob {
                 uid: job.uid.clone(),
@@ -345,8 +435,12 @@ mod tests {
             }))
         }
 
-        async fn create(&self, id: Uuid, gpu_count: u16) -> Result<LiveJob, BackendUnavailable> {
-            assert_eq!(gpu_count, 2);
+        async fn create(
+            &self,
+            id: Uuid,
+            request: &WorkloadSpec,
+        ) -> Result<LiveJob, BackendUnavailable> {
+            assert_eq!(request.gpu_count, 2);
             assert_eq!(self.saved.lock().unwrap().as_ref().unwrap().id, id);
             if self.creates.fetch_add(1, Ordering::Relaxed) == 0 {
                 *self.live.lock().unwrap() = Some(LiveJob {
@@ -356,15 +450,36 @@ mod tests {
                 });
                 return Err(BackendUnavailable);
             }
-            self.job(id).await?.ok_or(BackendUnavailable)
+            self.job(id, WorkloadKind::Job)
+                .await?
+                .ok_or(BackendUnavailable)
         }
 
-        async fn delete(&self, id: Uuid, uid: &str) -> Result<(), BackendUnavailable> {
-            let job = self.job(id).await?.ok_or(BackendUnavailable)?;
+        async fn delete(
+            &self,
+            id: Uuid,
+            uid: &str,
+            _: WorkloadKind,
+        ) -> Result<(), BackendUnavailable> {
+            let job = self
+                .job(id, WorkloadKind::Job)
+                .await?
+                .ok_or(BackendUnavailable)?;
             assert_eq!(uid, job.uid);
             self.live.lock().unwrap().take();
             self.deletes.fetch_add(1, Ordering::Relaxed);
             Ok(())
+        }
+
+        fn prepare_manifest(&self, yaml: &str) -> Result<WorkloadSpec, ManifestError> {
+            matches!(yaml, "deployment-yaml" | "deployment-yaml-changed")
+                .then(|| WorkloadSpec {
+                    name: "serve".to_owned(),
+                    gpu_count: 2,
+                    kind: WorkloadKind::Deployment,
+                    manifest_yaml: Some(yaml.to_owned()),
+                })
+                .ok_or(ManifestError)
         }
     }
 
@@ -397,5 +512,46 @@ mod tests {
         assert!(matches!(canceled.status, JobStatus::Canceled));
         assert!(!applied);
         assert_eq!(fixture.deletes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn yaml_deployment_retry_reuses_the_record_and_rejects_changed_manifest() {
+        let fixture = Fixture::default();
+        let workloads = Workloads {
+            store: &fixture,
+            backend: &fixture,
+            cluster: "gpu",
+            owner: "user",
+        };
+        let request = Uuid::new_v4();
+        assert!(matches!(
+            workloads.submit_yaml("deployment-yaml", request).await,
+            Err(JobError::Unavailable)
+        ));
+        let id = fixture.saved.lock().unwrap().as_ref().unwrap().id;
+        assert_eq!(
+            fixture.saved.lock().unwrap().as_ref().unwrap().kind,
+            WorkloadKind::Deployment
+        );
+
+        let (created, fresh) = workloads
+            .submit_yaml("deployment-yaml", request)
+            .await
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(created.id, id);
+        let (replayed, fresh) = workloads
+            .submit_yaml("deployment-yaml", request)
+            .await
+            .unwrap();
+        assert!(!fresh);
+        assert_eq!(replayed.id, id);
+        assert!(matches!(
+            workloads
+                .submit_yaml("deployment-yaml-changed", request)
+                .await,
+            Err(JobError::RequestConflict)
+        ));
+        assert_eq!(fixture.creates.load(Ordering::Relaxed), 2);
     }
 }

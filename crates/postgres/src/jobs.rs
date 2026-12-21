@@ -1,9 +1,8 @@
 use async_trait::async_trait;
 use platform_application::{
     StoreError,
-    jobs::{JobRecord, JobStore, JobUpdate, LockedJob},
+    jobs::{JobRecord, JobStore, JobUpdate, LockedJob, WorkloadKind, WorkloadSpec},
 };
-use platform_domain::task::ValidatedSubmit;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -24,12 +23,19 @@ struct JobRow {
     id: Uuid,
     name: String,
     gpu_count: i16,
+    workload_kind: String,
+    manifest_yaml: Option<String>,
     job_uid: Option<String>,
     canceled: bool,
 }
 
 impl JobRow {
     fn record(self) -> Result<JobRecord, StoreError> {
+        let kind = match self.workload_kind.as_str() {
+            "job" => WorkloadKind::Job,
+            "deployment" => WorkloadKind::Deployment,
+            _ => return Err(StoreError::Invariant),
+        };
         Ok(JobRecord {
             id: self.id,
             name: self.name,
@@ -37,6 +43,8 @@ impl JobRow {
                 .gpu_count
                 .try_into()
                 .map_err(|_| StoreError::Invariant)?,
+            kind,
+            manifest_yaml: self.manifest_yaml,
             job_uid: self.job_uid,
             canceled: self.canceled,
         })
@@ -81,7 +89,7 @@ impl LockedJob for PgJobLock {
 impl JobStore for PgJobs {
     async fn list(&self, cluster: &str, owner: &str) -> Result<Vec<JobRecord>, StoreError> {
         let rows: Vec<JobRow> = sqlx::query_as(
-            "SELECT id, name, gpu_count, job_uid, canceled FROM cluster_jobs
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled FROM cluster_jobs
              WHERE cluster_id = $1 AND owner = $2 ORDER BY created_at, id",
         )
         .bind(cluster)
@@ -97,12 +105,13 @@ impl JobStore for PgJobs {
         cluster: &str,
         owner: &str,
         request_id: Uuid,
-        request: &ValidatedSubmit,
+        request: &WorkloadSpec,
     ) -> Result<Box<dyn LockedJob>, StoreError> {
         // Persist the stable ID before talking to Kubernetes so retries can recover it.
         sqlx::query(
-            "INSERT INTO cluster_jobs (id, cluster_id, owner, request_id, name, gpu_count)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (cluster_id, owner, request_id) DO NOTHING",
+            "INSERT INTO cluster_jobs (id, cluster_id, owner, request_id, name, gpu_count, workload_kind, manifest_yaml)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (cluster_id, owner, request_id) DO NOTHING",
         )
         .bind(Uuid::new_v4())
         .bind(cluster)
@@ -110,11 +119,13 @@ impl JobStore for PgJobs {
         .bind(request_id)
         .bind(&request.name)
         .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
+        .bind(request.kind.as_str())
+        .bind(&request.manifest_yaml)
         .execute(&self.pool)
         .await.map_err(database_error)?;
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let row: JobRow = sqlx::query_as(
-            "SELECT id, name, gpu_count, job_uid, canceled FROM cluster_jobs
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled FROM cluster_jobs
              WHERE cluster_id = $1 AND owner = $2 AND request_id = $3 FOR UPDATE",
         )
         .bind(cluster)
@@ -137,7 +148,7 @@ impl JobStore for PgJobs {
     ) -> Result<Option<Box<dyn LockedJob>>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let row: Option<JobRow> = sqlx::query_as(
-            "SELECT id, name, gpu_count, job_uid, canceled FROM cluster_jobs
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled FROM cluster_jobs
              WHERE id = $1 AND cluster_id = $2 AND owner = $3 FOR UPDATE",
         )
         .bind(id)

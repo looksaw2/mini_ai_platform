@@ -6,7 +6,10 @@ use std::{
 };
 
 use platform_application::{jobs::JobBackend, simulation::SimulationStore};
-use platform_domain::{cluster::NodeId, task::MAX_GPU_COUNT};
+use platform_domain::{
+    cluster::{NodeId, NodeLocation},
+    task::MAX_GPU_COUNT,
+};
 use platform_http::{Authentication, Cluster, ClusterKind, RouterConfig};
 use platform_kubernetes::{Kubernetes, KubernetesConfig};
 use platform_oidc::{OidcConfig, OidcProvider, endpoint};
@@ -27,6 +30,48 @@ struct Simulation {
     provider: Option<String>,
     region: Option<String>,
     initial_nodes: Option<BTreeMap<String, u16>>,
+    node_locations: Option<BTreeMap<String, LocationDefinition>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocationDefinition {
+    label: String,
+    region: Option<String>,
+    zone: Option<String>,
+    latitude: f64,
+    longitude: f64,
+}
+
+impl LocationDefinition {
+    fn convert(&self) -> Option<NodeLocation> {
+        if self.label.trim().is_empty()
+            || self.label.trim().len() > 128
+            || !self.latitude.is_finite()
+            || !(-90.0..=90.0).contains(&self.latitude)
+            || !self.longitude.is_finite()
+            || !(-180.0..=180.0).contains(&self.longitude)
+        {
+            return None;
+        }
+        Some(NodeLocation {
+            label: self.label.trim().to_owned(),
+            region: self
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            zone: self
+                .zone
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            latitude_microdegrees: Some((self.latitude * 1_000_000.0).round() as i32),
+            longitude_microdegrees: Some((self.longitude * 1_000_000.0).round() as i32),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -46,6 +91,7 @@ struct RealCluster {
     job_backoff_limit: i32,
     token_env: String,
     ca_pem_env: Option<String>,
+    node_locations: Option<BTreeMap<String, LocationDefinition>>,
 }
 
 fn cluster_definitions<T: serde::de::DeserializeOwned>(
@@ -57,6 +103,22 @@ fn cluster_definitions<T: serde::de::DeserializeOwned>(
         Err(env::VarError::NotPresent) => Ok(BTreeMap::new()),
         Err(_) => Err(invalid),
     }
+}
+
+fn valid_kubernetes_node_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
 }
 
 fn simulations() -> Result<BTreeMap<String, Simulation>, &'static str> {
@@ -73,6 +135,18 @@ fn simulations() -> Result<BTreeMap<String, Simulation>, &'static str> {
                     name.parse::<NodeId>().is_err() || capacity == 0 || capacity > MAX_GPU_COUNT
                 })
             })
+            || entry.node_locations.as_ref().is_some_and(|locations| {
+                locations.iter().any(|(name, location)| {
+                    name.parse::<NodeId>().is_err() || location.convert().is_none()
+                })
+            })
+            || entry
+                .initial_nodes
+                .as_ref()
+                .zip(entry.node_locations.as_ref())
+                .is_some_and(|(nodes, locations)| {
+                    locations.keys().any(|name| !nodes.contains_key(name))
+                })
         {
             return Err("invalid cluster, schema or initial_nodes in SIM_CLUSTERS_JSON");
         }
@@ -105,6 +179,24 @@ fn kubernetes() -> Result<(Vec<Cluster>, Backends), &'static str> {
             .map(env::var)
             .transpose()
             .map_err(|_| "missing Kubernetes CA environment value")?;
+        let node_locations = entry
+            .node_locations
+            .as_ref()
+            .map(|locations| {
+                locations
+                    .iter()
+                    .map(|(name, value)| {
+                        if !valid_kubernetes_node_name(name) {
+                            return Err(invalid);
+                        }
+                        value
+                            .convert()
+                            .map(|location| (name.clone(), location))
+                            .ok_or(invalid)
+                    })
+                    .collect::<Result<BTreeMap<_, _>, _>>()
+            })
+            .transpose()?;
         let config = KubernetesConfig {
             api_url: entry.api_url,
             namespace: entry.namespace,
@@ -113,6 +205,7 @@ fn kubernetes() -> Result<(Vec<Cluster>, Backends), &'static str> {
             job_command: entry.job_command,
             job_args: entry.job_args,
             job_backoff_limit: entry.job_backoff_limit,
+            node_locations: node_locations.unwrap_or_default(),
             request_timeout: Duration::from_secs(u64::from(
                 entry.request_timeout_seconds.unwrap_or(default_timeout),
             )),
@@ -228,7 +321,22 @@ pub async fn router(
                 .map_err(|_| "SIM_CLUSTERS_JSON: could not open or migrate configured schema")?
         };
         let store = PgStore::new(simulation_pool);
-        store.bind_simulation(&id, definition.initial_nodes.as_ref()).await
+        let node_locations = definition
+            .node_locations
+            .as_ref()
+            .map(|locations| {
+                locations
+                    .iter()
+                    .map(|(name, value)| {
+                        value
+                            .convert()
+                            .map(|location| (name.clone(), location))
+                            .ok_or("invalid node_locations")
+                    })
+                    .collect::<Result<BTreeMap<_, _>, _>>()
+            })
+            .transpose()?;
+        store.bind_simulation(&id, definition.initial_nodes.as_ref(), node_locations.as_ref()).await
             .map_err(|_| "SIM_CLUSTERS_JSON: schema is bound to another cluster or its inventory could not be initialized")?;
         catalog.push(Cluster {
             id: id.clone(),

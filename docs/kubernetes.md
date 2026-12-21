@@ -1,14 +1,16 @@
 # Kubernetes 接入设计
 
-本文描述由真实 GPU 集群执行任务的设计。当前可运行服务使用 PostgreSQL 保存模拟任务、排队和 GPU 占用。五问分别对应 D2.1.1–D2.2.2。
+本文描述由真实 GPU 集群执行任务的设计。模拟任务由 PostgreSQL 保存队列和 GPU 占用；真实集群支持平台表单生成 Job，也接受受管 `batch/v1 Job` 与 `apps/v1 Deployment` YAML。Kubernetes Scheduler 根据 Pod 请求放置，PostgreSQL 保存用户、清单、稳定任务 ID 和 Kubernetes UID，用于重试、查询和取消。
 
 ## D2.1.1 平台任务如何映射到 Job
 
-一个需要结束的训练任务对应命名空间中的一个 `batch/v1 Job`，由 Job 控制器创建 Pod。示例选择 `parallelism: 1`、`completions: 1`、`backoffLimit: 0` 和 `restartPolicy: Never`，一次运行一个 Pod，容器退出即结束探测。实际训练可以采用同一映射，镜像与运行参数在提交时明确提供。
+需要结束的训练任务对应命名空间中的一个 `batch/v1 Job`，由 Job 控制器创建 Pod。原表单继续按集群环境变量生成 Job；YAML 输入允许用户指定完整 Pod 模板。需要常驻的模型服务对应 `apps/v1 Deployment`，平台按 `replicas` × 每 Pod GPU 请求量显示资源需求，Deployment 达到期望可用副本数后显示运行中。Deployment 仍可取消，由平台删除 Deployment 并让控制器清理 Pod。
 
-平台用自身任务 UUID 生成稳定的 Job 名称，在 Job 和 Pod 模板复制任务标签。创建返回后，把 `{task_id, namespace, job_name, job_uid}` 写入 PostgreSQL。若创建回包丢失，按命名空间和稳定名称读回并核对任务标签，再补记 UID。后续用 Job UID 与 Pod 的控制者 `ownerReferences` 做关联。资源重建时同名对象可能有不同 UID，先对账再更新映射。
+YAML 只能提交单个 Job 或 Deployment，并且容器必须请求该集群配置的 GPU 扩展资源。平台覆盖对象名、namespace、管理标签和 Pod 任务标签；Deployment selector 也加入任务标签，以便稳定查询和归属检查。平台不允许特权容器、host network / PID / IPC、hostPath、Secret 挂载或引用、显式绑定节点或选择其他 ServiceAccount。API 只在 `KUBE_CLUSTERS_JSON` 指定的 namespace 创建受支持资源。
 
-[GPU Job 生成器](../examples/kubernetes/render_gpu_job.py) 从环境变量读取命名空间、镜像、资源名、卡数、任务 ID 和 Job 名称。按 [环境变量样例](../.env.example) 注入参数，运行 `python3 examples/kubernetes/render_gpu_job.py` 输出 Kubernetes Job。实际 GPU 分配结果以目标集群为准。[Kubernetes Job](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
+平台用自身任务 UUID 生成稳定的资源名称，在 Job / Deployment 和 Pod 模板复制任务标签。创建返回后，把 `{task_id, namespace, resource_kind, resource_name, resource_uid}` 写入 PostgreSQL。若创建回包丢失，按命名空间和稳定名称读回并核对任务标签，再补记 UID。取消按存储的资源类型读取并用 UID 前置条件删除。
+
+[GPU Job YAML 示例](../examples/kubernetes/gpu-job.yaml) 展示两卡 Job 的资源声明。[生成器](../examples/kubernetes/render_gpu_job.py) 从环境变量读取命名空间、镜像、资源名、卡数、任务 ID 和 Job 名称；按 [环境变量样例](../.env.example) 注入参数，运行 `python3 examples/kubernetes/render_gpu_job.py` 可生成受管 Job JSON。平台提交时会接管名称、namespace 和任务标签。实际 GPU 分配结果以目标集群为准。[Kubernetes Job](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
 
 ## D2.1.2 两卡任务怎样申请设备
 
@@ -25,6 +27,8 @@ Scheduler 比较同一节点可分配量与现有 Pod 请求，选择能容纳�
 | 选点 | 平台按同一队列和 Best Fit 处理 | Kubernetes Scheduler 绑定 Pod；示例留空 `nodeName` |
 | 卡的分配和回收 | 平台在同一事务重算模拟占用 | kubelet 与设备插件管理容器运行期间的设备 |
 | 结束与对账 | 人工完成或取消，PostgreSQL 记终态 | 真实完成依据 Job；平台发起取消、观察 Pod 停止并写终态 |
+
+YAML 提交 Job 和 Deployment 时，设备的最终选择和占用依然由 Kubernetes Scheduler、kubelet 与 device plugin 管理。Deployment 的 `availableReplicas` 用于前端状态，不代表平台自行锁住的卡数。
 
 模拟 Best Fit 及固定 4/2 库存留在模拟策略。真实模式沿用平台的受理与展示接口时，应以集群观察为设备事实。收到 Job 删除回包后继续确认受控 Pod 的状态，资源是否可重新使用以 kubelet 和集群观测为准。[Job 控制器与清理](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
 
@@ -62,4 +66,4 @@ kubectl -n "$K8S_NAMESPACE" get pod "$K8S_POD" -o yaml
 | 已有 `spec.nodeName`，容器 `waiting.reason=ImagePullBackOff` 或事件 `FailedMount` | 在已分配节点检查镜像引用、拉取凭据及卷绑定。若出现 sandbox 或设备错误，再检查节点运行时、kubelet 和插件事件。 |
 | 落点条件或事件缺失，二者相互矛盾 | 先重新读取 Pod 与 Job UID，核对观测时间并补齐条件和事件，然后决定下一步。 |
 
-离线执行 `python3 tests/test_kubernetes_manifest.py`，核对 Job、Pod 模板、任务标签、未固定节点和两卡资源声明。表中的 Pending、运行、失败、主动取消和 WATCH 恢复是文档走查场景。集群运行证据应另留目标对象条件、事件和实际设备分配结果。[Kubernetes GPU 调度](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/)
+离线执行 `cargo test --locked -p platform-kubernetes --lib`，确认仓库中的 YAML 示例可被平台解析；运行 `python3 tests/test_kubernetes_manifest.py`，核对 Job 生成器的 Job、Pod 模板、任务标签、未固定节点和两卡资源声明。表中的 Pending、运行、失败、主动取消和 WATCH 恢复是文档走查场景。集群运行证据应另留目标对象条件、事件和实际设备分配结果。[Kubernetes GPU 调度](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/)

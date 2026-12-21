@@ -1,5 +1,5 @@
 import { Activity, Layers3, ListTodo, Plus, RefreshCw, Server, Timer } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { mutate, readOverview, readSession, readClusters, logout, type Cluster, type ConsoleSession } from "./api";
 import { ConsoleHero, ConsoleNav } from "./components/ConsoleHeader";
 import { ConsoleSidebar } from "./components/ConsoleSidebar";
@@ -11,6 +11,8 @@ import { OperationFeedback, shouldRefresh, type Operation, type OperationResult 
 import { SubmitForm } from "./components/SubmitForm";
 import { TaskTable } from "./components/TaskTable";
 import { beginRead, initialReadState, settleRead } from "./overview-state";
+
+const Globe = lazy(() => import("./components/Globe").then(({ Globe }) => ({ default: Globe })));
 
 export default function App() {
   const [session, setSession] = useState<ConsoleSession | null>(null);
@@ -41,6 +43,7 @@ export default function App() {
 
   const selected = clusters.find((cluster) => cluster.id === selectedId)
     ?? clusters[0];
+  const kubernetesCluster = clusters.find((cluster) => cluster.kind === "kubernetes");
 
   return (
     <main className="mx-auto max-w-[96rem] px-4 pb-14 sm:px-8">
@@ -60,7 +63,8 @@ export default function App() {
           {error && <Notice>{error}</Notice>}
           {session?.enabled && !session.user && <ConsoleHero guest />}
           {selected && <Dashboard key={selected.id} cluster={selected} admin={session?.user?.admin === true}
-            onBusy={setBusy} />}
+            onBusy={setBusy} hasKubernetesCluster={Boolean(kubernetesCluster)}
+            onSelectKubernetes={() => { if (kubernetesCluster) setSelectedId(kubernetesCluster.id); }} />}
           {!catalogLoading && !selected && session && (!session.enabled || session.user) && !error &&
             <Notice>此部署没有配置可用集群。</Notice>}
         </div>
@@ -69,8 +73,9 @@ export default function App() {
   );
 }
 
-function Dashboard({ cluster, admin, onBusy }: {
+function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKubernetes }: {
   cluster: Cluster; admin: boolean; onBusy: (busy: boolean) => void;
+  hasKubernetesCluster: boolean; onSelectKubernetes: () => void;
 }) {
   const [read, setRead] = useState(initialReadState);
   const [busy, setBusy] = useState(false);
@@ -107,7 +112,7 @@ function Dashboard({ cluster, admin, onBusy }: {
     onBusy(true);
     setFeedback(null);
     try {
-      if (command.kind === "submit" && !simulation) {
+      if (command.kind === "submit") {
         const signature = JSON.stringify(command.input);
         if (pending.current?.signature !== signature) {
           pending.current = { signature, id: crypto.randomUUID() };
@@ -141,6 +146,9 @@ function Dashboard({ cluster, admin, onBusy }: {
       {read.phase === "stale" && <Notice>数据未刷新，当前显示上次成功读取的记录。</Notice>}
       {read.phase === "error" && <Notice>读取状态失败，请刷新重试。</Notice>}
       {loading && !snapshot && <p role="status" className="text-sm text-muted">正在读取任务和节点状态…</p>}
+      {snapshot && <Suspense fallback={<div role="status" className="min-h-80 animate-pulse rounded-2xl border border-line bg-canvas" /> }>
+        <Globe nodes={snapshot.nodes} />
+      </Suspense>}
       {snapshot && (
         <dl className="grid grid-cols-3 divide-x divide-line overflow-hidden rounded-2xl border border-line bg-white motion-safe:animate-enter">
           {[
@@ -171,7 +179,8 @@ function Dashboard({ cluster, admin, onBusy }: {
           <h2 id="submit-title" className="flex items-center gap-2 font-semibold">
             <Plus aria-hidden="true" className="size-4 text-forest" />新建任务
           </h2>
-          <SubmitForm busy={busy} onSubmit={(input) => void write({ kind: "submit", input })} />
+          <SubmitForm busy={busy} workloadMode={cluster.kind} hasKubernetesCluster={hasKubernetesCluster}
+            onSelectKubernetes={onSelectKubernetes} onSubmit={(input) => void write({ kind: "submit", input })} />
           {feedback?.operation === "submit" && <OperationFeedback {...feedback} />}
         </section>
       </div>

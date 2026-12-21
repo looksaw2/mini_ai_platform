@@ -2,7 +2,7 @@ use serde::Deserialize;
 use sqlx::types::Json;
 
 use platform_application::{StoreError, simulation::Snapshot};
-use platform_domain::cluster::NodeCapacity;
+use platform_domain::cluster::{NodeCapacity, NodeLocation};
 use sqlx::PgPool;
 
 use crate::{database_error, mutations::TaskRow};
@@ -12,6 +12,11 @@ struct NodeUsage {
     id: String,
     capacity: u16,
     allocated: i64,
+    location_label: Option<String>,
+    location_region: Option<String>,
+    location_zone: Option<String>,
+    latitude_microdegrees: Option<i32>,
+    longitude_microdegrees: Option<i32>,
 }
 
 impl TryFrom<NodeUsage> for NodeCapacity {
@@ -27,6 +32,13 @@ impl TryFrom<NodeUsage> for NodeCapacity {
                 .capacity
                 .checked_sub(allocated)
                 .ok_or(StoreError::Invariant)?,
+            location: row.location_label.map(|label| NodeLocation {
+                label,
+                region: row.location_region,
+                zone: row.location_zone,
+                latitude_microdegrees: row.latitude_microdegrees,
+                longitude_microdegrees: row.longitude_microdegrees,
+            }),
         })
     }
 }
@@ -39,7 +51,9 @@ pub(crate) async fn snapshot(pool: &PgPool) -> Result<Snapshot, StoreError> {
                     FROM tasks WHERE status = 'RUNNING'
                     GROUP BY assigned_node_id
                  ), node_usage AS (
-                    SELECT nodes.id, nodes.capacity, coalesce(usage_by_node.allocated, 0) AS allocated
+                    SELECT nodes.id, nodes.capacity, coalesce(usage_by_node.allocated, 0) AS allocated,
+                           nodes.location_label, nodes.location_region, nodes.location_zone,
+                           nodes.latitude_microdegrees, nodes.longitude_microdegrees
                     FROM nodes LEFT JOIN usage_by_node ON usage_by_node.assigned_node_id = nodes.id
                     WHERE nodes.active
                  )

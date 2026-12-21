@@ -93,5 +93,7 @@ jobs:
           printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum -c
           chmod +x kind kubectl
           printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
-      - name: Run isolated Keycloak and kind browser acceptance
+      - name: Build CLI for acceptance
+        run: cargo +stable build --locked --package mini_ai_cli --bin mini-ai
+      - name: Run isolated Keycloak, kind and CLI acceptance
         run: bash tests/ci/console-e2e.sh
