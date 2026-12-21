@@ -1,12 +1,10 @@
 import { expect, test } from "@playwright/test";
 import type { Overview } from "../../src/api-types";
-
-const api = process.env.E2E_API_BASE_URL;
-if (!api) throw new Error("Set E2E_API_BASE_URL for the current test fixture");
+import { simulationApi } from "./simulation";
 
 test("browser drives the scheduler and checks each visible transition against the API", async ({ page, request }) => {
   async function snapshot(): Promise<Overview> {
-    const response = await request.get(`${new URL(api!).origin}/api/v1/overview`);
+    const response = await request.get(`${simulationApi}/overview`);
     expect(response.ok()).toBeTruthy();
     return response.json();
   }
@@ -18,7 +16,7 @@ test("browser drives the scheduler and checks each visible transition against th
   async function submit(name: string, count: number) {
     await page.getByLabel("任务名称").fill(name);
     await page.getByLabel("GPU 卡数").fill(String(count));
-    const response = page.waitForResponse((res) => res.url().endsWith("/api/v1/clusters/simulation/tasks") && res.request().method() === "POST");
+    const response = page.waitForResponse((res) => new URL(res.url()).pathname === `${new URL(simulationApi).pathname}/tasks` && res.request().method() === "POST");
     await page.getByRole("button", { name: "提交任务" }).click();
     expect((await response).status()).toBe(201);
   }
@@ -45,7 +43,7 @@ test("browser drives the scheduler and checks each visible transition against th
     expect((await rejected).status()).toBe(422);
     await expect(page.getByRole("alert")).toContainText("超过单节点容量");
     for (const action of ["complete", "cancel"]) {
-      const missing = await request.post(`${api}/tasks/${crypto.randomUUID()}/${action}`);
+      const missing = await request.post(`${simulationApi}/tasks/${crypto.randomUUID()}/${action}`);
       expect(missing.status()).toBe(404);
       expect((await missing.json()).error.code).toBe("TASK_NOT_FOUND");
     }
@@ -95,7 +93,7 @@ test("browser drives the scheduler and checks each visible transition against th
 
   await test.step("独立会话先结束，陈旧页面收到 409 并刷新", async () => {
     const task = (await snapshot()).tasks.find(({ name }) => name === "候补丙")!;
-    const external = await request.post(`${new URL(api!).origin}/api/v1/tasks/${task.id}/complete`);
+    const external = await request.post(`${simulationApi}/tasks/${task.id}/complete`);
     expect(external.status()).toBe(200);
     await expect(row("候补丙")).toContainText("运行中");
     const conflict = page.waitForResponse((res) => res.url().endsWith(`/tasks/${task.id}/cancel`));

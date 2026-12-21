@@ -65,6 +65,7 @@ async fn run_browser(suite: &'static str, settings: &'static [(&str, &str)]) {
                 .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
                 .args(["--prefix", "web", "run", "test:e2e"])
                 .env("E2E_SUITE", suite)
+                .env("E2E_SIM_CLUSTER", "simulation")
                 .kill_on_drop(true)
                 .env("E2E_API_BASE_URL", &api.base_url)
                 .output(),

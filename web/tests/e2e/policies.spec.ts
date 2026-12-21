@@ -1,8 +1,7 @@
 import { expect, test } from "@playwright/test";
+import { simulationApi } from "./simulation";
 
 test("first fit, strict FIFO and external completion are visible without clicking refresh", async ({ page, request }) => {
-  const api = process.env.E2E_API_BASE_URL;
-  if (!api) throw new Error("Missing API fixture");
   const row = (name: string) => page.getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) });
   await page.goto("/");
   await page.getByLabel("任务名称").fill("首个任务");
@@ -14,13 +13,13 @@ test("first fit, strict FIFO and external completion are visible without clickin
 
   // A different client queues both requests even though node-b can fit the smaller one.
   for (const [name, gpu_count] of [["等待四卡", 4], ["等待一卡", 1]]) {
-    const response = await request.post(`${api}/tasks`, { data: { name, gpu_count } });
+    const response = await request.post(`${simulationApi}/tasks`, { data: { name, gpu_count } });
     expect(response.status()).toBe(201);
     expect((await response.json()).task.status).toBe("QUEUED");
   }
   await expect(row("等待四卡")).toContainText("等待中");
   await expect(row("等待一卡")).toContainText("等待中");
-  const completed = await request.post(`${api}/tasks/${task.id}/complete`);
+  const completed = await request.post(`${simulationApi}/tasks/${task.id}/complete`);
   expect(completed.status()).toBe(200);
   await expect(row("首个任务")).toContainText("已完成");
   await expect(row("等待四卡")).toContainText("node-a");

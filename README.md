@@ -58,7 +58,7 @@ graph TD
 | API | `WEB_REFRESH_INTERVAL_MS` | 默认 `0` 关闭定时刷新。设置为正数后，Web 按毫秒间隔拉取状态。 |
 | Vite 开发与预览 | `WEB_HOST`、`WEB_PORT`、`API_TARGET` | 监听地址与 API 上游源地址。端口占用时报错。 |
 | 集成测试 | `TEST_DATABASE_URL`、`TEST_BIND_ADDR` | 独立测试库与监听地址。测试账号需要创建、使用及清理隔离 schema 的权限；双进程夹具使用动态端口。 |
-| 直接运行浏览器或代理测试 | `E2E_WEB_BASE_URL`、`E2E_API_BASE_URL` | 同一轮独立夹具启动的 Web 和 API 地址。用 `cargo test -p mini_ai_platform --test web_runtime` 时由夹具注入。 |
+| 直接运行浏览器或代理测试 | `E2E_WEB_BASE_URL`、`E2E_API_BASE_URL`、`E2E_SIM_CLUSTER` | 同一轮独立夹具启动的 Web 和 API 地址，以及初始选中的模拟集群 ID（默认 `simulation`）。用 `cargo test -p mini_ai_platform --test web_runtime` 时由夹具注入。 |
 
 开发和测试使用不同 PostgreSQL 数据库。先复制 `.env.example` 为本地 `.env`，填写数据库连接，再用已配置的客户端身份创建开发 schema，例如 `CREATE SCHEMA mini_ai_dev;`，并确认连接身份可迁移它。`.env` 被 Git 忽略；Rust API 和 CLI 启动时加载它，已有 shell 环境变量优先。启动 Vite 前执行 `set -a; source .env; set +a`，使 Web 进程也收到这些环境变量。不要把含密码的配置纳入版本库。
 
@@ -106,7 +106,7 @@ python3 tests/test_kubernetes_manifest.py
 
 `cargo test --locked --workspace` 使用专用数据库和监听配置，覆盖真实 API、单进程及双进程竞态、实例交接、Web 代理和 Chromium。仅运行纯 Rust 单测可用 `cargo test --locked --workspace --lib`。仅运行浏览器与真实代理验收可用 `cargo test --locked -p mini_ai_platform --test web_runtime -- --nocapture`。
 
-Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署静态产物时，由服务端代理将同源的 `/api/v1` 路由到后端。
+使用 [Compose 发布版浏览器验收](deployment/docker/README.md#browser-acceptance-against-the-packaged-web-ui) 可直接验证静态页面、Nginx、API 和 PostgreSQL 的完整链路。Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署静态产物时，由服务端代理将同源的 `/api/v1` 路由到后端。
 
 ## GitHub Actions
 

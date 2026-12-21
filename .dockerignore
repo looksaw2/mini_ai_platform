@@ -8,3 +8,5 @@ web/playwright-report
 web/test-results
 .env
 .env.*
+**/.env
+**/.env.*

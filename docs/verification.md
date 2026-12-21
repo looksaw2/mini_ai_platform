@@ -1,8 +1,21 @@
 # 交付候选复验
 
-首次干净副本发现两套 Web 验收争用 Vite 项目锁。修复后重新从 Git 检出，按下表全量复验。复验源码与文档基线 `7583a91bc3b2e0880ae99927928ee8c2a3ddc41d`。本文件单独记录证据，最新本地交付 ref 为 `codex/docs/handoff`。
+首次干净副本发现两套 Web 验收争用 Vite 项目锁。修复后重新从 Git 检出，按下表全量复验。复验源码与文档基线 `7583a91bc3b2e0880ae99927928ee8c2a3ddc41d`。该历史交付 ref 为 `codex/docs/handoff`。当前候选见[交付清单](handoff.md)。
 
-## 环境
+## 调度策略与发布版浏览器联测
+
+实现基线为 `b110211`，浏览器验收随后改为调用所选集群的接口。默认 Compose 没有启用旧版无集群前缀的路由。原测试读取 `/api/v1/overview` 得到 404，而 `/api/v1/clusters/simulation/overview` 返回 200。现在页面请求和独立核对请求都使用带集群 ID 的接口。
+
+从干净检出按 [Compose 说明](../deployment/docker/README.md) 构建 API 和 Web 镜像。两套独立项目使用各自的临时凭据、数据库卷与随机本地端口。Chromium 通过 Nginx 访问发布版页面，结束后用 psql 检查 `tasks` 和 `simulated_gpus`。
+
+| 场景 | 页面与接口 | 数据库读回 |
+|---|---|---|
+| 默认模拟集群 | 4、2、1 卡排队补位，另一个标签页重复完成和取消，过期操作返回 409 | 4 卡和 1 卡已完成，2 卡已取消。node-a、node-b 分别占用 0/4、0/2。 |
+| 自定义集群 `qa-sim` | First Fit、严格 FIFO、150 ms 刷新、Deployment 使用 `vendor.test/accel` | 首个 2 卡任务已完成，后续 4、1、1 卡运行。两台节点分别占用 4/4 和 2/2。 |
+
+[策略对比](scheduling-policies.md) 记录双 API 吞吐和碎片测试。独立的 Keycloak 与 kind 夹具通过六个浏览器场景，覆盖普通账号、管理员节点操作、模拟清单以及真实 Job 和 Deployment 的创建、重放与取消。CLI 重试同一请求只创建一个 Job。kind 节点使用 4 和 2 单位模拟扩展资源。
+
+## 历史基线环境
 
 Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3.14.10，PyYAML 6.0.5。使用 Playwright 自带 Chromium。专用 PostgreSQL 测试库与开发环境隔离，每个用例创建及清理独立 schema。测试由 `TEST_DATABASE_URL` 与 `TEST_BIND_ADDR` 注入；程序启动的配置和浏览器测试地址均由夹具传递。
 
@@ -44,7 +57,7 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 
 ## M10 用户追加范围复验
 
-本节记录独立分支 `codex/implement/m10-console-clusters` 的实现提交 `0cdc8a212727a654d5779ed8e269bbee4956afc3`；该分支已推送并提交为[草稿 PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)，仍需用户逐 PR 人工审批。M10 以 M2–M7 已在 main 为前置，不改变 M0–M9 编号。
+本节记录独立分支 `codex/implement/m10-console-clusters` 的实现提交 `0cdc8a212727a654d5779ed8e269bbee4956afc3`；该分支已通过 [PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1) 合入 `main`，合并提交为 `0f447a7`。M10 以 M2–M7 已在 main 为前置，不改变 M0–M9 编号。
 
 | 检查 | 实际结果 |
 |---|---|
