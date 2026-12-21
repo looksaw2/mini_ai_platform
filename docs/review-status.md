@@ -12,11 +12,12 @@
 | M5 | `codex/feat/console` | `4a263a4093a363a463278e1048afad8c036d7a34` | M2–M4 | Web T12a、组件与真实浏览器 | 待审 |
 | M6 | `codex/feat/console` | `4a263a4093a363a463278e1048afad8c036d7a34` | M2–M4 | 核心验收与跨模块复验 | 待审 |
 | M7 | `codex/docs/kubernetes` | `972352af2a93d269e113ed6633f2af1ea55d6c6e` | M0 | 设计五问、离线清单检查 | 待审 |
+| M10 | `codex/implement/m10-console-clusters` | `0cdc8a212727a654d5779ed8e269bbee4956afc3` | M2–M7（已在 main） | [PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)；Keycloak + kind 浏览器验收、CLI、Rust/Web 测试与构建，见[复验记录](verification.md#m10-用户追加范围复验) | 草稿，待用户逐 PR 审批 |
 
-M9 的本地候选为 `codex/docs/handoff`，当前完整 SHA 以该分支为准。[分支复验记录](verification.md#分支候选复验)关联各组候选的实际结果。M8 在 M6 后由用户决定是否纳入。工作区当前没有配置 Git 远端，远端链接和审批记录待补。
+M9 的历史本地候选为 `codex/docs/handoff`，该分支的复验结果见[分支复验记录](verification.md#分支候选复验)。M8 在 M6 后由用户决定是否纳入。M10 由用户后来追加，独立分支从 `471b321` 的 main 基线创建，代码提交已推送至 `origin` 并建立[草稿 PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)。表中 SHA 是实现及验收对应的代码提交；PR 后续仅补充本交付记录。PR 尚未合并，等待用户按该 PR 的当前 head 人工审批。
 
 ## 审阅与签收记录
 
 每个 PR 提交审阅前填入实际远端链接、完整候选 SHA、直接前置的合并 SHA 和当前候选的验证记录。批准或退回由用户填写并绑定同一 SHA。若候选变更影响已审内容，重新运行受影响的用例并提交新候选审批。
 
-M9 至少等待 M5–M6 和 M7 的 PR 合入。用户选做 M8 时追加其合并 SHA 和证据。最终交付回读以交付 SHA 为准，历史 PR 的测试结果用于追溯。
+M9 至少等待 M5–M6 和 M7 的 PR 合入。用户选做 M8 时追加其合并 SHA 和证据；最终交付纳入 M10 时，还须核对 M10 当前候选。最终交付回读以交付 SHA 为准，历史 PR 的测试结果用于追溯。

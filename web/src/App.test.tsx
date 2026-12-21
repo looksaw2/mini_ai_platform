@@ -94,3 +94,19 @@ it("selects configured clusters from the sidebar and isolates displayed snapshot
     "/api/v1/auth/session", "/api/v1/clusters", "/api/v1/clusters/local-lab/overview", "/api/v1/clusters/eks-prod/overview",
   ]);
 });
+
+it("shows GPU location markers and a position on the homepage globe", async () => {
+  const located = {
+    tasks: [],
+    nodes: [{ name: "worker-london", total: 4, allocated: 0, free: 4,
+      location: { label: "London", region: "eu-west", zone: "eu-west-2a", latitude: 51.5, longitude: -0.12 } }],
+  };
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ enabled: false, user: null }))
+    .mockResolvedValueOnce(Response.json([simulation]))
+    .mockResolvedValueOnce(Response.json(located));
+  vi.stubGlobal("fetch", fetch);
+  render(<App />);
+  expect(await screen.findByRole("heading", { name: "GPU 节点分布" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "worker-london，London，4 张 GPU" })).toBeTruthy();
+});

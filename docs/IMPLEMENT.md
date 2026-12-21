@@ -868,3 +868,20 @@
 
 - [ ] 先编写并执行测试，或按用例做文档走查。
 - [ ] 完成本项交付，复验并保留候选证据。
+
+## M10　用户追加的平台扩展
+
+**直接前置**　M2–M7（当前 `main` 已包含这些基线）。M10 使用独立分支 `codex/implement/m10-console-clusters` 和独立 PR；用户对具体候选版本逐 PR 审批。
+
+| 验收用例 | 操作 | 预期结果 |
+|---|---|---|
+| `simulated_node_yaml_lifecycle` | 管理员在模拟集群提交节点 YAML，再改容量并删除；普通用户尝试修改。 | 管理员操作生效并更新 GPU 位置，普通用户由服务端拒绝；模拟节点配置保存到 PostgreSQL。 |
+| `simulated_workload_yaml_idempotency` | 在模拟集群上传 Job 与 Deployment YAML，以同一请求标识重试，再取消。 | YAML 被解析成平台 GPU 任务，副本 GPU 数计入需求；重试只返回原任务，不重复分配。 |
+| `kubernetes_workload_yaml_idempotency` | 在 kind 上传 Job 与 Deployment YAML，重放提交并取消。 | 真实集群中各创建一个对应对象；重试不产生第二个对象，取消删除受管理对象。 |
+| `cli_submit_status` | CLI 经 Keycloak 获取身份，提交 YAML、用相同 request id 重试并查询状态。 | 输出一个稳定任务 ID；数据库及集群里只有一个任务，状态查询返回 API 实际结果。 |
+| `cluster_location_configuration` | 从环境变量配置模拟与真实集群的 provider、region 及节点位置。 | 侧边栏显示所选集群来源，GPU 节点经 API 返回坐标并显示在地球上；真实容量读取 Kubernetes。 |
+
+**验证入口**　`TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --locked --workspace`；`cargo clippy --locked --workspace --all-targets -- -D warnings`；在 `web/` 中运行 `npm test -- --run`、`npx tsc --noEmit` 和 `npm run build`；`python3 tests/test_kubernetes_manifest.py`。真实 Keycloak/kind 端到端场景运行 `tests/ci/console-e2e.sh`，需要 Docker、kind、kubectl 和隔离 PostgreSQL。
+
+- [ ] 验收用例先于实现并保留红绿证据。
+- [ ] 全量测试、PR 证据及人工审批对应同一个 M10 候选 commit。

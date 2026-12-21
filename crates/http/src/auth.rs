@@ -34,10 +34,19 @@ impl Authentication {
     }
 
     async fn identity(&self, headers: &HeaderMap) -> Result<Option<Identity>, ApiError> {
-        let Some(id) = cookie_id(headers, "console_session") else {
-            return Ok(None);
-        };
-        Ok(self.sessions.identity(id, self.provider.issuer()).await?)
+        if let Some(id) = cookie_id(headers, "console_session")
+            && let Some(user) = self.sessions.identity(id, self.provider.issuer()).await?
+        {
+            return Ok(Some(user));
+        }
+        match bearer_token(headers) {
+            Some(token) => match self.provider.authenticate_access_token(token).await {
+                Ok(user) => Ok(Some(user)),
+                Err(IdentityError::InvalidLogin) => Ok(None),
+                Err(error) => Err(error.into()),
+            },
+            None => Ok(None),
+        }
     }
 
     fn require_origin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -50,6 +59,12 @@ impl Authentication {
         }
         Ok(())
     }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.trim().is_empty()).then_some(token.trim())
 }
 
 fn cookie_id(headers: &HeaderMap, name: &str) -> Option<Uuid> {
@@ -101,7 +116,7 @@ pub(super) async fn require_session(
     next: Next,
 ) -> Result<Response, ApiError> {
     if let Some(auth) = &state.auth {
-        if !request.method().is_safe() {
+        if !request.method().is_safe() && bearer_token(request.headers()).is_none() {
             auth.require_origin(request.headers())?;
         }
         let identity = auth

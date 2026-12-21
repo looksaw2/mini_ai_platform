@@ -6,6 +6,15 @@ export interface TaskView {
   gpu_count: number;
   status: ApiTaskStatus;
   current_node: string | null;
+  kind?: "Job" | "Deployment";
+}
+
+export interface NodeLocation {
+  label: string;
+  region: string | null;
+  zone: string | null;
+  latitude: number | null;
+  longitude: number | null;
 }
 
 export interface NodeView {
@@ -13,6 +22,7 @@ export interface NodeView {
   total: number;
   allocated?: number;
   free?: number;
+  location?: NodeLocation | null;
 }
 
 export interface Overview {

@@ -7,6 +7,11 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    // Local development can keep process settings in the ignored .env file.
+    // Variables already exported by the caller take precedence.
+    if std::env::var_os("MINI_AI_DISABLE_DOTENV").is_none() {
+        let _ = dotenvy::dotenv();
+    }
     if let Err(message) = run().await {
         eprintln!("{message}");
         return std::process::ExitCode::FAILURE;

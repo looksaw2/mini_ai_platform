@@ -59,7 +59,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-export E2E_KUBECONFIG="$kubeconfig" E2E_JOB_NAMESPACE=console-jobs E2E_JOB_CLUSTER=kind-console
+export E2E_KUBECONFIG="$kubeconfig" E2E_JOB_NAMESPACE=console-jobs E2E_JOB_CLUSTER=kind-console E2E_KIND_NAME="$name"
 export E2E_GPU_RESOURCE=example.test/mock-gpu E2E_JOB_BACKOFF_LIMIT=1
 k=("$E2E_KUBECTL" --kubeconfig "$kubeconfig")
 cat > "$lab/kind.yaml" <<'YAML'
@@ -103,6 +103,9 @@ metadata:
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
     verbs: ["get", "list", "create", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -150,7 +153,8 @@ web_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0
 export WEB_HOST=127.0.0.1 WEB_PORT="$web_port"
 export APP_PUBLIC_URL="http://$WEB_HOST:$WEB_PORT" E2E_WEB_BASE_URL="http://$WEB_HOST:$WEB_PORT"
 export DATABASE_URL="$TEST_DATABASE_URL" DB_SCHEMA="$schema" BIND_ADDR=127.0.0.1:0
-export OIDC_CLIENT_ID=mini-ai-console OIDC_ADMIN_GROUP=/gpu-admins E2E_ADMIN_USERNAME=gpu-admin
+export MINI_AI_DISABLE_DOTENV=1 OIDC_CLIENT_ID=mini-ai-console OIDC_ADMIN_GROUP=/gpu-admins OIDC_GROUPS_CLAIM=groups
+export E2E_ADMIN_USERNAME=gpu-admin E2E_CLI_CLIENT_ID=mini-ai-cli
 OIDC_CLIENT_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 E2E_ADMIN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 export OIDC_CLIENT_SECRET E2E_ADMIN_PASSWORD
@@ -170,17 +174,28 @@ config = {
         "groups": [env["OIDC_ADMIN_GROUP"]],
         "credentials": [{"type": "password", "value": env["E2E_ADMIN_PASSWORD"]}],
     }],
-    "clients": [{
-        "clientId": env["OIDC_CLIENT_ID"], "protocol": "openid-connect", "enabled": True,
-        "publicClient": False, "secret": env["OIDC_CLIENT_SECRET"], "standardFlowEnabled": True,
-        "directAccessGrantsEnabled": False,
-        "redirectUris": [env["APP_PUBLIC_URL"] + "/api/v1/auth/callback"],
-        "attributes": {"pkce.code.challenge.method": "S256"},
-        "protocolMappers": [{
-            "name": "groups", "protocol": "openid-connect", "protocolMapper": "oidc-group-membership-mapper",
-            "config": {"claim.name": "groups", "full.path": "true", "userinfo.token.claim": "true"},
-        }],
-    }],
+    "clients": [
+        {
+            "clientId": env["OIDC_CLIENT_ID"], "protocol": "openid-connect", "enabled": True,
+            "publicClient": False, "secret": env["OIDC_CLIENT_SECRET"], "standardFlowEnabled": True,
+            "directAccessGrantsEnabled": False,
+            "redirectUris": [env["APP_PUBLIC_URL"] + "/api/v1/auth/callback"],
+            "attributes": {"pkce.code.challenge.method": "S256"},
+            "protocolMappers": [{
+                "name": "groups", "protocol": "openid-connect", "protocolMapper": "oidc-group-membership-mapper",
+                "config": {"claim.name": "groups", "full.path": "true", "userinfo.token.claim": "true"},
+            }],
+        },
+        {
+            "clientId": env["E2E_CLI_CLIENT_ID"], "protocol": "openid-connect", "enabled": True,
+            "publicClient": True, "standardFlowEnabled": False, "directAccessGrantsEnabled": True,
+            "attributes": {"oauth2.device.authorization.grant.enabled": "true"},
+            "protocolMappers": [{
+                "name": "groups", "protocol": "openid-connect", "protocolMapper": "oidc-group-membership-mapper",
+                "config": {"claim.name": "groups", "full.path": "true", "userinfo.token.claim": "true"},
+            }],
+        },
+    ],
 }
 realm = Path(sys.argv[1])
 realm.write_text(json.dumps(config))
@@ -206,6 +221,15 @@ wait_for_url() {
   return 1
 }
 wait_for_url "$OIDC_ISSUER_URL/.well-known/openid-configuration"
+admin_access_token="$(curl -fsS --max-time 5 -X POST "$OIDC_ISSUER_URL/protocol/openid-connect/token" \
+  --data-urlencode grant_type=password --data-urlencode "client_id=$E2E_CLI_CLIENT_ID" \
+  --data-urlencode 'scope=openid profile' \
+  --data-urlencode "username=$E2E_ADMIN_USERNAME" --data-urlencode "password=$E2E_ADMIN_PASSWORD" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
+curl -fsS --max-time 5 "$OIDC_ISSUER_URL/protocol/openid-connect/userinfo" \
+  -H "Authorization: Bearer $admin_access_token" \
+  | python3 -c 'import json,sys; info=json.load(sys.stdin); groups=info.get("groups", []); assert "/gpu-admins" in groups, f"Keycloak userinfo groups missing administrator group: {groups!r}"'
+unset admin_access_token
 
 CI_CLUSTER_API_URL="$("${k[@]}" config view --raw -o jsonpath='{.clusters[0].cluster.server}')"
 CI_CLUSTER_TOKEN="$("${k[@]}" -n "$E2E_JOB_NAMESPACE" create token console-api --duration=30m)"
@@ -215,7 +239,11 @@ SIM_CLUSTERS_JSON="$(python3 - <<'PY'
 import json
 import os
 print(json.dumps({"simulation": {"label": "CI simulation", "schema": os.environ["DB_SCHEMA"],
-                                  "initial_nodes": {"node-a": 4, "node-b": 2}}}))
+                                  "initial_nodes": {"node-a": 4, "node-b": 2},
+                                  "node_locations": {
+                                      "node-a": {"label": "Seattle", "region": "us-west", "latitude": 47.61, "longitude": -122.33},
+                                      "node-b": {"label": "Singapore", "region": "ap-southeast", "latitude": 1.35, "longitude": 103.82}
+                                  }}}))
 PY
 )"
 KUBE_CLUSTERS_JSON="$(python3 - <<'PY'
@@ -226,6 +254,10 @@ print(json.dumps({env["E2E_JOB_CLUSTER"]: {
     "label": "CI kind", "api_url": env["CI_CLUSTER_API_URL"], "namespace": env["E2E_JOB_NAMESPACE"],
     "gpu_resource": env["E2E_GPU_RESOURCE"], "job_image": env["CI_JOB_IMAGE"],
     "job_command": ["/bin/sleep", "600"], "job_backoff_limit": int(env["E2E_JOB_BACKOFF_LIMIT"]),
+    "node_locations": {
+        f"{env['E2E_KIND_NAME']}-worker": {"label": "Seattle", "region": "us-west", "latitude": 47.61, "longitude": -122.33},
+        f"{env['E2E_KIND_NAME']}-worker2": {"label": "Singapore", "region": "ap-southeast", "latitude": 1.35, "longitude": 103.82}
+    },
     "token_env": "CI_CLUSTER_TOKEN", "ca_pem_env": "CI_CLUSTER_CA",
 }}))
 PY
@@ -251,4 +283,52 @@ JS
 (cd "$web_copy" && exec node node_modules/vite/bin/vite.js) > "$lab/web.log" 2>&1 &
 web_pid=$!
 wait_for_url "$APP_PUBLIC_URL/api/v1/auth/session" "$web_pid"
-(cd web && node node_modules/@playwright/test/cli.js test tests/e2e/console.spec.ts --trace off)
+playwright_args=(test tests/e2e/console.spec.ts --trace off)
+if [[ -n "${E2E_GREP:-}" ]]; then playwright_args+=(--grep "$E2E_GREP"); fi
+(cd web && node node_modules/@playwright/test/cli.js "${playwright_args[@]}")
+
+cli_binary="$(realpath "${CARGO_TARGET_DIR:-target}/debug/mini-ai")"
+test -x "$cli_binary"
+export MINI_AI_API_URL="$APP_PUBLIC_URL" OIDC_CLI_CLIENT_ID="$E2E_CLI_CLIENT_ID"
+MINI_AI_ACCESS_TOKEN="$(curl -fsS --max-time 5 -X POST "$OIDC_ISSUER_URL/protocol/openid-connect/token" \
+  --data-urlencode grant_type=password --data-urlencode "client_id=$E2E_CLI_CLIENT_ID" \
+  --data-urlencode 'scope=openid profile' \
+  --data-urlencode "username=$E2E_ADMIN_USERNAME" --data-urlencode "password=$E2E_ADMIN_PASSWORD" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
+export MINI_AI_ACCESS_TOKEN
+cat > "$lab/cli-job.yaml" <<YAML
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cli-workload
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: workload
+          image: $CI_JOB_IMAGE
+          command: ["/bin/sleep"]
+          args: ["600"]
+          resources:
+            requests:
+              $E2E_GPU_RESOURCE: 1
+            limits:
+              $E2E_GPU_RESOURCE: 1
+YAML
+request_id=9e3284f0-7314-42a4-980a-b38145284b11
+submission="$("$cli_binary" submit --cluster "$E2E_JOB_CLUSTER" --file "$lab/cli-job.yaml" --request-id "$request_id")"
+task_id="$(sed -n 's/^id: //p' <<<"$submission")"
+[[ "$task_id" =~ ^[0-9a-f-]{36}$ ]]
+replay="$("$cli_binary" submit --cluster "$E2E_JOB_CLUSTER" --file "$lab/cli-job.yaml" --request-id "$request_id")"
+[[ "$(sed -n 's/^id: //p' <<<"$replay")" == "$task_id" ]]
+status_output=
+for ((attempt=0; attempt<30; attempt++)); do
+  status_output="$("$cli_binary" status --cluster "$E2E_JOB_CLUSTER" --task "$task_id")"
+  if grep -q '^status: RUNNING$' <<<"$status_output"; then break; fi
+  sleep 1
+done
+grep -q '^status: RUNNING$' <<<"$status_output"
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get jobs -l "mini-ai-platform-task=$task_id" -o name | wc -l)" -eq 1 ]]
+printf 'CLI YAML submit, idempotent replay, status lookup and single Job checks passed.\n'

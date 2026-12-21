@@ -16,6 +16,7 @@ fn application(database_url: &str, schema: &str) -> Command {
     command
         .env_clear()
         .env("DATABASE_URL", database_url)
+        .env("MINI_AI_DISABLE_DOTENV", "1")
         .env("DB_SCHEMA", schema)
         .env(
             "SIM_CLUSTERS_JSON",
@@ -299,7 +300,7 @@ async fn configured_simulated_clusters_isolate_nodes_tasks_and_idempotency() {
             child.kill().await.unwrap();
 
             let store = platform_postgres::PgStore::new(store_for_probe(&url, &secondary).await);
-            store.change_node(&"worker".parse().unwrap(), Some(10)).await.unwrap();
+            store.change_node(&"worker".parse().unwrap(), Some(10), None).await.unwrap();
             inventory["sim-edge"]["initial_nodes"]["worker"] = serde_json::json!(16);
 
             let (mut restarted, base) = launch(&inventory).await;

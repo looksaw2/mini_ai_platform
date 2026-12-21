@@ -4,7 +4,7 @@ use platform_application::{
     simulation::{EndResult, SimulationStore, Snapshot, SubmitResult},
 };
 use platform_domain::{
-    cluster::{NodeId, NodeSpec, node_capacities},
+    cluster::{NodeId, NodeLocation, NodeSpec, node_capacities},
     task::{
         EndDecision, FinishAction, InputError, Task, TaskId, TaskStatus, ValidatedSubmit,
         decide_end,
@@ -47,6 +47,7 @@ impl PgStore {
         &self,
         cluster_id: &str,
         initial_nodes: Option<&std::collections::BTreeMap<String, u16>>,
+        node_locations: Option<&std::collections::BTreeMap<String, NodeLocation>>,
     ) -> Result<(), StoreError> {
         let mut transaction = self.begin_write().await?;
         let registered: Option<String> = sqlx::query_scalar(
@@ -73,13 +74,41 @@ impl PgStore {
                 for (name, &capacity) in initial_nodes {
                     let capacity =
                         i16::try_from(capacity).map_err(|_| StoreError::InvalidNodeCapacity)?;
-                    sqlx::query("INSERT INTO nodes (id, capacity) VALUES ($1, $2)")
+                    let location = node_locations.and_then(|locations| locations.get(name));
+                    sqlx::query(
+                        "INSERT INTO nodes (id, capacity, location_label, location_region, location_zone,
+                                            latitude_microdegrees, longitude_microdegrees)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    )
                         .bind(name)
                         .bind(capacity)
+                        .bind(location.map(|value| value.label.as_str()))
+                        .bind(location.and_then(|value| value.region.as_deref()))
+                        .bind(location.and_then(|value| value.zone.as_deref()))
+                        .bind(location.and_then(|value| value.latitude_microdegrees))
+                        .bind(location.and_then(|value| value.longitude_microdegrees))
                         .execute(&mut *transaction)
                         .await
                         .map_err(database_error)?;
                 }
+            }
+        }
+        if let Some(node_locations) = node_locations {
+            for (name, location) in node_locations {
+                sqlx::query(
+                    "UPDATE nodes SET location_label = $2, location_region = $3, location_zone = $4,
+                                      latitude_microdegrees = $5, longitude_microdegrees = $6
+                     WHERE id = $1",
+                )
+                .bind(name)
+                .bind(&location.label)
+                .bind(&location.region)
+                .bind(&location.zone)
+                .bind(location.latitude_microdegrees)
+                .bind(location.longitude_microdegrees)
+                .execute(&mut *transaction)
+                .await
+                .map_err(database_error)?;
             }
         }
         sqlx::query("INSERT INTO simulation_inventory_binding (cluster_id) VALUES ($1)")
@@ -148,7 +177,12 @@ impl SimulationStore for PgStore {
         finish_transaction(transaction, result).await
     }
 
-    async fn change_node(&self, id: &NodeId, capacity: Option<u16>) -> Result<(), StoreError> {
+    async fn change_node(
+        &self,
+        id: &NodeId,
+        capacity: Option<u16>,
+        location: Option<NodeLocation>,
+    ) -> Result<(), StoreError> {
         let capacity = capacity
             .map(|value| {
                 i16::try_from(value)
@@ -167,9 +201,20 @@ impl SimulationStore for PgStore {
             }
             if let Some(capacity) = capacity {
                 sqlx::query(
-                    "INSERT INTO nodes (id, capacity) VALUES ($1, $2)
-                     ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity, active = TRUE",
-                ).bind(id.as_str()).bind(capacity).execute(&mut *transaction).await.map_err(database_error)?;
+                    "INSERT INTO nodes (id, capacity, location_label, location_region, location_zone,
+                                        latitude_microdegrees, longitude_microdegrees)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity, active = TRUE,
+                         location_label = EXCLUDED.location_label, location_region = EXCLUDED.location_region,
+                         location_zone = EXCLUDED.location_zone, latitude_microdegrees = EXCLUDED.latitude_microdegrees,
+                         longitude_microdegrees = EXCLUDED.longitude_microdegrees",
+                ).bind(id.as_str()).bind(capacity)
+                 .bind(location.as_ref().map(|value| value.label.as_str()))
+                 .bind(location.as_ref().and_then(|value| value.region.as_deref()))
+                 .bind(location.as_ref().and_then(|value| value.zone.as_deref()))
+                 .bind(location.as_ref().and_then(|value| value.latitude_microdegrees))
+                 .bind(location.as_ref().and_then(|value| value.longitude_microdegrees))
+                 .execute(&mut *transaction).await.map_err(database_error)?;
             } else if sqlx::query("UPDATE nodes SET active = FALSE WHERE id = $1")
                 .bind(id.as_str()).execute(&mut *transaction).await.map_err(database_error)?.rows_affected() == 0
             {
@@ -333,6 +378,7 @@ async fn schedule_pending(connection: &mut PgConnection) -> Result<(), StoreErro
             Ok(NodeSpec {
                 id: id.parse().map_err(|_| StoreError::Invariant)?,
                 capacity: capacity.try_into().map_err(|_| StoreError::Invariant)?,
+                location: None,
             })
         })
         .collect::<Result<Vec<_>, StoreError>>()?;

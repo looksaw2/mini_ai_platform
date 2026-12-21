@@ -1,6 +1,6 @@
 # Mini AI Computing Platform
 
-用浏览器提交 GPU 任务、查看等待与节点占用，并完成或取消模拟任务。登录后可切换到预配置的 Kubernetes 集群，查看 GPU 容量并提交或取消 Job。模拟库存由 `SIM_CLUSTERS_JSON` 的初始节点配置建立，管理员可在控制台增删节点、调整容量。申请只在同一节点足额分配。调度从数据库受理序号最早的任务开始扫描，临时放不下的任务保留原位；每次分配按 Best Fit，余量并列时按节点名称。
+用浏览器提交 GPU 任务、查看等待与节点占用，并完成或取消模拟任务。模拟集群和真实 Kubernetes 集群都能提交或上传 Job / Deployment YAML：Mock 从 Pod GPU 请求与 `parallelism` / `replicas` 计算 GPU 数并模拟调度，真实集群则创建 Kubernetes 工作负载。模拟节点可配置地点和经纬度，首页地球会显示可定位的 GPU 节点。模拟库存由 `SIM_CLUSTERS_JSON` 的初始节点配置建立，管理员可在控制台增删节点、调整容量。申请只在同一节点足额分配。调度从数据库受理序号最早的任务开始扫描，临时放不下的任务保留原位；每次分配按 Best Fit，余量并列时按节点名称。
 
 Rust/Axum 提供 HTTP，SQLx/PostgreSQL 保存任务和跨进程调度锁。提交、结束、释放和补位在同一写事务处理；节点占用与任务列表来自一份快照。React 前端走同源 `/api/v1`，Vite 开发服务通过环境配置代理。API 进程可以使用同一个 schema 互相接替。
 
@@ -10,12 +10,13 @@ Rust/Axum 提供 HTTP，SQLx/PostgreSQL 保存任务和跨进程调度锁。提�
 | --- | --- |
 | `platform-domain` | 任务状态、节点容量和输入规则。 |
 | `platform-scheduler` | Best Fit 和跳过暂时无法放置的队首，计算过程只读取领域数据。 |
-| `platform-application` | 模拟任务、登录会话、Kubernetes Job 所需的接口，以及 Job 提交和取消用例。 |
+| `platform-application` | 模拟任务、登录会话、Kubernetes workload 接口，以及持久化提交、重试和取消用例。 |
 | `platform-postgres` | SQLx、迁移、模拟调度事务、Job 记录和会话持久化。 |
 | `platform-oidc` | OIDC 协议、授权码交换、令牌和用户信息校验。 |
 | `platform-kubernetes` | Kubernetes API、Job 清单、节点和 Job 状态读取。 |
 | `platform-http` | Axum 路由、认证中间件、API 请求与响应。运行时接收应用层接口。 |
 | `mini_ai_platform` | 读取环境配置，组装适配器并启动服务。 |
+| `mini_ai_cli` | Keycloak 设备码登录，提交 workload YAML，并按任务 ID 查询状态。 |
 
 ```mermaid
 graph TD
@@ -32,7 +33,9 @@ graph TD
     App --> Domain
 ```
 
-模拟调度的幂等键、任务状态和容量分配仍共用 PostgreSQL 事务。Job 记录的锁也覆盖同一次 Kubernetes 提交或取消。迁移保存在根目录 `migrations/`，发布二进制仍名为 `mini_ai_platform`。前端位于 `web/`。
+模拟调度的幂等键、任务状态和容量分配仍共用 PostgreSQL 事务。Kubernetes Job / Deployment 记录的锁也覆盖同一次提交或取消。迁移保存在根目录 `migrations/`，发布二进制仍名为 `mini_ai_platform`。前端位于 `web/`。
+
+模拟调度用 Best Fit 让本次分配后剩余卡数最少的节点先接任务，尽量保留完整的大节点给大任务；队列按受理顺序扫描，但暂时放不下的队首会跳过，以免小任务闲置其他节点。代价是持续到来的小任务可能延长大任务等待。
 
 ## 准备环境
 
@@ -47,17 +50,21 @@ graph TD
 | 集成测试 | `TEST_DATABASE_URL`、`TEST_BIND_ADDR` | 独立测试库与监听地址。测试账号需要创建、使用及清理隔离 schema 的权限；双进程夹具使用动态端口。 |
 | 直接运行浏览器或代理测试 | `E2E_WEB_BASE_URL`、`E2E_API_BASE_URL` | 同一轮独立夹具启动的 Web 和 API 地址。用 `cargo test -p mini_ai_platform --test web_runtime` 时由夹具注入。 |
 
-开发和测试使用不同 PostgreSQL 数据库。用已配置的客户端身份创建开发 schema，例如 `CREATE SCHEMA mini_ai_dev;`，并确认连接身份可迁移它。将 [.env.example](.env.example) 中的占位值替换后显式导出，程序只读取进程环境。不要把含密码的配置纳入版本库。
+开发和测试使用不同 PostgreSQL 数据库。先复制 `.env.example` 为本地 `.env`，填写数据库连接，再用已配置的客户端身份创建开发 schema，例如 `CREATE SCHEMA mini_ai_dev;`，并确认连接身份可迁移它。`.env` 被 Git 忽略；Rust API 和 CLI 启动时加载它，已有 shell 环境变量优先。启动 Vite 前执行 `set -a; source .env; set +a`，使 Web 进程也收到这些环境变量。不要把含密码的配置纳入版本库。
 
 ## 启动与演示
 
 模拟演示前，启用环境变量样例中的 `SIM_CLUSTERS_JSON` 并预建所用 schema。然后从仓库根目录分别启动后端和 Web。
 
 ```sh
+[ -f .env ] || cp .env.example .env
+# 编辑 .env，填写 DATABASE_URL 和 DB_SCHEMA
+set -a; source .env; set +a
 cargo run --locked -p mini_ai_platform
 ```
 
 ```sh
+set -a; source .env; set +a
 npm --prefix web ci
 npm --prefix web run dev
 ```
@@ -91,16 +98,16 @@ Web 开发配置不参与静态构建，静态产物位于 `web/dist`。部署�
 
 流水线以 workspace 为 Rust 的检查范围，发布物使用 `crates/server` 构建的 API。集成验收集中在 `crates/server/tests/`，真实 Keycloak/kind 夹具在 `tests/ci/`。借鉴 [tyrchen/rust-template 的工作流](https://github.com/tyrchen/rust-template/blob/master/.github/workflows/build.yml)，按项目实际的依赖与运行方式组织检查和发布。
 
-- [CI](.github/workflows/ci.yml) 在 PR、`main` 或 `master` 推送和手动触发时执行。依次检查 Rust 格式、Clippy、前端类型和单测，运行 PostgreSQL 与 Chromium 回归、离线 Job 模板检查，并用临时 Keycloak 和独立 kind 集群验证注册、节点管理，以及真实 Kubernetes Job 的提交、重放与取消。kind 使用模拟扩展资源。Chaos Mesh 故障注入继续由 [独立验收](tests/chaos/README.md) 执行。
-- [Release](.github/workflows/release.yml) 由 `vX.Y.Z` 标签触发。标签须指向默认分支历史中的提交，并与 `Cargo.toml` 和 `web/package.json` 的版本一致。通过同一套 CI 后，生成 Linux x86-64 API 压缩包、Web 静态文件压缩包及 `SHA256SUMS`，然后创建 GitHub Release 草稿，供人工审核发布。部署时继续从运行环境注入数据库、SSO 和 Kubernetes 配置。
+- [CI](.github/workflows/ci.yml) 在 PR、`main` 或 `master` 推送和手动触发时执行。依次检查 Rust 格式、Clippy、前端类型和单测，运行 PostgreSQL 与 Chromium 回归、离线 Job 模板检查，并用临时 Keycloak 和独立 kind 集群验证注册、模拟 GPU 地点、Mock YAML 调度、真实 Job / Deployment YAML 提交、幂等重放与取消。kind 使用模拟扩展资源。Chaos Mesh 故障注入继续由 [独立验收](tests/chaos/README.md) 执行。
+- [Release](.github/workflows/release.yml) 由 `vX.Y.Z` 标签触发。标签须指向默认分支历史中的提交，并与 `Cargo.toml` 和 `web/package.json` 的版本一致。通过同一套 CI 后，生成 Linux x86-64、Windows x86-64、macOS Intel x86-64 和 macOS Apple Silicon arm64 的 API 与 CLI 压缩包，以及一份通用 Web 静态文件包和 `SHA256SUMS`，然后创建 GitHub Release 草稿，供人工审核发布。API/CLI 包是未签名的命令行服务程序，不是 Windows 安装器或 macOS `.app`。部署时继续从运行环境注入数据库、SSO 和 Kubernetes 配置。
 
 GitHub 上配置受保护分支时，可把 `Rust, Web and integration tests` 设为必需检查，同时保留逐 PR 人工审批。发布产物中的 Linux API 在 Ubuntu 24.04 上构建，部署主机须提供兼容的系统运行库。
 
 ## 范围与审查
 
 - 当前任务结束由人工触发。模拟调度保留 v0.2 的单节点整卡分配和无抢占。持续的小任务可能延长大任务等待。
-- [Kubernetes 接入设计](docs/kubernetes.md)和[Job 生成示例](examples/kubernetes/render_gpu_job.py)描述真实集群的职责、状态与诊断。
-- [一级规划 v0.2](docs/mini-ai-platform-plan-v0.2.md) · [实施与测试清单](docs/IMPLEMENT.md) · [验收索引](docs/implementation-evidence.md) · [候选与审批](docs/review-status.md)
+- [Kubernetes 接入设计](docs/kubernetes.md)、[两卡 Job YAML](examples/kubernetes/gpu-job.yaml)和[Job 生成器](examples/kubernetes/render_gpu_job.py)描述真实集群的职责、状态与诊断。
+- [一级规划 v0.2](docs/mini-ai-platform-plan-v0.2.md) · [实施与测试清单](docs/IMPLEMENT.md) · [验收索引](docs/implementation-evidence.md) · [AI 使用说明](docs/ai-usage.md) · [候选与审批](docs/review-status.md)
 
 ## 登录与集群接入
 
@@ -112,15 +119,52 @@ GitHub 上配置受保护分支时，可把 `Rust, Web and integration tests` �
 
 Keycloak 客户端配置见 [OIDC 端点与流程](https://www.keycloak.org/securing-apps/oidc-layers)，Job 与级联清理行为见 [Kubernetes Jobs](https://kubernetes.io/docs/concepts/workloads/controllers/job/)。
 
+### CLI
+
+CLI 使用 Keycloak Device Authorization Grant 登录。另建一个 public OIDC client，启用 Device Authorization Grant，并为它配置同样的 Group Membership mapper；不需要 client secret。API 会向同一 Realm 的 UserInfo 验证 CLI access token。给 CLI 进程配置 `MINI_AI_API_URL`、`OIDC_ISSUER_URL` 和 `OIDC_CLI_CLIENT_ID`：
+
+```sh
+export MINI_AI_API_URL=https://gpu.example.test
+export OIDC_ISSUER_URL=https://auth.example.test/realms/mini-ai
+export OIDC_CLI_CLIENT_ID=mini-ai-cli
+cargo install --path crates/cli --locked
+mini-ai login
+mini-ai submit --cluster research --file ./deployment.yaml
+# 按提交输出的 task ID 查看状态
+mini-ai status --cluster research --task 8d85a735-c266-4f51-8a20-1fc30027c7af
+```
+
+`mini-ai login` 会显示验证网址和一次性代码；CLI 保存的 token 文件权限为当前用户专用，`mini-ai logout` 会删除它。自动化环境可直接注入 `MINI_AI_ACCESS_TOKEN`。提交时会输出 `request_id`；网络结果不确定时，重试可带原来的 `--request-id`，以复用同一任务。
+
 ### 部署时注入集群目录
 
 | 环境变量 | 配置 |
 | --- | --- |
-| `SIM_CLUSTERS_JSON` | 模拟集群目录，每项包含 `label`、`schema`，以及可选的 `provider`、`region` 和 `initial_nodes`。每个模拟集群使用同一个 `DATABASE_URL` 下的独立 PostgreSQL schema。 |
-| `KUBE_CLUSTERS_JSON` | Kubernetes 集群目录，每项包含 `label`、`api_url`、`namespace`、`gpu_resource`、`job_image` 和 `token_env`，以及可选的 `provider`、`region`、`ca_pem_env`、`job_command`、`job_args`、`request_timeout_seconds` 和 `job_backoff_limit`。 |
+| `SIM_CLUSTERS_JSON` | 模拟集群目录，每项包含 `label`、`schema`，以及可选的 `provider`、`region`、`initial_nodes` 和 `node_locations`。每个模拟集群使用同一个 `DATABASE_URL` 下的独立 PostgreSQL schema。 |
+| `KUBE_CLUSTERS_JSON` | Kubernetes 集群目录，每项包含 `label`、`api_url`、`namespace`、`gpu_resource`、`job_image` 和 `token_env`，以及可选的 `provider`、`region`、`node_locations`、`ca_pem_env`、`job_command`、`job_args`、`request_timeout_seconds` 和 `job_backoff_limit`。 |
 
 - 两份目录的键是稳定的集群 ID，须全局唯一。前端侧边栏从 API 取目录。真实集群的地址、证书和 Token 仅由后端读取。提供商和地域是显示信息，可分别填 `alicloud`、`aws`、`volcengine` 或自定义名称。后端使用 Kubernetes API 和 Kubernetes RBAC。部署环境需要访问目标 API Server。可通过环境变量引用 Kubernetes ServiceAccount Bearer Token，并按有效期滚动更新凭据。各云的网络入口由部署方配置。[阿里云 ACK](https://www.alibabacloud.com/help/en/ack/ack-managed-and-ack-dedicated/user-guide/access-clusters) · [AWS EKS](https://docs.aws.amazon.com/us_en/eks/latest/userguide/cluster-endpoint.html) · [火山引擎 VKE](https://docs.volcengine.com/docs/vke/connecting-to-a-cluster?lang=zh)
 - 模拟集群的 schema 由部署方预建。首次绑定时，`initial_nodes` 为没有节点和任务的 schema 指定启动库存。之后库存、任务、幂等键和调度锁都在该集群的 schema 中，重启保留管理员调整与历史。
+- 模拟集群管理员可在侧栏的节点管理器粘贴或上传 `mini-ai-platform/v1`、`kind: SimulatedNode` YAML，设置 `metadata.name`、`spec.gpuCapacity` 和可选的 `spec.location`。例如：
+
+  ```yaml
+  apiVersion: mini-ai-platform/v1
+  kind: SimulatedNode
+  metadata:
+    name: gpu-worker-seattle
+  spec:
+    gpuCapacity: 4
+    location:
+      label: Seattle
+      region: us-west-2
+      zone: us-west-2a
+      latitude: 47.61
+      longitude: -122.33
+  ```
+
+  真实集群节点不能从控制台编辑，GPU 容量从 Kubernetes 读取。
+- `node_locations` 是按节点名配置的地点对象，包含 `label` 和可选的 `region`、`zone`、`latitude`、`longitude`。真实集群会读取 Kubernetes 的 region / zone 标签；经纬度从 `node_locations` 注入。管理员也可在模拟节点编辑器中维护地点。没有坐标的 GPU 节点会列在地球旁边，但不会被放到猜测的位置。
+- 模拟和 Kubernetes 模式都支持粘贴或上传单个 `.yaml` / `.yml` 文件，内容须为一个带 GPU 请求的 `batch/v1 Job` 或 `apps/v1 Deployment`，文件不能超过 128 KiB。Mock 只计算该清单的 GPU 需求并创建模拟任务，不会联系 Kubernetes API。真实集群会锁定 namespace、生成自己的对象名与关联标签，并将工作负载保存到 PostgreSQL，保证相同请求重试复用同一对象。真实集群拒绝特权容器、host network / PID / IPC、hostPath、Secret 挂载或引用、节点直绑和自选 ServiceAccount。取消 Deployment 会以前台级联删除它及其 Pod。每个集群凭据至少需要读取节点与 namespace 中的 Jobs、Deployments，并创建、删除这些工作负载。
 - 未设置 `SIM_CLUSTERS_JSON` 或设为空对象时，不创建模拟集群和示例库存。部署升级时请将原模拟集群的 ID 和 schema 放入目录。迁移只清理没有绑定、没有任务且精确匹配旧示例的节点，已绑定库存和历史数据会保留。通过 `SIM_LEGACY_CLUSTER_ID` 显式指定模拟集群，可继续使用旧的无集群前缀 API。通过 `DEFAULT_CLUSTER_ID` 可指定侧边栏初始集群。
 
 | 运行参数 | 环境变量与默认值 |
@@ -134,7 +178,7 @@ Keycloak 客户端配置见 [OIDC 端点与流程](https://www.keycloak.org/secu
 
 ### Keycloak 和 kind 验收
 
-使用启用自助注册的测试 Realm、上述管理员账号以及一个专用 kind 工作负载命名空间。验收集群需要两个节点分别暴露 4 和 2 单位的测试扩展资源，工作负载镜像须能启动长运行进程。测试会在测试 Realm 注册账号，并创建和清除验收用 Job。设置 `E2E_WEB_BASE_URL`、`E2E_ADMIN_USERNAME`、`E2E_ADMIN_PASSWORD`、`E2E_KUBECTL`、`E2E_KUBECONFIG`、`E2E_JOB_NAMESPACE`、`E2E_JOB_CLUSTER` 和 `E2E_GPU_RESOURCE` 后，从 `web/` 执行下面的验收命令。如果测试集群设置了非默认重试次数，通过 `E2E_JOB_BACKOFF_LIMIT` 提供预期值。
+使用启用自助注册的测试 Realm、上述管理员账号以及一个专用 kind 工作负载命名空间。验收集群需要两个节点分别暴露 4 和 2 单位的测试扩展资源，工作负载镜像须能启动长运行进程。测试会注册测试账号，并创建和清除 Job 与 Deployment。设置 `E2E_WEB_BASE_URL`、`E2E_ADMIN_USERNAME`、`E2E_ADMIN_PASSWORD`、`E2E_KUBECTL`、`E2E_KUBECONFIG`、`E2E_JOB_NAMESPACE`、`E2E_JOB_CLUSTER` 和 `E2E_GPU_RESOURCE` 后，从 `web/` 执行下面的验收命令。如果测试集群设置了非默认重试次数，通过 `E2E_JOB_BACKOFF_LIMIT` 提供预期值。
 
 ```sh
 npx playwright test tests/e2e/console.spec.ts --trace off

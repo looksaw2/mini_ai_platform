@@ -90,6 +90,36 @@ impl IdentityProvider for OidcProvider {
         self.issuer.as_str()
     }
 
+    async fn authenticate_access_token(&self, token: &str) -> Result<Identity, IdentityError> {
+        if token.trim().is_empty() {
+            return Err(IdentityError::InvalidLogin);
+        }
+        let metadata = self.metadata().await?;
+        let userinfo = metadata
+            .userinfo_endpoint()
+            .cloned()
+            .ok_or(IdentityError::Unavailable)?;
+        let response = self
+            .http
+            .get(userinfo.url().clone())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| IdentityError::Unavailable)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            || response.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            return Err(IdentityError::InvalidLogin);
+        }
+        let user: UserInfo = response
+            .error_for_status()
+            .map_err(|_| IdentityError::Unavailable)?
+            .json()
+            .await
+            .map_err(|_| IdentityError::Unavailable)?;
+        Ok(self.identity_from_userinfo(user))
+    }
+
     async fn start_login(&self) -> Result<LoginRedirect, IdentityError> {
         let metadata = self.metadata().await?;
         let client = openidconnect::core::CoreClient::from_provider_metadata(
@@ -176,6 +206,15 @@ impl IdentityProvider for OidcProvider {
         if user.sub != claims.subject().as_str() {
             return Err(IdentityError::InvalidLogin);
         }
+        Ok(VerifiedIdentity {
+            identity: self.identity_from_userinfo(user),
+            expires_at: claims.expiration().timestamp(),
+        })
+    }
+}
+
+impl OidcProvider {
+    fn identity_from_userinfo(&self, user: UserInfo) -> Identity {
         let admin = user
             .additional
             .get(&self.groups_claim)
@@ -185,13 +224,10 @@ impl IdentityProvider for OidcProvider {
                     .iter()
                     .any(|group| group.as_str() == Some(&self.admin_group))
             });
-        Ok(VerifiedIdentity {
-            identity: Identity {
-                subject: format!("{}|{}", self.issuer.as_str(), user.sub),
-                username: user.preferred_username.unwrap_or(user.sub),
-                admin,
-            },
-            expires_at: claims.expiration().timestamp(),
-        })
+        Identity {
+            subject: format!("{}|{}", self.issuer.as_str(), user.sub),
+            username: user.preferred_username.unwrap_or(user.sub),
+            admin,
+        }
     }
 }

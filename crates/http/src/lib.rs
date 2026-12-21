@@ -47,6 +47,7 @@ fn simulated_routes(store: Arc<dyn SimulationStore>) -> Router<ConsoleState> {
             "/nodes/{name}",
             put(inventory::put).delete(inventory::remove),
         )
+        .route("/nodes", put(inventory::put_manifest))
         .with_state(store)
 }
 

@@ -1,43 +1,124 @@
 import * as Collapsible from "@radix-ui/react-collapsible";
-import { ChevronDown, SlidersHorizontal } from "lucide-react";
-import { useState, type FormEvent } from "react";
-import { changeNode } from "../api";
+import { ChevronDown, FileUp, SlidersHorizontal } from "lucide-react";
+import { useRef, useState, type FormEvent } from "react";
+import { changeNode, changeNodeYaml } from "../api";
 import type { NodeView } from "../api-types";
 import { Button, Select, fieldClass } from "./ui/Controls";
 import { Notice } from "./ui/Notice";
 
+const exampleYaml = `apiVersion: mini-ai-platform/v1
+kind: SimulatedNode
+metadata:
+  name: gpu-node-seattle
+spec:
+  gpuCapacity: 4
+  location:
+    label: Seattle
+    region: us-west-2
+    zone: us-west-2a
+    latitude: 47.61
+    longitude: -122.33`;
+
+function quoted(value: string) {
+  return JSON.stringify(value);
+}
+
+function manifestFor(node?: NodeView) {
+  if (!node) return exampleYaml;
+  const location = node.location;
+  const lines = [
+    "apiVersion: mini-ai-platform/v1",
+    "kind: SimulatedNode",
+    "metadata:",
+    `  name: ${node.name}`,
+    "spec:",
+    `  gpuCapacity: ${node.total}`,
+  ];
+  if (location) {
+    lines.push("  location:", `    label: ${quoted(location.label)}`);
+    if (location.region) lines.push(`    region: ${quoted(location.region)}`);
+    if (location.zone) lines.push(`    zone: ${quoted(location.zone)}`);
+    if (location.latitude != null) lines.push(`    latitude: ${location.latitude}`);
+    if (location.longitude != null) lines.push(`    longitude: ${location.longitude}`);
+  }
+  return lines.join("\n");
+}
+
 export function NodeEditor({ cluster, nodes, onChanged }: { cluster: string; nodes: NodeView[]; onChanged: () => Promise<void> }) {
   const [selected, setSelected] = useState("");
-  const [name, setName] = useState("");
-  const [capacity, setCapacity] = useState("1");
+  const [yaml, setYaml] = useState("");
+  const [yamlFileName, setYamlFileName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const yamlFileInput = useRef<HTMLInputElement>(null);
 
   function select(value: string) {
     setSelected(value);
-    setName(value);
-    setCapacity(String(nodes.find((node) => node.name === value)?.total ?? 1));
+    setYaml(value ? manifestFor(nodes.find((node) => node.name === value)) : "");
+    setYamlFileName("");
     setError("");
     setNotice("");
+  }
+
+  async function loadYamlFile(file?: File) {
+    if (!file) return;
+    if (!/\.ya?ml$/i.test(file.name)) {
+      setError("请选择 .yaml 或 .yml 文件。");
+      return;
+    }
+    if (file.size > 16 * 1024) {
+      setError("模拟节点 YAML 不能超过 16 KiB。");
+      return;
+    }
+    try {
+      const contents = await file.text();
+      if (!contents.trim()) {
+        setError("YAML 文件为空，请选择其他文件或粘贴内容。");
+        return;
+      }
+      setYaml(contents);
+      setYamlFileName(file.name);
+      setError("");
+      setNotice("");
+    } catch {
+      setError("无法读取 YAML 文件，请重试或直接粘贴内容。");
+    }
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    await change(false);
-  }
-
-  async function change(remove: boolean) {
+    if (busy) return;
+    if (!yaml.trim()) {
+      setError("请填写模拟节点 YAML。");
+      return;
+    }
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      await changeNode(cluster, name, remove ? null : Number(capacity));
-      if (remove) select("");
+      await changeNodeYaml(cluster, yaml, selected || undefined);
       await onChanged();
-      setNotice(remove ? "节点已移除。" : "节点已保存。");
+      setNotice(selected ? "节点 YAML 已保存。" : "节点已新增。");
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "节点调整失败。");
+      setError(failure instanceof Error ? failure.message : "节点 YAML 保存失败。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (!selected || busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await changeNode(cluster, selected, null);
+      select("");
+      await onChanged();
+      setNotice("节点已移除。");
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "节点移除失败。");
     } finally {
       setBusy(false);
     }
@@ -51,25 +132,49 @@ export function NodeEditor({ cluster, nodes, onChanged }: { cluster: string; nod
       </Collapsible.Trigger>
       <Collapsible.Content className="overflow-hidden motion-safe:data-[state=open]:animate-panel-in motion-safe:data-[state=closed]:animate-panel-out">
         <form className="space-y-3 border-t border-line p-3" onSubmit={save}>
-          <div className="grid gap-3 sm:grid-cols-3">
-            <label className="grid gap-1.5 text-sm font-medium">操作对象
-              <Select aria-label="操作对象" value={selected} onChange={(event) => select(event.target.value)} disabled={busy}>
-                <option value="">新增节点</option>
-                {nodes.map((node) => <option key={node.name} value={node.name}>{node.name}</option>)}
-              </Select>
-            </label>
-            <label className="grid gap-1.5 text-sm font-medium">节点名称
-              <input className={fieldClass} value={name} onChange={(event) => setName(event.target.value)}
-                readOnly={Boolean(selected)} required maxLength={63} pattern="[a-z0-9](?:[a-z0-9\x2d]*[a-z0-9])?" disabled={busy} />
-            </label>
-            <label className="grid gap-1.5 text-sm font-medium">节点容量
-              <input className={fieldClass} type="number" value={capacity} onChange={(event) => setCapacity(event.target.value)}
-                required min={1} max={32767} step={1} disabled={busy} />
-            </label>
+          <label className="grid gap-1.5 text-sm font-medium">操作对象
+            <Select aria-label="操作对象" value={selected} onChange={(event) => select(event.target.value)} disabled={busy}>
+              <option value="">新增节点</option>
+              {nodes.map((node) => <option key={node.name} value={node.name}>{node.name}</option>)}
+            </Select>
+          </label>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-canvas/65 p-3">
+            <div className="min-w-0">
+              <p className="text-sm font-medium">填写模拟节点 YAML，或上传文件</p>
+              <p className="mt-0.5 text-xs text-muted">单个 SimulatedNode 清单，最大 16 KiB</p>
+            </div>
+            <input ref={yamlFileInput} className="sr-only" type="file" accept=".yaml,.yml,application/yaml,text/yaml"
+              aria-label="选择模拟节点 YAML 文件" disabled={busy}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                void loadYamlFile(file);
+              }} />
+            <Button type="button" variant="outline" compact onClick={() => yamlFileInput.current?.click()} disabled={busy}>
+              <FileUp aria-hidden="true" className="size-3.5" />选择 YAML 文件
+            </Button>
           </div>
+          {yamlFileName && <p role="status" className="text-xs text-forest">已载入：{yamlFileName}</p>}
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-muted">也可以直接在编辑器里输入 YAML</span>
+            <Button type="button" variant="ghost" compact disabled={busy} onClick={() => {
+              setYaml(exampleYaml);
+              setYamlFileName("");
+              setError("");
+              setNotice("");
+            }}>填入示例 YAML</Button>
+          </div>
+          <label className="grid gap-1.5 text-sm font-medium">
+            模拟节点 YAML
+            <textarea aria-label="模拟节点 YAML" className={`${fieldClass} min-h-72 resize-y font-mono text-xs leading-5`}
+              spellCheck={false} autoCapitalize="off" autoCorrect="off" value={yaml}
+              onChange={(event) => { setYaml(event.target.value); setYamlFileName(""); setNotice(""); }} disabled={busy}
+              placeholder={exampleYaml} />
+          </label>
+          <p className="text-xs leading-5 text-muted">可设置节点名称、GPU 容量和地球坐标。仅适用于模拟集群；真实集群容量从 Kubernetes 读取。</p>
           <div className="flex flex-wrap gap-2">
-            <Button type="submit" compact disabled={busy}>{selected ? "保存容量" : "新增节点"}</Button>
-            {selected && <Button variant="danger" compact type="button" onClick={() => void change(true)} disabled={busy}>移除节点</Button>}
+            <Button type="submit" compact disabled={busy}>{selected ? "保存 YAML" : "新增节点"}</Button>
+            {selected && <Button variant="danger" compact type="button" onClick={() => void remove()} disabled={busy}>移除节点</Button>}
           </div>
           {error && <Notice>{error}</Notice>}
           {notice && <Notice success>{notice}</Notice>}

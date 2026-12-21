@@ -16,12 +16,14 @@ mod tests {
                 total: 4,
                 allocated: 2,
                 free: 2,
+                location: None,
             },
             NodeCapacity {
                 id: "node-b".parse().unwrap(),
                 total: 2,
                 allocated: 0,
                 free: 2,
+                location: None,
             },
         ];
         assert!(eligible_nodes(&nodes, 4).is_empty());
@@ -35,12 +37,14 @@ mod tests {
                 total: 4,
                 allocated: 3,
                 free: 1,
+                location: None,
             },
             NodeCapacity {
                 id: "node-b".parse().unwrap(),
                 total: 2,
                 allocated: 0,
                 free: 2,
+                location: None,
             },
         ];
         assert_eq!(eligible_nodes(&nodes, 2), vec![&nodes[1]]);
@@ -64,6 +68,7 @@ mod scoring_tests {
             total: 4,
             allocated: 0,
             free: 4,
+            location: None,
         }
     }
     fn empty_b() -> NodeCapacity {
@@ -72,6 +77,7 @@ mod scoring_tests {
             total: 2,
             allocated: 0,
             free: 2,
+            location: None,
         }
     }
 

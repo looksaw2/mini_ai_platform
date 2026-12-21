@@ -23,6 +23,7 @@ impl ApiProcess {
             .current_dir(directory.path())
             .env_clear()
             .env("DATABASE_URL", database_url)
+            .env("MINI_AI_DISABLE_DOTENV", "1")
             .env("DB_SCHEMA", schema)
             .env(
                 "SIM_CLUSTERS_JSON",

@@ -33,3 +33,74 @@ it("prevents a submission while another write is in progress", () => {
   fireEvent.click(button);
   expect(submit).not.toHaveBeenCalled();
 });
+
+it("submits a Kubernetes Job or Deployment manifest without rewriting its YAML", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="kubernetes" onSubmit={submit} />);
+  fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+  const yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: trainer\n";
+  fireEvent.change(screen.getByLabelText("Kubernetes YAML"), { target: { value: yaml } });
+  fireEvent.click(screen.getByRole("button", { name: "提交 YAML" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ manifest_yaml: yaml });
+});
+
+it("loads a selected YAML file, keeps it editable, and submits its exact contents", async () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="kubernetes" onSubmit={submit} />);
+  fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+
+  const yaml = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: trainer\n";
+  const file = new File([yaml], "trainer.yml", { type: "text/yaml" });
+  Object.defineProperty(file, "text", { value: async () => yaml });
+  fireEvent.change(screen.getByLabelText("选择 YAML 文件"), { target: { files: [file] } });
+
+  expect(await screen.findByText("已载入：trainer.yml")).toBeTruthy();
+  expect((screen.getByLabelText("Kubernetes YAML") as HTMLTextAreaElement).value).toBe(yaml);
+  fireEvent.click(screen.getByRole("button", { name: "提交 YAML" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ manifest_yaml: yaml });
+});
+
+it("offers separate Job and Deployment YAML examples", () => {
+  render(<SubmitForm busy={false} workloadMode="kubernetes" onSubmit={vi.fn()} />);
+  fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+  const textarea = screen.getByLabelText("Kubernetes YAML") as HTMLTextAreaElement;
+
+  fireEvent.click(screen.getByRole("button", { name: "Job 示例" }));
+  expect(textarea.value).toContain("kind: Job");
+  fireEvent.click(screen.getByRole("button", { name: "Deployment 示例" }));
+  expect(textarea.value).toContain("kind: Deployment");
+});
+
+it("rejects a file that is not named as YAML", async () => {
+  render(<SubmitForm busy={false} workloadMode="kubernetes" onSubmit={vi.fn()} />);
+  fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+  const file = new File(["kind: Job"], "manifest.json", { type: "application/json" });
+  fireEvent.change(screen.getByLabelText("选择 YAML 文件"), { target: { files: [file] } });
+  expect((await screen.findByRole("alert")).textContent).toContain("请选择 .yaml 或 .yml 文件");
+});
+
+it("explains simulated YAML allocation and switches to a configured Kubernetes cluster", () => {
+  const selectKubernetes = vi.fn();
+  render(<SubmitForm busy={false} hasKubernetesCluster workloadMode="simulation" onSelectKubernetes={selectKubernetes} onSubmit={vi.fn()} />);
+
+  expect(screen.getByText("YAML 工作负载")).toBeTruthy();
+  expect(screen.getByText("Mock 按 GPU 请求模拟调度；真实集群会创建 Kubernetes 对象。")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "切到真实集群" }));
+  expect(selectKubernetes).toHaveBeenCalledExactlyOnceWith();
+});
+
+it("explains that Mock YAML simulation does not need a real cluster", () => {
+  render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={vi.fn()} />);
+
+  expect(screen.getByText("Mock 模拟无需真实集群")).toBeTruthy();
+});
+
+it("lets a simulated cluster submit a GPU Deployment YAML", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);
+  fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+  const yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: mock-server\n";
+  fireEvent.change(screen.getByLabelText("Kubernetes YAML"), { target: { value: yaml } });
+  fireEvent.click(screen.getByRole("button", { name: "提交 YAML" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ manifest_yaml: yaml });
+});

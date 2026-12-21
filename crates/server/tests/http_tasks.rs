@@ -355,6 +355,127 @@ async fn simulated_inventory_names_and_limits_come_from_the_database() {
 }
 
 #[tokio::test]
+async fn simulated_cluster_accepts_job_and_deployment_yaml_as_gpu_tasks() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let job_yaml = r#"apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mock-training
+spec:
+  parallelism: 2
+  template:
+    spec:
+      containers:
+        - name: trainer
+          image: example/trainer:latest
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+      restartPolicy: Never
+"#;
+        let job_response = client
+            .post(&url)
+            .header("Idempotency-Key", "mock-yaml-job")
+            .json(&json!({"manifest_yaml": job_yaml}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(job_response.status(), StatusCode::CREATED);
+        let job: Value = job_response.json().await.unwrap();
+        assert_eq!(job["task"]["name"], "mock-training");
+        assert_eq!(job["task"]["gpu_count"], 2);
+        assert_eq!(job["task"]["status"], "RUNNING");
+        assert_eq!(job["task"]["current_node"], "node-b");
+        let replay = client
+            .post(&url)
+            .header("Idempotency-Key", "mock-yaml-job")
+            .json(&json!({"manifest_yaml": job_yaml}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        assert_eq!(
+            replay.json::<Value>().await.unwrap()["task"]["id"],
+            job["task"]["id"]
+        );
+
+        let deployment_yaml = r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-inference
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: mock-inference
+  template:
+    metadata:
+      labels:
+        app: mock-inference
+    spec:
+      containers:
+        - name: server
+          image: example/server:latest
+          resources:
+            requests:
+              example.test/mock-gpu: 1
+      restartPolicy: Always
+"#;
+        let deployment_response = client
+            .post(&url)
+            .json(&json!({"manifest_yaml": deployment_yaml}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deployment_response.status(), StatusCode::CREATED);
+        let deployment: Value = deployment_response.json().await.unwrap();
+        assert_eq!(deployment["task"]["name"], "mock-inference");
+        assert_eq!(deployment["task"]["gpu_count"], 3);
+        assert_eq!(deployment["task"]["status"], "RUNNING");
+        assert_eq!(deployment["task"]["current_node"], "node-a");
+
+        let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 2);
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn simulated_cluster_rejects_unsupported_yaml_without_writing_a_task() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let response = reqwest::Client::new()
+            .post(&url)
+            .json(&json!({"manifest_yaml": "apiVersion: v1\nkind: Service\nmetadata:\n  name: unsupported\n"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_MANIFEST");
+        let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 0);
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn inventory_changes_preserve_allocations_and_history() {
     common::with_database(|url, schema| async move {
         let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
@@ -364,7 +485,7 @@ async fn inventory_changes_preserve_allocations_and_history() {
         use platform_application::StoreError;
         use platform_domain::task::{FinishAction, TaskStatus, validate_submit};
         let node = "gpu-test-west".parse().unwrap();
-        store.change_node(&node, Some(8)).await.unwrap();
+        store.change_node(&node, Some(8), None).await.unwrap();
         let first = store
             .submit(validate_submit("占用", 8, 8).unwrap())
             .await
@@ -375,19 +496,19 @@ async fn inventory_changes_preserve_allocations_and_history() {
             .unwrap();
         assert_eq!(second.status, TaskStatus::Queued);
         assert!(matches!(
-            store.change_node(&node, Some(7)).await,
+            store.change_node(&node, Some(7), None).await,
             Err(StoreError::NodeInUse)
         ));
         assert!(matches!(
-            store.change_node(&node, None).await,
+            store.change_node(&node, None, None).await,
             Err(StoreError::NodeInUse)
         ));
         store
-            .change_node(&"gpu-test-east".parse().unwrap(), Some(8))
+            .change_node(&"gpu-test-east".parse().unwrap(), Some(8), None)
             .await
             .unwrap();
         store.end(first.id, FinishAction::Complete).await.unwrap();
-        store.change_node(&node, None).await.unwrap();
+        store.change_node(&node, None, None).await.unwrap();
         let snapshot = store.snapshot().await.unwrap();
         assert!(snapshot.nodes.iter().all(|item| item.id != node));
         assert_eq!(snapshot.tasks[0].assigned_node_id, Some(node));
@@ -407,9 +528,9 @@ async fn inventory_resize_and_submission_cannot_overallocate_a_node() {
             .unwrap();
         let store = PgStore::new(pool);
         let node = "gpu-test-race".parse().unwrap();
-        store.change_node(&node, Some(8)).await.unwrap();
+        store.change_node(&node, Some(8), None).await.unwrap();
         let (resized, submitted) = tokio::join!(
-            store.change_node(&node, Some(5)),
+            store.change_node(&node, Some(5), None),
             store.submit(validate_submit("并发申请", 8, 8).unwrap()),
         );
         let snapshot = store.snapshot().await.unwrap();
@@ -429,6 +550,34 @@ async fn inventory_resize_and_submission_cannot_overallocate_a_node() {
             }
             other => panic!("unexpected concurrent results: {other:?}"),
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn simulation_inventory_persists_location_with_gpu_capacity() {
+    common::with_database(|url, schema| async move {
+        use platform_domain::cluster::NodeLocation;
+        use platform_postgres::PgStore;
+        let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let store = PgStore::new(pool);
+        let node = "gpu-london".parse().unwrap();
+        let location = NodeLocation {
+            label: "London".into(),
+            region: Some("eu-west".into()),
+            zone: Some("eu-west-2a".into()),
+            latitude_microdegrees: Some(51_500_000),
+            longitude_microdegrees: Some(-120_000),
+        };
+        store
+            .change_node(&node, Some(8), Some(location.clone()))
+            .await
+            .unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        assert_eq!(snapshot.nodes[0].location, Some(location));
+        assert_eq!(snapshot.nodes[0].total, 8);
     })
     .await;
 }

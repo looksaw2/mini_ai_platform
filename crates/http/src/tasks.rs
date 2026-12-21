@@ -34,6 +34,8 @@ pub(super) struct TaskView {
     gpu_count: u16,
     status: ApiTaskStatus,
     current_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
 }
 
 impl From<Task> for TaskView {
@@ -50,6 +52,7 @@ impl From<Task> for TaskView {
                 TaskStatus::Canceled => ApiTaskStatus::Canceled,
             },
             current_node,
+            kind: None,
         }
     }
 }
@@ -111,6 +114,14 @@ fn submission_key(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
 
 fn parse_submission(value: &Value) -> Result<ValidatedSubmit, StoreError> {
     let object = value.as_object().ok_or(StoreError::InvalidSubmissionJson)?;
+    if let Some(manifest) = object.get("manifest_yaml") {
+        if object.contains_key("name") || object.contains_key("gpu_count") {
+            return Err(StoreError::InvalidSubmissionJson);
+        }
+        let manifest = manifest.as_str().ok_or(StoreError::InvalidManifest)?;
+        let (name, count) = parse_simulation_manifest(manifest)?;
+        return validate_submit(&name, count, MAX_GPU_COUNT).map_err(StoreError::InvalidSubmission);
+    }
     // Missing or wrongly typed fields use the domain's invalid empty/zero inputs.
     // This keeps the name-before-count validation order for malformed field pairs.
     let name = object
@@ -122,6 +133,77 @@ fn parse_submission(value: &Value) -> Result<ValidatedSubmit, StoreError> {
         .and_then(Value::as_i64)
         .unwrap_or_default();
     validate_submit(name, count, MAX_GPU_COUNT).map_err(StoreError::InvalidSubmission)
+}
+
+fn parse_simulation_manifest(yaml: &str) -> Result<(String, i64), StoreError> {
+    if yaml.trim().is_empty() || yaml.len() > 128 * 1024 {
+        return Err(StoreError::InvalidManifest);
+    }
+    let yaml: yaml_serde::Value =
+        yaml_serde::from_str(yaml).map_err(|_| StoreError::InvalidManifest)?;
+    let manifest = serde_json::to_value(yaml).map_err(|_| StoreError::InvalidManifest)?;
+    let replicas_key = match (manifest["apiVersion"].as_str(), manifest["kind"].as_str()) {
+        (Some("batch/v1"), Some("Job")) => "parallelism",
+        (Some("apps/v1"), Some("Deployment")) => "replicas",
+        _ => return Err(StoreError::InvalidManifest),
+    };
+    let name = manifest["metadata"]["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or(StoreError::InvalidManifest)?;
+    let spec = &manifest["spec"];
+    let pod_spec = &spec["template"]["spec"];
+    let containers = pod_spec["containers"]
+        .as_array()
+        .filter(|containers| !containers.is_empty())
+        .ok_or(StoreError::InvalidManifest)?;
+
+    let mut gpu_per_pod = 0u64;
+    for container in containers {
+        let requests = container["resources"]["requests"].as_object();
+        let limits = container["resources"]["limits"].as_object();
+        let mut resources = std::collections::BTreeSet::new();
+        for key in requests
+            .into_iter()
+            .flat_map(|items| items.keys())
+            .chain(limits.into_iter().flat_map(|items| items.keys()))
+            .filter(|key| key.to_ascii_lowercase().contains("gpu"))
+        {
+            resources.insert(key.clone());
+        }
+        for resource in resources {
+            let requested = requests.and_then(|items| items.get(&resource));
+            let limited = limits.and_then(|items| items.get(&resource));
+            let request_count = requested.map(gpu_quantity).transpose()?;
+            let limit_count = limited.map(gpu_quantity).transpose()?;
+            if request_count.is_some() && limit_count.is_some() && request_count != limit_count {
+                return Err(StoreError::InvalidManifest);
+            }
+            let count = request_count
+                .or(limit_count)
+                .ok_or(StoreError::InvalidManifest)?;
+            gpu_per_pod = gpu_per_pod
+                .checked_add(count)
+                .ok_or(StoreError::InvalidManifest)?;
+        }
+    }
+    if gpu_per_pod == 0 {
+        return Err(StoreError::InvalidManifest);
+    }
+    let replicas = spec[replicas_key].as_u64().unwrap_or(1);
+    let total = gpu_per_pod
+        .checked_mul(replicas)
+        .filter(|count| *count > 0 && *count <= i64::MAX as u64)
+        .ok_or(StoreError::InvalidManifest)?;
+    Ok((name.to_owned(), total as i64))
+}
+
+fn gpu_quantity(value: &Value) -> Result<u64, StoreError> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|count| count.parse::<u64>().ok()))
+        .filter(|count| *count > 0)
+        .ok_or(StoreError::InvalidManifest)
 }
 
 #[derive(Serialize)]

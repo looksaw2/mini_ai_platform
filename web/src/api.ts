@@ -1,4 +1,4 @@
-import type { Overview, TaskView } from "./api-types";
+import type { NodeLocation, Overview, TaskView } from "./api-types";
 import type { ApiErrorBody, OperationResult } from "./components/OperationFeedback";
 import type { SubmitInput } from "./components/SubmitForm";
 import type { FinishAction } from "./components/TaskActions";
@@ -27,13 +27,25 @@ export async function logout() {
   if (!response.ok) throw new Error("Logout failed");
 }
 
-export async function changeNode(cluster: string, name: string, capacity: number | null) {
+export async function changeNode(cluster: string, name: string, capacity: number | null, location?: NodeLocation | null) {
   const response = await fetch(root + clusterPrefix(cluster) + "/nodes/" + encodeURIComponent(name), capacity === null
     ? { method: "DELETE" }
-    : { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ capacity }) });
+    : { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ capacity, location }) });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     throw new Error(body?.error?.message ?? "节点调整失败。");
+  }
+}
+
+export async function changeNodeYaml(cluster: string, manifestYaml: string, existingName?: string) {
+  const response = await fetch(root + clusterPrefix(cluster) + "/nodes", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ manifest_yaml: manifestYaml, existing_name: existingName ?? null }),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error?.message ?? "节点 YAML 保存失败。");
   }
 }
 
@@ -58,8 +70,13 @@ export async function mutate(
   const submit = command.kind === "submit";
   const path = submit ? "/tasks" : `/tasks/${encodeURIComponent(command.id)}/${command.kind}`;
   try {
+    const headers = new Headers();
+    if (submit) {
+      headers.set("Content-Type", "application/json");
+      if (requestId) headers.set("Idempotency-Key", requestId);
+    }
     const response = await fetch(root + clusterPrefix(cluster) + path, submit
-      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...command.input, request_id: requestId }) }
+      ? { method: "POST", headers, body: JSON.stringify({ ...command.input, request_id: requestId }) }
       : { method: "POST" });
     if (!response.ok) {
       const body: { error?: ApiErrorBody } | null = await response.json().catch(() => null);

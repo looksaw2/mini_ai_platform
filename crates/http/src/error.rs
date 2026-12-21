@@ -29,6 +29,7 @@ pub(super) enum ApiErrorCode {
     TaskStateConflict,
     InvalidName,
     InvalidGpuCount,
+    InvalidManifest,
     GpuRequestExceedsNode,
     ServiceUnavailable,
     InternalError,
@@ -38,7 +39,7 @@ pub(super) enum ApiErrorCode {
 pub(super) struct ApiErrorBody {
     code: ApiErrorCode,
     message: &'static str,
-    task: Option<TaskView>,
+    task: Option<Box<TaskView>>,
 }
 
 #[derive(Serialize)]
@@ -69,7 +70,7 @@ impl ApiError {
             ApiErrorCode::TaskStateConflict,
             "当前任务状态不允许此操作。",
         );
-        error.body.task = Some(task);
+        error.body.task = Some(Box::new(task));
         error
     }
 
@@ -103,6 +104,13 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::InvalidSubmission(error) => return error.into(),
             StoreError::InvalidSubmissionJson => return Self::invalid_json(),
+            StoreError::InvalidManifest => {
+                return Self::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ApiErrorCode::InvalidManifest,
+                    "模拟集群只接受包含 GPU 请求的单个 Job 或 Deployment YAML。",
+                );
+            }
             StoreError::IdempotencyKeyConflict => {
                 return Self::new(
                     StatusCode::CONFLICT,

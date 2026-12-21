@@ -15,6 +15,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  native-release-builds:
+    name: Build release binaries for ${{ matrix.platform }}
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            platform: windows-x86_64
+          - runner: macos-15-intel
+            platform: macos-x86_64
+          - runner: macos-15
+            platform: macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build API and CLI release binaries
+        run: cargo +stable build --locked --release --package mini_ai_platform --bin mini_ai_platform --package mini_ai_cli --bin mini-ai
+
   verify:
     name: Rust, Web and integration tests
     runs-on: ubuntu-24.04
@@ -75,6 +99,8 @@ jobs:
         run: cargo +stable test --locked --workspace
       - name: Validate Kubernetes Job renderer
         run: python3 tests/test_kubernetes_manifest.py
+      - name: Validate platform release archives
+        run: python3 tests/test_release_packaging.py
       - name: Install kind and kubectl
         env:
           KIND_VERSION: v0.33.0
@@ -93,5 +119,7 @@ jobs:
           printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum -c
           chmod +x kind kubectl
           printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
-      - name: Run isolated Keycloak and kind browser acceptance
+      - name: Build CLI for acceptance
+        run: cargo +stable build --locked --package mini_ai_cli --bin mini-ai
+      - name: Run isolated Keycloak, kind and CLI acceptance
         run: bash tests/ci/console-e2e.sh

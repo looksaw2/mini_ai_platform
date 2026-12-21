@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use super::{error::ApiError, tasks::TaskView};
 use platform_application::simulation::SimulationStore;
-use platform_domain::cluster::NodeCapacity;
+use platform_domain::cluster::{NodeCapacity, NodeLocation};
 use std::sync::Arc;
 
 #[derive(Serialize)]
@@ -12,6 +12,33 @@ struct NodeView {
     total: u16,
     allocated: u16,
     free: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<LocationView>,
+}
+
+#[derive(Serialize)]
+struct LocationView {
+    label: String,
+    region: Option<String>,
+    zone: Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+}
+
+impl From<NodeLocation> for LocationView {
+    fn from(location: NodeLocation) -> Self {
+        Self {
+            label: location.label,
+            region: location.region,
+            zone: location.zone,
+            latitude: location
+                .latitude_microdegrees
+                .map(|value| f64::from(value) / 1_000_000.0),
+            longitude: location
+                .longitude_microdegrees
+                .map(|value| f64::from(value) / 1_000_000.0),
+        }
+    }
 }
 
 impl From<NodeCapacity> for NodeView {
@@ -21,6 +48,7 @@ impl From<NodeCapacity> for NodeView {
             total: node.total,
             allocated: node.allocated,
             free: node.free,
+            location: node.location.map(LocationView::from),
         }
     }
 }

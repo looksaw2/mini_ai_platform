@@ -17,6 +17,7 @@ export function NodeUsage({ nodes }: { nodes: NodeView[] }) {
               <div className="min-w-0 grow">
                 <h3 className="font-mono text-sm font-medium break-all">{node.name}</h3>
                 <div className="mt-1 text-xs font-medium text-muted">{node.total} GPU</div>
+                {node.location && <p className="mt-1 text-xs text-muted">{node.location.label}{node.location.zone ? ` · ${node.location.zone}` : ""}</p>}
               </div>
             </div>
             {node.allocated === undefined ? (
