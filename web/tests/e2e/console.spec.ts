@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
+import { uploadWorkload } from "./upload";
 
 function required(name: string) {
   const value = process.env[name];
@@ -95,10 +96,7 @@ test("simulated cluster uploads Deployment YAML, allocates GPUs and replays once
   await page.getByRole("combobox", { name: "集群", exact: true }).selectOption(cluster);
   const yaml = `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: mock-deployment\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: server\n          image: ${required("CI_JOB_IMAGE")}\n          resources:\n            limits:\n              ${required("E2E_GPU_RESOURCE")}: 1\n`;
   await page.getByRole("tab", { name: "YAML" }).click();
-  await page.getByLabel("选择 YAML 文件").setInputFiles({
-    name: "mock-deployment.yml", mimeType: "application/yaml", buffer: Buffer.from(yaml, "utf8"),
-  });
-  await expect(page.getByText("已载入：mock-deployment.yml")).toBeVisible();
+  await uploadWorkload(page, "mock-deployment.yml", yaml);
   const submitted = page.waitForResponse(response =>
     response.url().endsWith(`/api/v1/clusters/${cluster}/tasks`) && response.request().method() === "POST");
   await page.getByRole("button", { name: "提交 YAML" }).click();
@@ -216,11 +214,7 @@ test("submits a GPU Deployment from YAML, replays without duplication and cancel
   const override = process.env.E2E_SCHEDULER_NAME ? "      schedulerName: submitted-scheduler\n" : "";
   const yaml = `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ${name}\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ${name}\n  template:\n    metadata:\n      labels:\n        app: ${name}\n    spec:\n${override}      containers:\n        - name: workload\n          image: ${image}\n          command: ["/bin/sleep"]\n          args: ["600"]\n          resources:\n            requests:\n              ${required("E2E_GPU_RESOURCE")}: 1\n            limits:\n              ${required("E2E_GPU_RESOURCE")}: 1\n`;
   await page.getByRole("tab", { name: "YAML" }).click();
-  await page.getByLabel("选择 YAML 文件").setInputFiles({
-    name: "model-deployment.yaml", mimeType: "application/yaml", buffer: Buffer.from(yaml, "utf8"),
-  });
-  await expect(page.getByRole("status")).toContainText("已载入：model-deployment.yaml");
-  await expect(page.getByLabel("Kubernetes YAML")).toHaveValue(yaml);
+  await uploadWorkload(page, "model-deployment.yaml", yaml);
   const submitted = page.waitForResponse(response =>
     response.url().endsWith(`/api/v1/clusters/${cluster}/tasks`) && response.request().method() === "POST");
   await page.getByRole("button", { name: "提交 YAML" }).click();

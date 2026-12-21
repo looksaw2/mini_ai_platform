@@ -56,7 +56,7 @@ test("browser drives the scheduler and checks each visible transition against th
     await submit("候补丙", 1);
     await expect(row("候补丙")).toContainText("等待中");
     await expect(row("候补丙")).toContainText("未分配");
-    await expect(page.getByRole("status")).toContainText("已受理");
+    await expect(page.getByRole("region", { name: "新建任务" }).getByRole("status")).toContainText("已受理");
     const observed = await snapshot();
     expect(observed.nodes.map((node) => node.allocated)).toEqual([4, 2]);
     expect(observed.tasks.map((task) => task.status)).toEqual(["RUNNING", "RUNNING", "QUEUED"]);
@@ -77,7 +77,7 @@ test("browser drives the scheduler and checks each visible transition against th
       const result = await response;
       expect(result.status()).toBe(200);
       expect((await result.json()).outcome).toBe("already_applied");
-      await expect(staleTab.getByRole("status")).toContainText("此操作已执行");
+      await expect(staleTab.getByRole("region", { name: "任务列表" }).getByRole("status")).toContainText("此操作已执行");
       expect(await snapshot()).toEqual(before);
     }
     await repeat("完成 训练甲", "complete");

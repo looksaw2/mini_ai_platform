@@ -1,5 +1,28 @@
 import { expect, test } from "@playwright/test";
 import { simulationApi } from "./simulation";
+import { uploadWorkload } from "./upload";
+
+test("YAML upload works while the globe module is still loading", async ({ page }) => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const globe = /\/Globe(?:-[^/]+)?\.(?:tsx|js)(?:\?.*)?$/;
+  await page.route(globe, async route => {
+    await gate;
+    await route.continue();
+  });
+  try {
+    const loading = page.waitForRequest(globe);
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await loading;
+    await page.getByRole("tab", { name: "YAML" }).click();
+    await page.getByRole("button", { name: "Deployment 示例" }).click();
+    const yaml = await page.getByRole("textbox", { name: "Kubernetes YAML" }).inputValue();
+    await uploadWorkload(page, "model-deployment.yaml", yaml.replace("model-server", "slow-load"));
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+});
 
 test("first fit, strict FIFO and external completion are visible without clicking refresh", async ({ page, request }) => {
   const row = (name: string) => page.getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) });
