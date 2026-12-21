@@ -60,7 +60,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 export E2E_KUBECONFIG="$kubeconfig" E2E_JOB_NAMESPACE=console-jobs E2E_JOB_CLUSTER=kind-console E2E_KIND_NAME="$name"
-export E2E_GPU_RESOURCE=example.test/mock-gpu E2E_JOB_BACKOFF_LIMIT=1
+export E2E_GPU_RESOURCE=example.test/mock-gpu E2E_JOB_BACKOFF_LIMIT=1 E2E_SCHEDULER_NAME=default-scheduler
 k=("$E2E_KUBECTL" --kubeconfig "$kubeconfig")
 cat > "$lab/kind.yaml" <<'YAML'
 kind: Cluster
@@ -252,6 +252,7 @@ import os
 env = os.environ
 print(json.dumps({env["E2E_JOB_CLUSTER"]: {
     "label": "CI kind", "api_url": env["CI_CLUSTER_API_URL"], "namespace": env["E2E_JOB_NAMESPACE"],
+    "scheduler_name": env["E2E_SCHEDULER_NAME"],
     "gpu_resource": env["E2E_GPU_RESOURCE"], "job_image": env["CI_JOB_IMAGE"],
     "job_command": ["/bin/sleep", "600"], "job_backoff_limit": int(env["E2E_JOB_BACKOFF_LIMIT"]),
     "node_locations": {

@@ -150,6 +150,7 @@ test("configured kind cluster creates one Kubernetes Job on replay and cancels i
   const podSelector = `batch.kubernetes.io/job-name=${jobName}`;
   const job = JSON.parse(kubectl("get", "job", jobName, "-o", "json"));
   const resource = required("E2E_GPU_RESOURCE");
+  if (process.env.E2E_SCHEDULER_NAME) expect(job.spec.template.spec.schedulerName).toBe(process.env.E2E_SCHEDULER_NAME);
   expect(job.spec.backoffLimit).toBe(Number(process.env.E2E_JOB_BACKOFF_LIMIT ?? "0"));
   expect(job.spec.template.spec.containers[0].resources).toEqual({
     limits: { [resource]: "2" }, requests: { [resource]: "2" },
@@ -212,7 +213,8 @@ test("submits a GPU Deployment from YAML, replays without duplication and cancel
   await page.getByRole("combobox", { name: "集群", exact: true }).selectOption(cluster);
   const name = `yaml-${randomUUID().slice(0, 8)}`;
   const image = required("CI_JOB_IMAGE");
-  const yaml = `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ${name}\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ${name}\n  template:\n    metadata:\n      labels:\n        app: ${name}\n    spec:\n      containers:\n        - name: workload\n          image: ${image}\n          command: ["/bin/sleep"]\n          args: ["600"]\n          resources:\n            requests:\n              ${required("E2E_GPU_RESOURCE")}: 1\n            limits:\n              ${required("E2E_GPU_RESOURCE")}: 1\n`;
+  const override = process.env.E2E_SCHEDULER_NAME ? "      schedulerName: submitted-scheduler\n" : "";
+  const yaml = `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ${name}\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: ${name}\n  template:\n    metadata:\n      labels:\n        app: ${name}\n    spec:\n${override}      containers:\n        - name: workload\n          image: ${image}\n          command: ["/bin/sleep"]\n          args: ["600"]\n          resources:\n            requests:\n              ${required("E2E_GPU_RESOURCE")}: 1\n            limits:\n              ${required("E2E_GPU_RESOURCE")}: 1\n`;
   await page.getByRole("tab", { name: "YAML" }).click();
   await page.getByLabel("选择 YAML 文件").setInputFiles({
     name: "model-deployment.yaml", mimeType: "application/yaml", buffer: Buffer.from(yaml, "utf8"),
@@ -231,6 +233,7 @@ test("submits a GPU Deployment from YAML, replays without duplication and cancel
   const selector = `mini-ai-platform-task=${task.id}`;
   try {
     const deployment = JSON.parse(kubectl("get", "deployment", deploymentName, "-o", "json"));
+    if (process.env.E2E_SCHEDULER_NAME) expect(deployment.spec.template.spec.schedulerName).toBe(process.env.E2E_SCHEDULER_NAME);
     expect(deployment.metadata.labels["app.kubernetes.io/managed-by"]).toBe("mini-ai-platform");
     expect(deployment.spec.selector.matchLabels["mini-ai-platform-task"]).toBe(task.id);
     const replay = await page.request.post(`/api/v1/clusters/${cluster}/tasks`, {
@@ -290,6 +293,7 @@ test("submits a GPU Job from YAML and keeps the object idempotent", async ({ pag
   const selector = `mini-ai-platform-task=${task.id}`;
   try {
     const job = JSON.parse(kubectl("get", "job", jobName, "-o", "json"));
+    if (process.env.E2E_SCHEDULER_NAME) expect(job.spec.template.spec.schedulerName).toBe(process.env.E2E_SCHEDULER_NAME);
     expect(job.spec.template.spec.containers[0].resources.limits[resource]).toBe("1");
     const replay = await page.request.post(`/api/v1/clusters/${cluster}/tasks`, {
       headers: { origin }, data: response.request().postDataJSON(),

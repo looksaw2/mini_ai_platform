@@ -12,6 +12,8 @@ export interface Cluster {
   kind: "simulation" | "kubernetes";
   provider: string | null;
   region: string | null;
+  gpu_resource?: string | null;
+  refresh_interval_ms?: number;
 }
 
 async function read<T>(path: string): Promise<T> {

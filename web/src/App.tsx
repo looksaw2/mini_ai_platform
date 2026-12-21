@@ -90,6 +90,12 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
     const result = await readOverview(cluster.id);
     if (seq === readSeq.current && mounted.current) {
       setRead((state) => settleRead(state, seq, result));
+      setFeedback((previous) => {
+        if (!result || previous?.result.kind !== "accepted") return previous;
+        const submitted = previous.result.task;
+        const current = result.tasks.find((task) => task.id === submitted.id);
+        return current && current.status !== submitted.status ? null : previous;
+      });
     }
   }, [cluster.id]);
 
@@ -101,6 +107,16 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
       ++readSeq.current;
     };
   }, [refresh]);
+
+  // Wait for the last read to finish before scheduling another one.
+  useEffect(() => {
+    const delay = cluster.refresh_interval_ms;
+    if (!delay || busy || read.phase === "idle" || read.phase === "loading") return;
+    const timer = window.setTimeout(() => {
+      if (!writing.current) void refresh();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [cluster.refresh_interval_ms, read, busy, refresh]);
 
   const pending = useRef<{ signature: string; id: string } | null>(null);
   const simulation = cluster.kind === "simulation";
@@ -179,7 +195,7 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
           <h2 id="submit-title" className="flex items-center gap-2 font-semibold">
             <Plus aria-hidden="true" className="size-4 text-forest" />新建任务
           </h2>
-          <SubmitForm busy={busy} workloadMode={cluster.kind} hasKubernetesCluster={hasKubernetesCluster}
+          <SubmitForm busy={busy} gpuResource={cluster.gpu_resource ?? undefined} workloadMode={cluster.kind} hasKubernetesCluster={hasKubernetesCluster}
             onSelectKubernetes={onSelectKubernetes} onSubmit={(input) => void write({ kind: "submit", input })} />
           {feedback?.operation === "submit" && <OperationFeedback {...feedback} />}
         </section>

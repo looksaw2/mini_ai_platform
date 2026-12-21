@@ -43,8 +43,9 @@ spec:
             limits:
               nvidia.com/gpu: 1`;
 
-export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesCluster = false, onSelectKubernetes, onSubmit }: {
+export function SubmitForm({ busy, gpuResource = "nvidia.com/gpu", workloadMode = "simulation", hasKubernetesCluster = false, onSelectKubernetes, onSubmit }: {
   busy: boolean;
+  gpuResource?: string;
   workloadMode?: "simulation" | "kubernetes";
   hasKubernetesCluster?: boolean;
   onSelectKubernetes?: () => void;
@@ -161,10 +162,10 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
             <span className="text-xs text-muted">快速填入示例</span>
             <div className="flex gap-1.5">
               <Button type="button" variant="ghost" compact disabled={busy} onClick={() => {
-                setYaml(exampleJob); setYamlFileName(""); setError("");
+                setYaml(exampleJob.replace("nvidia.com/gpu", () => gpuResource)); setYamlFileName(""); setError("");
               }}>Job 示例</Button>
               <Button type="button" variant="ghost" compact disabled={busy} onClick={() => {
-                setYaml(exampleDeployment); setYamlFileName(""); setError("");
+                setYaml(exampleDeployment.replace("nvidia.com/gpu", () => gpuResource)); setYamlFileName(""); setError("");
               }}>Deployment 示例</Button>
             </div>
           </div>
