@@ -50,8 +50,21 @@ export default function App() {
 
   return (
     <main className="console">
+      <nav className="console-nav" aria-label="控制台">
+        <a className="brand" href="#console-title">
+          <span className="brand-mark" aria-hidden="true" />
+          Mini AI Platform
+        </a>
+        <div className="console-links">
+          <a href="#cluster-title">资源</a>
+          <a href="#tasks-title">任务</a>
+        </div>
+      </nav>
       <header className="page-header">
-        <h1>GPU 任务调度</h1>
+        <div>
+          <span className="mode"><span aria-hidden="true" />模拟集群</span>
+          <h1 id="console-title">GPU 任务调度</h1>
+        </div>
         <button type="button" className="refresh" onClick={() => void refresh()}>刷新状态</button>
       </header>
 
