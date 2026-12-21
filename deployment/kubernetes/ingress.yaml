@@ -1,0 +1,27 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mini-ai-platform
+  namespace: mini-ai-platform
+  labels:
+    app.kubernetes.io/part-of: mini-ai-platform
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: gpu.example.test
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: api
+                port:
+                  number: 8080
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 8080

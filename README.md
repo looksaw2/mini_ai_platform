@@ -75,6 +75,10 @@ npm --prefix web run dev
 
 把后端启动输出中的 `LISTENING` 地址用于 `API_TARGET`，再打开 Vite 输出的页面地址。复用环境变量样例中的模拟库存时，可切换到 `simulation` 后提交 4 卡、2 卡和 1 卡任务验证排队与补位。需要直接核对模拟快照时，请求 `/api/v1/clusters/simulation/overview`。
 
+## 容器部署
+
+Docker Compose 与 Kubernetes 部署文件位于 [`deployment/`](deployment/)。Compose 可启动 PostgreSQL、API 和 Web；Kubernetes 清单部署 API 与 Web，并连接预先创建 schema 的 PostgreSQL。具体配置见[部署说明](deployment/README.md)。
+
 ## 提交重试
 
 调用 `POST /api/v1/clusters/<集群 ID>/tasks` 时，可以为一次逻辑提交设置一个 `Idempotency-Key`。首次受理返回 `201`。同一个键配相同 JSON 请求体会返回 `200`、原任务 ID 和当前任务状态。对象字段顺序与 JSON 格式空白不参与比较。同一个键配不同请求体会返回 `409 IDEMPOTENCY_KEY_CONFLICT`。未提供此标头的提交仍按独立任务处理。

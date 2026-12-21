@@ -1,0 +1,58 @@
+name: mini-ai-platform
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    image: mini-ai-platform-api:local
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      DB_SCHEMA: public
+      BIND_ADDR: 0.0.0.0:8080
+      DEFAULT_CLUSTER_ID: simulation
+      SCHEDULER_CONCURRENCY_STRATEGY: ${SCHEDULER_CONCURRENCY_STRATEGY:-node}
+      SCHEDULER_RECONCILE_INTERVAL_MS: ${SCHEDULER_RECONCILE_INTERVAL_MS:-100}
+      SIM_CLUSTERS_JSON: '{"simulation":{"label":"Local simulation","schema":"public","initial_nodes":{"node-a":4,"node-b":2}}}'
+      MINI_AI_DISABLE_DOTENV: "1"
+
+  web:
+    image: mini-ai-platform-web:local
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.web
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:${WEB_PUBLISHED_PORT:-8081}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  postgres-data:

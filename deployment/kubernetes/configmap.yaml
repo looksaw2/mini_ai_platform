@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mini-ai-platform
+  namespace: mini-ai-platform
+data:
+  BIND_ADDR: "0.0.0.0:8080"
+  DB_SCHEMA: mini_ai
+  DEFAULT_CLUSTER_ID: simulation
+  SCHEDULER_CONCURRENCY_STRATEGY: node
+  SCHEDULER_RECONCILE_INTERVAL_MS: "100"
+  SIM_CLUSTERS_JSON: >-
+    {"simulation":{"label":"Kubernetes demo simulation","schema":"mini_ai","initial_nodes":{"node-a":4,"node-b":2}}}
+
+  # Leave SSO disabled until these values and APP_PUBLIC_URL are configured together.
+  APP_PUBLIC_URL: ""
+  OIDC_ISSUER_URL: ""
+  OIDC_CLIENT_ID: ""
+  OIDC_ADMIN_GROUP: ""
+  OIDC_GROUPS_CLAIM: groups
+  KUBE_HTTP_TIMEOUT_SECONDS: "10"
+
