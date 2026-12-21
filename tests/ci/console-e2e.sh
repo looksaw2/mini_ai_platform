@@ -326,9 +326,9 @@ replay="$("$cli_binary" submit --cluster "$E2E_JOB_CLUSTER" --file "$lab/cli-job
 status_output=
 for ((attempt=0; attempt<30; attempt++)); do
   status_output="$("$cli_binary" status --cluster "$E2E_JOB_CLUSTER" --task "$task_id")"
-  if rg -q '^status: RUNNING$' <<<"$status_output"; then break; fi
+  if grep -q '^status: RUNNING$' <<<"$status_output"; then break; fi
   sleep 1
 done
-rg -q '^status: RUNNING$' <<<"$status_output"
+grep -q '^status: RUNNING$' <<<"$status_output"
 [[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get jobs -l "mini-ai-platform-task=$task_id" -o name | wc -l)" -eq 1 ]]
 printf 'CLI YAML submit, idempotent replay, status lookup and single Job checks passed.\n'
