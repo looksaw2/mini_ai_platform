@@ -165,6 +165,7 @@ npm --prefix web run build
 更多资料：
 
 - [Docker Compose 使用说明](deployment/docker/README.md)
+- [逐步操作与验收截图指南（中文）](docs/user-guide-zh.md)
 - [Kubernetes 部署说明](deployment/kubernetes/README.md)
 - [GPU 调度策略](docs/scheduling-policies.md)
 - [并发策略与基准](docs/scheduler-concurrency.md)
