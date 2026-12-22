@@ -76,11 +76,35 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 
 | 检查 | 实际结果 |
 |---|---|
-| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --workspace` | 166 项 Rust 单元与集成测试通过，1 项手工吞吐基准按设计忽略。 |
+| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --workspace` | 171 项 Rust 单元与集成测试通过，1 项手工吞吐基准按设计忽略。 |
 | `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all -- --check` | 通过。 |
-| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 74 项 Web 单测通过；类型检查和生产构建通过。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 76 项 Web 单测通过；类型检查和生产构建通过。 |
 | `bash tests/ci/console-e2e.sh` | 本轮隔离 kind 完整 Playwright 11/11 通过，浏览器实测资源返回、`/` 搜索、`r` 刷新、`?` 帮助及批量删除两个 ConfigMap；双容器 Pod 日志读回包含 `app` 和 `sidecar`，Web 资源选择器显示配置短名 `pp`。CLI 全套 acceptance 通过，实际用 `--sort-by .metadata.name` 排序筛选的 ConfigMap 结果；批量删除先拒绝确认并核实对象仍在，再用单个 `delete -y` 命令删除两个 ConfigMap；同时验证 `get pp`、`--all-containers` 日志及 `auth can-i --list`。 |
 
 新增 RBAC 查询通过 Kubernetes `SelfSubjectAccessReview` 检查服务端预配置的集群凭证；它不模拟 Web 登录用户的 Kubernetes 身份。Pod `--all-containers` 先读取 Pod spec 再逐容器查询日志；`resource_aliases` 由 API discovery 同时提供给 Web 与 CLI。资源排序、导航历史、默认键盘快捷键和多对象删除通过单测和真实 kind 浏览器/CLI 联测。完整 K9s 功能差异仍以 [功能矩阵](k9s-parity.md) 为准。
 
 本次继续扩展 XRay：Web 和 CLI 可请求 1–4 层关系深度，服务端以无状态 BFS 递归展开 owner、selector 命中资源和 Pod/Node 关系，最多返回 200 个关联对象，并在结果达到上限或 RBAC 阻止子查询时返回 warning。kind e2e 用真实 Deployment 资源验证 Web 选择深度 4 后显示 ReplicaSet、Pod、Node；CLI 同样输出完整 Deployment → ReplicaSet → Pod → Node 链路。资源浏览器 e2e 还使用随机 label 和 `metadata.name` field selector 并核对 Kubernetes API 只返回目标 ConfigMap。整个控制台脚本重新运行通过：11 项 Playwright 测试通过，随后 CLI 验收通过，脚本退出码为 0，并清理本轮创建的 kind 集群和数据库 schema。
+
+### K9s Custom Views 自定义列
+
+每个集群可在 `KUBE_CLUSTERS_JSON.<cluster>.resource_columns` 按 GVR 配置 `{name,path}` 列定义。平台 discovery 将定义同时返回给 Web 和 CLI；缺少匹配定义时两端沿用默认列。当前路径语法支持对象字段和数字数组索引，不支持 K9s `views.yaml` 的宽列/隐藏/对齐属性、namespace override 或实时改配置。
+
+| 检查 | 实际结果 |
+|---|---|
+| `cargo test -p platform-kubernetes -p platform-http -p mini_ai_cli --lib` | 75 项通过，含 GVR/JSON 路径配置校验、重复列名拒绝、CLI 数组索引渲染。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 75 项 Web 单测通过，类型检查和生产构建通过。 |
+| kind `E2E_GREP='Kubernetes resource browser discovers' bash tests/ci/console-e2e.sh` | 1 项 Web e2e 和完整 CLI acceptance 通过；两端读取相同 `v1/configmaps` 列配置，Web 显示 `OWNER` 表头，CLI 显示 `NAME / OWNER` 和实际 `edited-by-cli` 值。临时 kind 集群和 schema 已清理。 |
+
+### K9s UsedBy 资源反查
+
+Web 与 CLI 通过同一无状态 API 查询被资源引用的 Pod。支持 Secret 的普通/投射 volume、容器 env/envFrom 和 imagePullSecrets；ConfigMap 的 volume/projected/env/envFrom；PVC volume claim；ServiceAccount（含省略时默认的 `default`）。查询限定在资源 namespace，最多扫描 200 个 Pod，结果携带关系节点，分页截断及 RBAC 不足会返回 warning。CLI 命令为 `mini-ai used-by RESOURCE NAME --cluster ID [-n NAMESPACE]`。
+
+| 检查 | 实际结果 |
+|---|---|
+| `cargo test -p platform-http -p mini_ai_cli --lib` | 56 项通过；HTTP 单测覆盖 Secret、ConfigMap、PVC、ServiceAccount 的引用路径及默认 ServiceAccount，CLI 单测覆盖命令解析。 |
+| Web `npm test -- --run` | 76 项通过，新增 ConfigMap 使用 Pod 的按钮、结果渲染与 API 参数测试。 |
+| `cargo fmt --all -- --check`、`cargo clippy -p platform-http -p mini_ai_cli -p mini_ai_platform --all-targets -- -D warnings` | 通过。 |
+| Web `npx tsc --noEmit`、`npm run build` | 类型检查和生产构建通过。 |
+| 隔离 kind `E2E_GREP='Kubernetes resource browser discovers'` | Web 1/1 通过；CLI acceptance 全套通过，实际创建挂载 ConfigMap 的 Pod 后，CLI `used-by` 返回该 Pod，浏览器也核对同一关联。临时集群和 schema 已清理。 |
+
+随后执行 `cargo test --workspace` 全套回归：171 项通过、1 项手工吞吐基准忽略；Web 76 项通过。kind 验收使用 `/tmp/mini-ai-e2e-tools/kubectl` v1.37.0，下载文件通过官方 SHA-256 校验；没有改动预先存在的 kind 集群或 PostgreSQL 容器。

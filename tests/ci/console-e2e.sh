@@ -289,6 +289,10 @@ print(json.dumps({env["E2E_JOB_CLUSTER"]: {
     "gpu_resource": env["E2E_GPU_RESOURCE"], "job_image": env["CI_JOB_IMAGE"],
     "job_command": ["/bin/sleep", "600"], "job_backoff_limit": int(env["E2E_JOB_BACKOFF_LIMIT"]),
     "resource_aliases": {"pp": "v1/pods", "dep": "apps/v1/deployments"},
+    "resource_columns": {"v1/configmaps": [
+        {"name": "NAME", "path": ".metadata.name"},
+        {"name": "OWNER", "path": ".data.owner"}
+    ]},
     "node_locations": {
         f"{env['E2E_KIND_NAME']}-worker": {"label": "Seattle", "region": "us-west", "latitude": 47.61, "longitude": -122.33},
         f"{env['E2E_KIND_NAME']}-worker2": {"label": "Singapore", "region": "ap-southeast", "latitude": 1.35, "longitude": 103.82}
@@ -361,6 +365,31 @@ data:
   owner: cli-test
 YAML
 "$cli_binary" apply --context "$E2E_JOB_CLUSTER" --file "$lab/cli-configmap.yaml" -n "$E2E_JOB_NAMESPACE" >/dev/null
+used_by_pod="cli-config-reader-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $used_by_pod
+spec:
+  restartPolicy: Never
+  containers:
+    - name: reader
+      image: $CI_JOB_IMAGE
+      command: ["/bin/sleep", "600"]
+      volumeMounts:
+        - name: model-config
+          mountPath: /etc/model
+  volumes:
+    - name: model-config
+      configMap:
+        name: $resource_name
+YAML
+used_by_output="$($cli_binary used-by configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -Fq "ConfigMap/$resource_name" <<<"$used_by_output"
+grep -Fq "used-by → Pod/$used_by_pod" <<<"$used_by_output"
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" delete pod "$used_by_pod" --ignore-not-found --wait=false >/dev/null
+printf 'CLI UsedBy found a live Pod mounting the selected ConfigMap.\n'
 editor="$lab/mini-ai-edit"
 cat > "$editor" <<'SH'
 #!/bin/sh
@@ -378,7 +407,10 @@ description="$("$cli_binary" describe configmaps "$resource_name" --context "$E2
 sorted_configmaps="$("$cli_binary" get configmaps --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" \
   -l "mini-ai-sort-suite=$resource_name" --sort-by .metadata.name -o json)"
 python3 -c 'import json,sys; names=[item["metadata"]["name"] for item in json.load(sys.stdin)]; assert names == sorted(names), names' <<<"$sorted_configmaps"
-printf 'CLI sorted the complete filtered ConfigMap result by metadata.name.\n'
+custom_columns="$("$cli_binary" get configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -q '^NAME[[:space:]]\+OWNER$' <<<"$custom_columns"
+grep -q "^$resource_name[[:space:]]\+edited-by-cli$" <<<"$custom_columns"
+printf 'CLI sorted filtered ConfigMaps and rendered configured NAME/OWNER columns.\n'
 grep -Fq "Name:       $resource_name" <<<"$description"
 grep -q '^Events:$' <<<"$description"
 events_output="$("$cli_binary" events --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --field-selector type=Warning)"

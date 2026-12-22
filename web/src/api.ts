@@ -190,6 +190,13 @@ export function readKubeXRay(cluster: string, resource: ApiResource, name: strin
   return read<XRayResponse>(`${clusterPrefix(cluster)}/resources/${encodeURIComponent(resource.group)}/${encodeURIComponent(resource.version)}/${encodeURIComponent(resource.resource)}/${encodeURIComponent(name)}/xray${suffix}`);
 }
 
+export function readKubeUsedBy(cluster: string, resource: ApiResource, name: string, namespace?: string): Promise<XRayResponse> {
+  const params = new URLSearchParams();
+  if (namespace) params.set("namespace", namespace);
+  const suffix = params.size ? `?${params.toString()}` : "";
+  return read<XRayResponse>(`${clusterPrefix(cluster)}/resources/${encodeURIComponent(resource.group)}/${encodeURIComponent(resource.version)}/${encodeURIComponent(resource.resource)}/${encodeURIComponent(name)}/used-by${suffix}`);
+}
+
 export async function applyKubeResource(cluster: string, resource: ApiResource, namespace: string | undefined, manifestYaml: string): Promise<Record<string, unknown>> {
   const response = await fetch(root + `${clusterPrefix(cluster)}/resources/${encodeURIComponent(resource.group)}/${encodeURIComponent(resource.version)}/${encodeURIComponent(resource.resource)}`, {
     method: "PUT",

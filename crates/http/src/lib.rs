@@ -104,6 +104,10 @@ pub fn router(config: RouterConfig) -> Router {
             get(kubernetes_console::xray_resource),
         )
         .route(
+            "/api/v1/clusters/{id}/resources/{group}/{version}/{resource}/{name}/used-by",
+            get(kubernetes_console::used_by_resource),
+        )
+        .route(
             "/api/v1/clusters/{id}/resources/core/v1/nodes/{name}/scheduling",
             put(kubernetes_console::set_node_scheduling),
         )

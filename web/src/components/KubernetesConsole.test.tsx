@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyKubeResource, deleteKubeResource, drainKubeNode, readKubePodLogs, readKubePulses, readKubeResource, readKubeResourceList, readKubeResources, readKubeXRay, reviewKubeAccess, reviewKubeRules, setKubeNodeScheduling, watchKubeResources } from "../api";
+import { applyKubeResource, deleteKubeResource, drainKubeNode, readKubePodLogs, readKubePulses, readKubeResource, readKubeResourceList, readKubeResources, readKubeUsedBy, readKubeXRay, reviewKubeAccess, reviewKubeRules, setKubeNodeScheduling, watchKubeResources } from "../api";
 import { KubernetesConsole } from "./KubernetesConsole";
 
 vi.mock("../api", () => ({
@@ -11,6 +11,7 @@ vi.mock("../api", () => ({
   readKubePodLogs: vi.fn(),
   readKubeResource: vi.fn(),
   readKubeXRay: vi.fn(),
+  readKubeUsedBy: vi.fn(),
   reviewKubeAccess: vi.fn(),
   reviewKubeRules: vi.fn(),
   applyKubeResource: vi.fn(),
@@ -36,6 +37,7 @@ const resources = [
   { group: "core", version: "v1", resource: "nodes", kind: "Node", namespaced: false, short_names: ["no"], verbs: ["list", "get", "patch"] },
   { group: "metrics.k8s.io", version: "v1beta1", resource: "nodes", kind: "NodeMetrics", namespaced: false, short_names: [], verbs: ["list", "get"] },
   { group: "metrics.k8s.io", version: "v1beta1", resource: "pods", kind: "PodMetrics", namespaced: true, short_names: [], verbs: ["list", "get"] },
+  { group: "core", version: "v1", resource: "configmaps", kind: "ConfigMap", namespaced: true, short_names: ["cm"], verbs: ["list", "get", "delete"] },
 ];
 const pod = {
   apiVersion: "v1",
@@ -58,6 +60,12 @@ const service = {
   kind: "Service",
   metadata: { name: "trainer-service", namespace: "training" },
   spec: { ports: [{ port: 80, targetPort: 8080 }], selector: { app: "trainer" } },
+};
+const configMap = {
+  apiVersion: "v1",
+  kind: "ConfigMap",
+  metadata: { name: "model-config", namespace: "training" },
+  data: { model: "small" },
 };
 const deployment = {
   apiVersion: "apps/v1",
@@ -131,6 +139,7 @@ describe("KubernetesConsole", () => {
       items: resource.resource === "namespaces"
         ? [{ metadata: { name: "training" } }, { metadata: { name: "default" } }]
         : resource.resource === "events" ? [event]
+        : resource.resource === "configmaps" ? [configMap]
         : resource.resource === "services" ? [service]
         : resource.resource === "deployments" ? [deployment]
         : resource.resource === "replicasets" ? [
@@ -152,6 +161,7 @@ describe("KubernetesConsole", () => {
       resource.kind === "Deployment" ? deployment : resource.kind === "CronJob" ? cronjob
         : resource.kind === "StatefulSet" ? statefulset : resource.kind === "DaemonSet" ? daemonset
         : resource.kind === "Service" ? service
+        : resource.kind === "ConfigMap" ? configMap
         : resource.kind === "Node" ? node : pod);
     vi.mocked(readKubePodLogs).mockResolvedValue({ logs: "step 1: ready\n" });
     vi.mocked(reviewKubeAccess).mockResolvedValue({ allowed: false, denied: true, reason: "RBAC: denied", evaluation_error: null });
@@ -209,6 +219,33 @@ describe("KubernetesConsole", () => {
     fireEvent.click(screen.getByRole("button", { name: "按名称排序（升序）" }));
     expect(rowNames()[0]).toContain("trainer-z");
     expect(region.querySelector("th[aria-sort='descending']")?.textContent).toContain("名称");
+  });
+
+  it("renders custom resource columns supplied by the configured cluster", async () => {
+    const configured = resources.map((resource) => resource.resource === "pods" ? {
+      ...resource,
+      columns: [
+        { name: "NAME", path: ".metadata.name" },
+        { name: "NODE", path: ".spec.nodeName" },
+        { name: "IMAGE", path: ".spec.containers[0].image" },
+      ],
+    } : resource);
+    vi.mocked(readKubeResources).mockResolvedValue(configured);
+    vi.mocked(readKubeResourceList).mockImplementation(async (_cluster, resource) => ({
+      items: resource.resource === "namespaces" ? [{ metadata: { name: "training" } }]
+        : resource.resource === "pods" ? [{
+          metadata: { name: "trainer-7", namespace: "training" },
+          spec: { nodeName: "worker-a", containers: [{ image: "trainer:v2" }] },
+        }]
+        : [],
+      continue_token: null,
+      resource_version: "12",
+    }));
+    render(<KubernetesConsole cluster="prod" defaultNamespace="training" />);
+    const region = await screen.findByRole("region", { name: "Kubernetes 资源表格" });
+    expect(await within(region).findByRole("row", { name: /trainer-7 worker-a trainer:v2/ })).toBeTruthy();
+    expect(within(region).getByRole("button", { name: "按NODE排序" })).toBeTruthy();
+    expect(within(region).queryByRole("button", { name: /按命名空间排序/ })).toBeNull();
   });
 
   it("keeps resource navigation history and returns to the previous resource", async () => {
@@ -358,6 +395,29 @@ describe("KubernetesConsole", () => {
     await waitFor(() => expect(readKubeResource).toHaveBeenCalledWith(
       "prod", resources[5], "trainer-rs", "training",
     ));
+  });
+
+  it("shows Pods that use a selected ConfigMap", async () => {
+    vi.mocked(readKubeUsedBy).mockResolvedValue({
+      root: {
+        relation: "root", parent: null, depth: 0, group: "core", version: "v1", resource: "configmaps", kind: "ConfigMap",
+        namespace: "training", name: "model-config", object: configMap,
+      },
+      related: [{
+        relation: "used-by", parent: "core/v1/configmaps/training/model-config", depth: 1,
+        group: "core", version: "v1", resource: "pods", kind: "Pod", namespace: "training", name: "trainer-7", object: pod,
+      }],
+      warnings: [],
+    });
+    render(<KubernetesConsole cluster="prod" defaultNamespace="training" />);
+    await screen.findByRole("row", { name: /trainer-7/ });
+    fireEvent.change(screen.getByRole("combobox", { name: "Kubernetes 资源" }), { target: { value: "core/v1/configmaps" } });
+    const row = await screen.findByRole("row", { name: /model-config/ });
+    fireEvent.click(within(row).getByRole("button", { name: "model-config" }));
+    const detail = await screen.findByRole("region", { name: "model-config 详情" });
+    fireEvent.click(within(detail).getByRole("button", { name: "查看使用者" }));
+    expect(await within(detail).findByRole("button", { name: "Pod/trainer-7 · training" })).toBeTruthy();
+    expect(readKubeUsedBy).toHaveBeenCalledWith("prod", resources.find((resource) => resource.kind === "ConfigMap"), "model-config", "training");
   });
 
   it("loads node and Pod container metrics when the Metrics API is available", async () => {

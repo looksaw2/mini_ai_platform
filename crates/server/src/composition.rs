@@ -100,6 +100,9 @@ struct RealCluster {
     node_locations: Option<BTreeMap<String, LocationDefinition>>,
     #[serde(default)]
     resource_aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    resource_columns:
+        BTreeMap<String, Vec<platform_application::kubernetes_console::ResourceColumn>>,
 }
 
 fn cluster_definitions<T: serde::de::DeserializeOwned>(
@@ -222,6 +225,7 @@ fn kubernetes(
             read_only: entry.read_only,
             node_locations: node_locations.unwrap_or_default(),
             resource_aliases: entry.resource_aliases,
+            resource_columns: entry.resource_columns,
             request_timeout: Duration::from_secs(u64::from(
                 entry.request_timeout_seconds.unwrap_or(default_timeout),
             )),

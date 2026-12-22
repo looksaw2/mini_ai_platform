@@ -20,7 +20,8 @@ use platform_application::{
     kubernetes_console::{
         AccessReviewRequest, AccessRulesResponse, ApiResource, NodePulse, PodPulse,
         PortForwardRequest, PortForwardTargetKind, PulseResponse, RemoteCommandKind,
-        RemoteCommandRequest, ResourceQuery, WorkloadPulse, XRayObject, XRayResponse,
+        RemoteCommandRequest, ResourceColumn, ResourceQuery, WorkloadPulse, XRayObject,
+        XRayResponse,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ pub(super) struct ResourceView {
     namespaced: bool,
     short_names: Vec<String>,
     verbs: Vec<String>,
+    columns: Vec<ResourceColumn>,
 }
 
 impl From<ApiResource> for ResourceView {
@@ -56,6 +58,7 @@ impl From<ApiResource> for ResourceView {
             namespaced: value.namespaced,
             short_names: value.short_names,
             verbs: value.verbs,
+            columns: value.columns,
         }
     }
 }
@@ -598,6 +601,161 @@ pub(super) async fn get_resource(
         .await
         .map_err(unavailable)?;
     Ok(Json(value))
+}
+
+pub(super) async fn used_by_resource(
+    State(state): State<ConsoleState>,
+    Path((cluster, group, version, resource, name)): Path<(String, String, String, String, String)>,
+    Query(query): Query<GetQuery>,
+) -> Result<Json<XRayResponse>, ApiError> {
+    if query.namespace.as_deref().is_some_and(str::is_empty) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidResource,
+            "namespace 不能为空。",
+        ));
+    }
+    let backend = backend(&state, &cluster)?;
+    let resources = backend.api_resources().await.map_err(unavailable)?;
+    let definition = api_resource(resources.clone(), &group, &version, &resource)?;
+    if !definition.namespaced
+        || !matches!(
+            definition.kind.as_str(),
+            "Secret" | "ConfigMap" | "PersistentVolumeClaim" | "ServiceAccount"
+        )
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ApiErrorCode::InvalidResource,
+            "UsedBy 仅支持 Secret、ConfigMap、PersistentVolumeClaim 和 ServiceAccount。",
+        ));
+    }
+    let root = backend
+        .get_resource(&definition, query.namespace.as_deref(), &name)
+        .await
+        .map_err(unavailable)?;
+    let namespace = object_namespace(&root)
+        .or(query.namespace.as_deref())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ApiErrorCode::InvalidResource,
+                "此 namespaced resource 需要指定 namespace。",
+            )
+        })?;
+    let root_view = xray_object("root", &definition, Some(namespace), &name, root.clone());
+    let mut response = XRayResponse {
+        root: root_view,
+        related: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let root_key = xray_object_key(&response.root);
+    let Some(pods) = resources
+        .iter()
+        .find(|candidate| candidate.api_group.is_empty() && candidate.resource == "pods")
+    else {
+        response
+            .warnings
+            .push("The Pod API is not visible in discovery.".into());
+        return Ok(Json(response));
+    };
+    let page = match backend
+        .list_resources(
+            pods,
+            &ResourceQuery {
+                namespace: Some(namespace.to_owned()),
+                limit: Some(200),
+                ..ResourceQuery::default()
+            },
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(_) => {
+            response
+                .warnings
+                .push("Could not list Pods in this namespace; check Pod list RBAC access.".into());
+            return Ok(Json(response));
+        }
+    };
+    if page.continue_token.is_some() {
+        response.warnings.push(
+            "More than 200 Pods exist in this namespace; UsedBy results are truncated.".into(),
+        );
+    }
+    for object in page
+        .items
+        .into_iter()
+        .filter(|pod| pod_uses_resource(pod, &definition.kind, &name))
+    {
+        let Some(pod_name) = object["metadata"]["name"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let mut view = xray_object("used-by", pods, Some(namespace), &pod_name, object);
+        view.parent = Some(root_key.clone());
+        response.related.push(view);
+    }
+    Ok(Json(response))
+}
+
+fn pod_uses_resource(pod: &serde_json::Value, kind: &str, name: &str) -> bool {
+    let spec = &pod["spec"];
+    match kind {
+        "ServiceAccount" => spec["serviceAccountName"].as_str().unwrap_or("default") == name,
+        "PersistentVolumeClaim" => spec["volumes"].as_array().is_some_and(|volumes| {
+            volumes
+                .iter()
+                .any(|volume| volume["persistentVolumeClaim"]["claimName"].as_str() == Some(name))
+        }),
+        "Secret" | "ConfigMap" => {
+            let (direct_key, projected_key, env_key, env_from_key) = if kind == "Secret" {
+                ("secret", "secret", "secretKeyRef", "secretRef")
+            } else {
+                ("configMap", "configMap", "configMapKeyRef", "configMapRef")
+            };
+            let volume_reference = spec["volumes"].as_array().is_some_and(|volumes| {
+                volumes.iter().any(|volume| {
+                    volume[direct_key][if kind == "Secret" {
+                        "secretName"
+                    } else {
+                        "name"
+                    }]
+                    .as_str()
+                        == Some(name)
+                        || volume["projected"]["sources"]
+                            .as_array()
+                            .is_some_and(|sources| {
+                                sources.iter().any(|source| {
+                                    source[projected_key]["name"].as_str() == Some(name)
+                                })
+                            })
+                })
+            });
+            let image_pull_reference = kind == "Secret"
+                && spec["imagePullSecrets"].as_array().is_some_and(|secrets| {
+                    secrets
+                        .iter()
+                        .any(|secret| secret["name"].as_str() == Some(name))
+                });
+            let container_reference = ["containers", "initContainers", "ephemeralContainers"]
+                .into_iter()
+                .filter_map(|key| spec[key].as_array())
+                .flatten()
+                .any(|container| {
+                    container["env"].as_array().is_some_and(|variables| {
+                        variables.iter().any(|variable| {
+                            variable["valueFrom"][env_key]["name"].as_str() == Some(name)
+                        })
+                    }) || container["envFrom"].as_array().is_some_and(|sources| {
+                        sources
+                            .iter()
+                            .any(|source| source[env_from_key]["name"].as_str() == Some(name))
+                    })
+                });
+            volume_reference || image_pull_reference || container_reference
+        }
+        _ => false,
+    }
 }
 
 fn xray_object(
@@ -1592,6 +1750,7 @@ mod tests {
                 namespaced: true,
                 short_names: vec!["po".into()],
                 verbs: vec!["list".into()],
+                columns: vec![],
             },
             ApiResource {
                 api_group: "apps".into(),
@@ -1601,6 +1760,7 @@ mod tests {
                 namespaced: true,
                 short_names: vec!["deploy".into()],
                 verbs: vec!["list".into()],
+                columns: vec![],
             },
         ];
         assert!(
@@ -1710,6 +1870,58 @@ mod tests {
             selector_expression(&workload).as_deref(),
             Some("accelerator in (gpu,tpu),app=trainer,zone")
         );
+    }
+
+    #[test]
+    fn used_by_matches_direct_projected_environment_image_pull_and_identity_references() {
+        let pod = serde_json::json!({
+            "spec": {
+                "serviceAccountName": "trainer",
+                "imagePullSecrets": [{"name": "registry-creds"}],
+                "volumes": [
+                    {"secret": {"secretName": "tls-secret"}},
+                    {"configMap": {"name": "model-config"}},
+                    {"persistentVolumeClaim": {"claimName": "model-cache"}},
+                    {"projected": {"sources": [
+                        {"secret": {"name": "projected-secret"}},
+                        {"configMap": {"name": "projected-config"}}
+                    ]}}
+                ],
+                "containers": [{
+                    "env": [
+                        {"name": "SECRET_VALUE", "valueFrom": {"secretKeyRef": {"name": "env-secret"}}},
+                        {"name": "CONFIG_VALUE", "valueFrom": {"configMapKeyRef": {"name": "env-config"}}}
+                    ],
+                    "envFrom": [
+                        {"secretRef": {"name": "envfrom-secret"}},
+                        {"configMapRef": {"name": "envfrom-config"}}
+                    ]
+                }]
+            }
+        });
+        for (kind, name) in [
+            ("Secret", "registry-creds"),
+            ("Secret", "tls-secret"),
+            ("Secret", "projected-secret"),
+            ("Secret", "env-secret"),
+            ("Secret", "envfrom-secret"),
+            ("ConfigMap", "model-config"),
+            ("ConfigMap", "projected-config"),
+            ("ConfigMap", "env-config"),
+            ("ConfigMap", "envfrom-config"),
+            ("PersistentVolumeClaim", "model-cache"),
+            ("ServiceAccount", "trainer"),
+        ] {
+            assert!(pod_uses_resource(&pod, kind, name), "missed {kind}/{name}");
+        }
+        assert!(!pod_uses_resource(&pod, "Secret", "unused-secret"));
+    }
+
+    #[test]
+    fn default_service_account_is_used_when_pod_omits_its_name() {
+        let pod = serde_json::json!({"spec": {}});
+        assert!(pod_uses_resource(&pod, "ServiceAccount", "default"));
+        assert!(!pod_uses_resource(&pod, "ServiceAccount", "trainer"));
     }
 
     #[test]

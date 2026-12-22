@@ -18,7 +18,7 @@ use platform_application::kubernetes_console::{
     AccessReviewRequest, AccessReviewResponse, AccessRulesResponse, ApiResource,
     KubernetesConsoleBackend, KubernetesPortStream, KubernetesSession, NonResourceAccessRule,
     PortForwardRequest, PortForwardTargetKind, RemoteCommandKind, RemoteCommandRequest,
-    ResourceAccessRule, ResourcePage, ResourceQuery, ResourceWatch,
+    ResourceAccessRule, ResourceColumn, ResourcePage, ResourceQuery, ResourceWatch,
 };
 use platform_domain::cluster::NodeLocation;
 use reqwest::{Method, Response, StatusCode};
@@ -43,6 +43,7 @@ pub struct KubernetesConfig {
     pub read_only: bool,
     pub node_locations: BTreeMap<String, NodeLocation>,
     pub resource_aliases: BTreeMap<String, String>,
+    pub resource_columns: BTreeMap<String, Vec<ResourceColumn>>,
     pub request_timeout: Duration,
 }
 
@@ -83,6 +84,7 @@ impl Kubernetes {
             || config.request_timeout.is_zero()
             || config.job_backoff_limit < 0
             || !valid_resource_aliases(&config.resource_aliases)
+            || !valid_resource_columns(&config.resource_columns)
         {
             return Err("invalid cluster entry in KUBE_CLUSTERS_JSON");
         }
@@ -1410,6 +1412,7 @@ impl Kubernetes {
                 && left.resource == right.resource
         });
         apply_resource_aliases(&mut resources, &self.config.resource_aliases);
+        apply_resource_columns(&mut resources, &self.config.resource_columns);
         Ok(resources)
     }
     async fn discovered_resource(
@@ -1627,6 +1630,74 @@ fn valid_resource_aliases(aliases: &BTreeMap<String, String>) -> bool {
     })
 }
 
+fn valid_resource_columns(columns: &BTreeMap<String, Vec<ResourceColumn>>) -> bool {
+    columns.len() <= 256
+        && columns.iter().all(|(gvr, definitions)| {
+            let parts = gvr.split('/').collect::<Vec<_>>();
+            let valid_gvr = match parts.as_slice() {
+                [version, resource] => {
+                    valid_api_version(version) && valid_api_resource_name(resource)
+                }
+                [group, version, resource] => {
+                    (*group == "core" || valid_api_group(group))
+                        && valid_api_version(version)
+                        && valid_api_resource_name(resource)
+                }
+                _ => false,
+            };
+            if !valid_gvr || definitions.is_empty() || definitions.len() > 32 {
+                return false;
+            }
+            let mut names = std::collections::BTreeSet::new();
+            definitions.iter().all(|column| {
+                !column.name.trim().is_empty()
+                    && column.name.len() <= 64
+                    && !column.name.chars().any(char::is_control)
+                    && names.insert(column.name.to_ascii_lowercase())
+                    && valid_resource_column_path(&column.path)
+            })
+        })
+}
+
+fn valid_resource_column_path(path: &str) -> bool {
+    let path = path.strip_prefix('.').unwrap_or(path);
+    if path.is_empty() || path.len() > 256 {
+        return false;
+    }
+    path.split('.').all(|component| {
+        if component.is_empty() {
+            return false;
+        }
+        let field_end = component.find('[').unwrap_or(component.len());
+        let field = &component[..field_end];
+        if field.is_empty()
+            || !field
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return false;
+        }
+        let mut rest = &component[field_end..];
+        while !rest.is_empty() {
+            if !rest.starts_with('[') {
+                return false;
+            }
+            let Some(end) = rest.find(']') else {
+                return false;
+            };
+            let index = &rest[1..end];
+            if index.is_empty()
+                || !index.bytes().all(|byte| byte.is_ascii_digit())
+                || index.parse::<usize>().is_err()
+            {
+                return false;
+            }
+            rest = &rest[end + 1..];
+        }
+        true
+    })
+}
+
 fn apply_resource_aliases(resources: &mut [ApiResource], aliases: &BTreeMap<String, String>) {
     for (alias, target) in aliases {
         let parts = target.split('/').collect::<Vec<_>>();
@@ -1660,6 +1731,34 @@ fn apply_resource_aliases(resources: &mut [ApiResource], aliases: &BTreeMap<Stri
                 .any(|short_name| short_name.eq_ignore_ascii_case(alias))
         {
             resources[index].short_names.push(alias.clone());
+        }
+    }
+}
+
+fn resource_gvr(resource: &ApiResource) -> String {
+    if resource.api_group.is_empty() {
+        format!("{}/{}", resource.version, resource.resource)
+    } else {
+        format!(
+            "{}/{}/{}",
+            resource.api_group, resource.version, resource.resource
+        )
+    }
+}
+
+fn apply_resource_columns(
+    resources: &mut [ApiResource],
+    configured: &BTreeMap<String, Vec<ResourceColumn>>,
+) {
+    for resource in resources {
+        let key = resource_gvr(resource);
+        if let Some(columns) = configured.get(&key) {
+            resource.columns.clone_from(columns);
+        } else if resource.api_group.is_empty()
+            && let Some(columns) =
+                configured.get(&format!("core/{}/{}", resource.version, resource.resource))
+        {
+            resource.columns.clone_from(columns);
         }
     }
 }
@@ -1737,6 +1836,7 @@ fn parse_api_resource_list(
             namespaced,
             short_names: strings("shortNames")?,
             verbs: strings("verbs")?,
+            columns: Vec::new(),
         });
     }
     Ok(resources)
@@ -2175,6 +2275,7 @@ mod manifest_tests {
             read_only: false,
             node_locations: BTreeMap::new(),
             resource_aliases: BTreeMap::new(),
+            resource_columns: BTreeMap::new(),
             request_timeout: Duration::from_secs(2),
         };
         for name in ["bad scheduler", "a..b", ""] {
@@ -2498,6 +2599,7 @@ mod api_discovery_tests {
             read_only: false,
             node_locations: BTreeMap::new(),
             resource_aliases: BTreeMap::new(),
+            resource_columns: BTreeMap::new(),
             request_timeout: Duration::from_secs(2),
         }
     }
@@ -2523,6 +2625,7 @@ mod api_discovery_tests {
                 namespaced: true,
                 short_names: vec!["po".into()],
                 verbs: vec!["get".into(), "list".into(), "watch".into()],
+                columns: vec![],
             }]
         );
 
@@ -2587,6 +2690,7 @@ mod api_discovery_tests {
                 namespaced: true,
                 short_names: vec!["po".into()],
                 verbs: vec![],
+                columns: vec![],
             },
             ApiResource {
                 api_group: "apps".into(),
@@ -2596,6 +2700,7 @@ mod api_discovery_tests {
                 namespaced: true,
                 short_names: vec!["deploy".into()],
                 verbs: vec![],
+                columns: vec![],
             },
         ];
         apply_resource_aliases(
@@ -2612,6 +2717,93 @@ mod api_discovery_tests {
     }
 
     #[test]
+    fn validates_and_applies_custom_columns_by_kubernetes_gvr() {
+        let configured = BTreeMap::from([
+            (
+                "v1/pods".to_owned(),
+                vec![
+                    ResourceColumn {
+                        name: "NODE".into(),
+                        path: ".spec.nodeName".into(),
+                    },
+                    ResourceColumn {
+                        name: "IMAGE".into(),
+                        path: ".spec.containers[0].image".into(),
+                    },
+                ],
+            ),
+            (
+                "apps/v1/deployments".to_owned(),
+                vec![ResourceColumn {
+                    name: "READY".into(),
+                    path: ".status.readyReplicas".into(),
+                }],
+            ),
+        ]);
+        assert!(valid_resource_columns(&configured));
+        for (gvr, columns) in [
+            (
+                "pods",
+                vec![ResourceColumn {
+                    name: "NAME".into(),
+                    path: ".metadata.name".into(),
+                }],
+            ),
+            (
+                "v1/pods",
+                vec![ResourceColumn {
+                    name: "BAD".into(),
+                    path: ".metadata..name".into(),
+                }],
+            ),
+            (
+                "v1/pods",
+                vec![
+                    ResourceColumn {
+                        name: "DUP".into(),
+                        path: ".metadata.name".into(),
+                    },
+                    ResourceColumn {
+                        name: "dup".into(),
+                        path: ".metadata.namespace".into(),
+                    },
+                ],
+            ),
+        ] {
+            assert!(!valid_resource_columns(&BTreeMap::from([(
+                gvr.to_owned(),
+                columns,
+            )])));
+        }
+
+        let mut resources = vec![
+            ApiResource {
+                api_group: String::new(),
+                version: "v1".into(),
+                resource: "pods".into(),
+                kind: "Pod".into(),
+                namespaced: true,
+                short_names: vec![],
+                verbs: vec!["list".into()],
+                columns: vec![],
+            },
+            ApiResource {
+                api_group: "apps".into(),
+                version: "v1".into(),
+                resource: "deployments".into(),
+                kind: "Deployment".into(),
+                namespaced: true,
+                short_names: vec![],
+                verbs: vec!["list".into()],
+                columns: vec![],
+            },
+        ];
+        apply_resource_columns(&mut resources, &configured);
+        assert_eq!(resources[0].columns, configured["v1/pods"]);
+        assert_eq!(resources[1].columns, configured["apps/v1/deployments"]);
+    }
+
+    #[test]
     fn builds_scoped_paths_and_rejects_path_segments_from_user_input() {
         let pods = ApiResource {
             api_group: "".into(),
@@ -2621,6 +2813,7 @@ mod api_discovery_tests {
             namespaced: true,
             short_names: vec![],
             verbs: vec![],
+            columns: vec![],
         };
         let nodes = ApiResource {
             api_group: "".into(),
@@ -2630,6 +2823,7 @@ mod api_discovery_tests {
             namespaced: false,
             short_names: vec![],
             verbs: vec![],
+            columns: vec![],
         };
         assert_eq!(
             resource_path(&pods, Some("training"), Some("worker-1")).unwrap(),
@@ -2655,6 +2849,7 @@ mod api_discovery_tests {
             namespaced: true,
             short_names: vec![],
             verbs: vec!["patch".into()],
+            columns: vec![],
         };
         let prepared = prepare_resource_manifest(
             &pods,

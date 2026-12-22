@@ -38,6 +38,12 @@ export interface ApiResource {
   namespaced: boolean;
   short_names: string[];
   verbs: string[];
+  columns?: ResourceColumn[];
+}
+
+export interface ResourceColumn {
+  name: string;
+  path: string;
 }
 
 export interface ResourcePage {

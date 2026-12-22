@@ -59,6 +59,13 @@ pub struct ApiResource {
     pub namespaced: bool,
     pub short_names: Vec<String>,
     pub verbs: Vec<String>,
+    pub columns: Vec<ResourceColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceColumn {
+    pub name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

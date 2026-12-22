@@ -1,6 +1,6 @@
 import { Box, Gauge, RefreshCw, RotateCw, Search, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { applyKubeResource, deleteKubeResource, drainKubeNode, kubePortForwardHttpUrl, readKubePodLogs, readKubePulses, readKubeResource, readKubeResourceList, readKubeResources, readKubeXRay, reviewKubeAccess, reviewKubeRules, setKubeNodeScheduling, watchKubeResources } from "../api";
+import { applyKubeResource, deleteKubeResource, drainKubeNode, kubePortForwardHttpUrl, readKubePodLogs, readKubePulses, readKubeResource, readKubeResourceList, readKubeResources, readKubeUsedBy, readKubeXRay, reviewKubeAccess, reviewKubeRules, setKubeNodeScheduling, watchKubeResources } from "../api";
 import type { AccessReviewResponse, AccessRulesResponse, ApiResource, PulseResponse, ResourcePage, XRayObject, XRayResponse } from "../api-types";
 import { Button, Select, fieldClass } from "./ui/Controls";
 
@@ -34,6 +34,28 @@ const textAt = (item: Record<string, unknown>, path: string[]): string => {
   }
   return typeof value === "string" ? value : "";
 };
+function resourceColumnValue(item: Record<string, unknown>, path: string): string {
+  let value: unknown = item;
+  for (const component of path.replace(/^\./, "").split(".")) {
+    if (!component) return "-";
+    const fieldEnd = component.indexOf("[") >= 0 ? component.indexOf("[") : component.length;
+    const field = component.slice(0, fieldEnd);
+    if (field) {
+      if (!value || typeof value !== "object") return "-";
+      value = (value as Record<string, unknown>)[field];
+    }
+    let rest = component.slice(fieldEnd);
+    while (rest) {
+      const match = /^\[(\d+)\]/.exec(rest);
+      if (!match || !Array.isArray(value)) return "-";
+      value = value[Number(match[1])];
+      rest = rest.slice(match[0].length);
+    }
+  }
+  if (value === undefined || value === null) return "-";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  return JSON.stringify(value);
+}
 type DeploymentRevision = {
   revision: number;
   name: string;
@@ -281,6 +303,9 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
   const [xrayDepth, setXrayDepth] = useState(3);
   const [xrayLoading, setXrayLoading] = useState(false);
   const [xrayError, setXrayError] = useState("");
+  const [usedBy, setUsedBy] = useState<XRayResponse | null>(null);
+  const [usedByLoading, setUsedByLoading] = useState(false);
+  const [usedByError, setUsedByError] = useState("");
   const [accessVerb, setAccessVerb] = useState("get");
   const [accessReview, setAccessReview] = useState<AccessReviewResponse | null>(null);
   const [accessReviewLoading, setAccessReviewLoading] = useState(false);
@@ -499,13 +524,8 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
   }).slice().sort((left, right) => {
     if (!sort) return 0;
     const valueAt = (item: Record<string, unknown>) => {
-      let value: unknown = item;
-      for (const key of sort.path.split(".")) {
-        if (!value || typeof value !== "object") return null;
-        value = (value as Record<string, unknown>)[key];
-      }
-      return typeof value === "string" || typeof value === "number" || typeof value === "boolean"
-        ? String(value) : null;
+      const value = resourceColumnValue(item, sort.path);
+      return value === "-" ? null : value;
     };
     const leftValue = valueAt(left);
     const rightValue = valueAt(right);
@@ -522,6 +542,14 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
     className="rounded text-left hover:text-ink focus-visible:outline-forest">
     {label}{sort?.path === path ? (sort.direction === "asc" ? " ↑" : " ↓") : ""}
   </button>;
+  const tableColumns = active?.columns?.length
+    ? active.columns.map((column) => ({ title: column.name, path: column.path }))
+    : [
+      { title: "名称", path: "metadata.name" },
+      { title: "命名空间", path: "metadata.namespace" },
+      { title: "状态", path: "status.phase" },
+      { title: "创建时间", path: "metadata.creationTimestamp" },
+    ];
   const nodeUnschedulable = selected?.spec !== null && typeof selected?.spec === "object"
     && (selected.spec as Record<string, unknown>).unschedulable === true;
   const allVisibleMarked = visibleItems.length > 0 && visibleItems.every((item) => marked[objectKey(item)]);
@@ -556,6 +584,8 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
     setSelected(null);
     setXray(null);
     setXrayError("");
+    setUsedBy(null);
+    setUsedByError("");
     setAccessReview(null);
     setAccessReviewError("");
     setAccessRules(null);
@@ -603,6 +633,24 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
       setXrayError(reason instanceof Error ? reason.message : "读取资源关系失败。");
     } finally {
       setXrayLoading(false);
+    }
+  }
+
+  async function loadUsedBy() {
+    if (!active || !selected || usedByLoading) return;
+    if (!["Secret", "ConfigMap", "PersistentVolumeClaim", "ServiceAccount"].includes(active.kind)) return;
+    const metadata = metadataOf(selected);
+    const name = typeof metadata.name === "string" ? metadata.name : "";
+    if (!name) return;
+    const objectNamespace = typeof metadata.namespace === "string" ? metadata.namespace : undefined;
+    setUsedByLoading(true);
+    setUsedByError("");
+    try {
+      setUsedBy(await readKubeUsedBy(cluster, active, name, objectNamespace));
+    } catch (reason) {
+      setUsedByError(reason instanceof Error ? reason.message : "读取资源使用者失败。");
+    } finally {
+      setUsedByLoading(false);
     }
   }
 
@@ -1159,18 +1207,15 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
                 }
                 return next;
               })} /></th>
-            <th aria-sort={sort?.path === "metadata.name" ? (sort.direction === "asc" ? "ascending" : "descending") : "none"} className="px-3 py-2.5">{sortButton("metadata.name", "名称")}</th>
-            <th aria-sort={sort?.path === "metadata.namespace" ? (sort.direction === "asc" ? "ascending" : "descending") : "none"} className="px-3 py-2.5">{sortButton("metadata.namespace", "命名空间")}</th>
-            <th aria-sort={sort?.path === "status.phase" ? (sort.direction === "asc" ? "ascending" : "descending") : "none"} className="px-3 py-2.5">{sortButton("status.phase", "状态")}</th>
-            <th aria-sort={sort?.path === "metadata.creationTimestamp" ? (sort.direction === "asc" ? "ascending" : "descending") : "none"} className="px-3 py-2.5">{sortButton("metadata.creationTimestamp", "创建时间")}</th>
+            {tableColumns.map((column) => <th key={`${column.title}:${column.path}`}
+              aria-sort={sort?.path === column.path ? (sort.direction === "asc" ? "ascending" : "descending") : "none"}
+              className="px-3 py-2.5">{sortButton(column.path, column.title)}</th>)}
           </tr></thead>
           <tbody className="divide-y divide-line">
             {visibleItems.map((item, index) => {
               const metadata = metadataOf(item);
               const name = String(metadata.name ?? `resource-${index}`);
               const ns = String(metadata.namespace ?? "-");
-              const status = textAt(item, ["status", "phase"]) || "-";
-              const created = typeof metadata.creationTimestamp === "string" ? metadata.creationTimestamp : "-";
               return <tr key={`${ns}/${name}`} className="hover:bg-canvas/60">
                 <td className="px-3 py-2.5"><input type="checkbox" aria-label={`选择 ${name}`} checked={Boolean(marked[objectKey(item)])}
                   onChange={(event) => setMarked((current) => {
@@ -1180,8 +1225,14 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
                     else delete next[key];
                     return next;
                   })} /></td>
-                <th scope="row" className="px-3 py-2.5 font-medium"><button type="button" className="rounded text-left text-forest underline-offset-2 hover:underline focus-visible:outline-forest" onClick={() => void openObject(item)}>{name}</button></th>
-                <td className="px-3 py-2.5 text-muted">{ns}</td><td className="px-3 py-2.5">{status}</td><td className="px-3 py-2.5 text-xs text-muted">{created}</td>
+                {tableColumns.map((column, columnIndex) => {
+                  const value = resourceColumnValue(item, column.path);
+                  return columnIndex === 0
+                    ? <th key={`${column.title}:${column.path}`} scope="row" className="px-3 py-2.5 font-medium">
+                      <button type="button" className="rounded text-left text-forest underline-offset-2 hover:underline focus-visible:outline-forest" onClick={() => void openObject(item)}>{value}</button>
+                    </th>
+                    : <td key={`${column.title}:${column.path}`} className="px-3 py-2.5 text-muted">{value}</td>;
+                })}
               </tr>;
             })}
           </tbody>
@@ -1201,6 +1252,10 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
             <Button type="button" variant="outline" compact disabled={xrayLoading} onClick={() => void loadXRay()}>
               {xrayLoading ? "正在展开…" : xray ? "刷新关系" : "展开关系"}
             </Button>
+            {active && ["Secret", "ConfigMap", "PersistentVolumeClaim", "ServiceAccount"].includes(active.kind) &&
+              <Button type="button" variant="outline" compact disabled={usedByLoading} onClick={() => void loadUsedBy()}>
+                {usedByLoading ? "正在查找…" : usedBy ? "刷新使用者" : "查看使用者"}
+              </Button>}
             <Button type="button" variant="outline" compact disabled={readOnly || writing || !active?.verbs.includes("patch")}
               onClick={() => copySelectedToYaml()}>复制为新 YAML</Button>
             <Button type="button" variant="danger" compact disabled={readOnly || writing || !active?.verbs.includes("delete")} onClick={() => void deleteSelected()}>删除</Button>
@@ -1257,6 +1312,20 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
               </li>)}
             </ul>}
           {xray.warnings.map((warning) => <p key={warning} role="status" className="text-xs text-amber-700">{warning}</p>)}
+        </section>}
+        {usedByError && <p role="alert" className="text-xs text-rose-700">{usedByError}</p>}
+        {usedBy && <section className="space-y-2" aria-label="资源使用者">
+          <h4 className="text-sm font-semibold">资源使用者</h4>
+          {usedBy.related.length === 0 && usedBy.warnings.length === 0
+            ? <p className="text-xs text-muted">没有发现可见的 Pod 引用此资源。</p>
+            : <ul className="space-y-1">
+              {usedBy.related.map((node) => <li key={`${node.group}/${node.version}/${node.resource}/${node.namespace ?? ""}/${node.name}`}>
+                <Button type="button" compact variant="ghost" onClick={() => void openRelatedObject(node)}>
+                  {node.kind}/{node.name}{node.namespace ? ` · ${node.namespace}` : ""}
+                </Button>
+              </li>)}
+            </ul>}
+          {usedBy.warnings.map((warning) => <p key={warning} role="status" className="text-xs text-amber-700">{warning}</p>)}
         </section>}
         <section className="space-y-2" aria-label="相关事件">
           <h4 className="text-sm font-semibold">相关事件</h4>

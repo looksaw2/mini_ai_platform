@@ -236,6 +236,7 @@ test("Kubernetes resource browser discovers, applies and deletes a ConfigMap", a
   expect(pulseBody.warnings).toContain("Could not list Deployment resources; check deployments list RBAC access.");
   await expect(page.getByRole("region", { name: "集群状态总览" })).toContainText("Ready 3/3");
   await resource.selectOption("core/v1/configmaps");
+  await expect(page.getByRole("button", { name: "按OWNER排序" })).toBeVisible();
   await page.getByRole("textbox", { name: "对象 YAML" }).fill(`apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ${name}\n  namespace: ${required("E2E_JOB_NAMESPACE")}\n  labels:\n    e2e-run: ${name}\ndata:\n  owner: browser-test\n`);
   const applied = page.waitForResponse((response) =>
     response.url().includes(`/resources/core/v1/configmaps`) && response.request().method() === "PUT");
@@ -259,6 +260,29 @@ test("Kubernetes resource browser discovers, applies and deletes a ConfigMap", a
   const rulesBody = await rulesResponse.json();
   expect(rulesBody.resource_rules.some((rule: { resources: string[] }) => rule.resources.includes("configmaps"))).toBe(true);
   await expect(page.getByRole("region", { name: "有效 RBAC 规则" })).toContainText("resources: configmaps");
+
+  const consumer = `${name}-consumer`;
+  await resource.selectOption("core/v1/pods");
+  await page.getByRole("textbox", { name: "对象 YAML" }).fill(`apiVersion: v1\nkind: Pod\nmetadata:\n  name: ${consumer}\n  namespace: ${required("E2E_JOB_NAMESPACE")}\nspec:\n  restartPolicy: Never\n  containers:\n    - name: reader\n      image: ${required("CI_JOB_IMAGE")}\n      command: ["/bin/sleep", "600"]\n      volumeMounts:\n        - name: model-config\n          mountPath: /etc/model\n  volumes:\n    - name: model-config\n      configMap:\n        name: ${name}\n`);
+  const createdConsumer = page.waitForResponse((response) =>
+    response.url().includes("/resources/core/v1/pods") && response.request().method() === "PUT");
+  await page.getByRole("button", { name: "应用 YAML" }).click();
+  expect((await createdConsumer).status()).toBe(200);
+  await expect.poll(() => kubectl("get", "pod", consumer, "--ignore-not-found")).not.toBe("");
+  await resource.selectOption("core/v1/configmaps");
+  const usedByRow = page.getByRole("row").filter({ has: page.getByRole("rowheader", { name }) });
+  await expect(usedByRow).toBeVisible();
+  await usedByRow.getByRole("button", { name }).click();
+  const usedByResponse = page.waitForResponse((response) =>
+    response.url().includes(`/resources/core/v1/configmaps/${name}/used-by`) && response.request().method() === "GET");
+  await page.getByRole("button", { name: "查看使用者" }).click();
+  const usedBy = await usedByResponse;
+  expect(usedBy.status()).toBe(200);
+  const usedByBody = await usedBy.json();
+  expect(usedByBody.related.some((entry: { kind: string; name: string; relation: string }) =>
+    entry.kind === "Pod" && entry.name === consumer && entry.relation === "used-by")).toBe(true);
+  await expect(page.getByRole("region", { name: "资源使用者" })).toContainText(`Pod/${consumer}`);
+  kubectl("delete", "pod", consumer, "--ignore-not-found", "--wait=false");
 
   await page.getByRole("textbox", { name: "标签选择器" }).fill(`e2e-run=${name}`);
   await page.getByRole("textbox", { name: "字段选择器" }).fill(`metadata.name=${name}`);
