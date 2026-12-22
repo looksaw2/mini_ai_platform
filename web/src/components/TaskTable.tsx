@@ -32,6 +32,21 @@ const statusTone: Record<TaskView["status"], string> = {
   UNCONFIRMED: "bg-amber-50 text-amber-900 ring-amber-200",
 };
 
+const queueReasonLabel: Record<NonNullable<TaskView["queue_estimate"]>["reason"], string> = {
+  NO_SINGLE_NODE_FIT: "单节点 GPU 数不足",
+  RESOURCE_OR_MODEL_UNAVAILABLE: "资源或型号不可用",
+  NODE_CONSTRAINT_MISMATCH: "节点标签或显存约束不匹配",
+  QUEUE_POLICY_BLOCKED: "受队列策略或占用阻塞",
+  TRANSIENT_CONTENTION: "调度时发生并发竞争",
+};
+
+function formatEta(milliseconds: number | null): string {
+  if (milliseconds === null) return "暂无可预测开始时间";
+  if (milliseconds < 1_000) return "预计很快开始";
+  if (milliseconds < 60_000) return `预计约 ${Math.ceil(milliseconds / 1_000)} 秒后开始`;
+  return `预计约 ${Math.ceil(milliseconds / 60_000)} 分钟后开始`;
+}
+
 export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnly = false }: TaskTableProps) {
   if (tasks.length === 0) {
     return (
@@ -66,6 +81,9 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnl
                 </span>}
                 {(task.attempt_count !== undefined || task.retry_on_node_failure || task.failure_reason) && <span className="mt-1 block font-normal text-xs text-muted">
                   尝试 {task.attempt_count ?? (task.retry_on_node_failure ? 1 : 0)} 次{task.retry_on_node_failure ? " · 节点故障可重试" : ""}{task.failure_reason ? " · 上次失败：节点不可用" : ""}
+                </span>}
+                {task.queue_estimate && <span className="mt-1 block font-normal text-xs text-muted" title={task.queue_estimate.fallback_runtime_used ? "任务历史不足，使用 QUEUE_ETA_FALLBACK_RUNTIME_MS 配置值进行估算。" : undefined}>
+                  {queueReasonLabel[task.queue_estimate.reason]} · {formatEta(task.queue_estimate.estimated_start_in_ms)} · 可信度 {task.queue_estimate.confidence}{task.queue_estimate.fallback_runtime_used ? " · 使用配置回退时长" : ""}
                 </span>}
               </th>
               <td className={cell}><span className="rounded-full bg-canvas px-2 py-1 text-xs text-muted">{task.kind ?? "模拟任务"}</span></td>

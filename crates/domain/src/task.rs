@@ -7,6 +7,7 @@ use super::cluster::NodeId;
 
 /// Largest whole-card allocation the platform accepts.
 pub const MAX_GPU_COUNT: u16 = 32_767;
+pub const MAX_RUNTIME_ESTIMATE_MS: u64 = 2_147_483_647;
 pub const MIN_TASK_PRIORITY: i16 = -100;
 pub const MAX_TASK_PRIORITY: i16 = 100;
 
@@ -71,6 +72,14 @@ pub enum InputError {
     InvalidPriority,
     InvalidAcceleratorConstraint,
     GpuRequestExceedsNode,
+    InvalidRuntimeEstimate,
+}
+
+pub fn validate_runtime_estimate(value: Option<u64>) -> Result<Option<u64>, InputError> {
+    if value.is_some_and(|duration| duration == 0 || duration > MAX_RUNTIME_ESTIMATE_MS) {
+        return Err(InputError::InvalidRuntimeEstimate);
+    }
+    Ok(value)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +143,53 @@ pub struct ValidatedSubmit {
     pub priority: i16,
     pub accelerator: AcceleratorRequest,
     pub retry_on_node_failure: bool,
+    pub runtime_estimate_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueReason {
+    NoSingleNodeFit,
+    ResourceOrModelUnavailable,
+    NodeConstraintMismatch,
+    QueuePolicyBlocked,
+    TransientContention,
+}
+
+impl QueueReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSingleNodeFit => "NO_SINGLE_NODE_FIT",
+            Self::ResourceOrModelUnavailable => "RESOURCE_OR_MODEL_UNAVAILABLE",
+            Self::NodeConstraintMismatch => "NODE_CONSTRAINT_MISMATCH",
+            Self::QueuePolicyBlocked => "QUEUE_POLICY_BLOCKED",
+            Self::TransientContention => "TRANSIENT_CONTENTION",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EstimateConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+impl EstimateConfidence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueEstimate {
+    pub reason: QueueReason,
+    pub estimated_start_in_ms: Option<u64>,
+    pub confidence: EstimateConfidence,
+    pub fallback_runtime_used: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -207,6 +263,7 @@ pub fn validate_submit_with_accelerator(
         priority: priority as i16,
         accelerator,
         retry_on_node_failure: false,
+        runtime_estimate_ms: None,
     })
 }
 
@@ -278,6 +335,7 @@ mod submit_tests {
                 priority: 0,
                 accelerator: AcceleratorRequest::default(),
                 retry_on_node_failure: false,
+                runtime_estimate_ms: None,
             })
         );
     }
@@ -455,6 +513,7 @@ pub struct Task {
     pub retry_on_node_failure: bool,
     pub attempt_count: u16,
     pub failure_reason: Option<FailureReason>,
+    pub runtime_estimate_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,6 +573,7 @@ mod allocation_tests {
             retry_on_node_failure: false,
             attempt_count: 0,
             failure_reason: None,
+            runtime_estimate_ms: None,
         }
     }
 

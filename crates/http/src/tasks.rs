@@ -13,8 +13,9 @@ use platform_application::{
     simulation::{SimulationStore, SubmitResult},
 };
 use platform_domain::task::{
-    AcceleratorRequest, EndDecision, FailureReason, FinishAction, InputError, MAX_GPU_COUNT, Task,
-    TaskId, TaskStatus, ValidatedSubmit, validate_submit_with_accelerator,
+    AcceleratorRequest, EndDecision, FailureReason, FinishAction, InputError, MAX_GPU_COUNT,
+    QueueEstimate, Task, TaskId, TaskStatus, ValidatedSubmit, validate_runtime_estimate,
+    validate_submit_with_accelerator,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -49,10 +50,28 @@ pub(super) struct TaskView {
     failure_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_estimate_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_estimate: Option<QueueEstimateView>,
+}
+
+#[derive(Serialize)]
+struct QueueEstimateView {
+    reason: &'static str,
+    estimated_start_in_ms: Option<u64>,
+    confidence: &'static str,
+    fallback_runtime_used: bool,
 }
 
 impl From<Task> for TaskView {
     fn from(task: Task) -> Self {
+        Self::with_estimate(task, None)
+    }
+}
+
+impl TaskView {
+    pub(super) fn with_estimate(task: Task, estimate: Option<QueueEstimate>) -> Self {
         let current_node = task.current_node().map(|node| node.to_string());
         Self {
             id: task.id.to_string(),
@@ -80,6 +99,13 @@ impl From<Task> for TaskView {
                 FailureReason::NodeUnavailable => "NODE_UNAVAILABLE",
             }),
             kind: None,
+            runtime_estimate_ms: task.runtime_estimate_ms,
+            queue_estimate: estimate.map(|estimate| QueueEstimateView {
+                reason: estimate.reason.as_str(),
+                estimated_start_in_ms: estimate.estimated_start_in_ms,
+                confidence: estimate.confidence.as_str(),
+                fallback_runtime_used: estimate.fallback_runtime_used,
+            }),
         }
     }
 }
@@ -121,7 +147,15 @@ pub(super) async fn submit(
     } else {
         (StatusCode::CREATED, store.submit(request?).await?)
     };
-    Ok((status, Json(SubmittedTask { task: task.into() })))
+    let task_id = task.id.to_string();
+    let snapshot = store.snapshot().await?;
+    let estimate = snapshot.queue_estimates.get(&task_id).copied();
+    Ok((
+        status,
+        Json(SubmittedTask {
+            task: TaskView::with_estimate(task, estimate),
+        }),
+    ))
 }
 
 fn submission_key(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
@@ -153,6 +187,14 @@ fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSu
         None => 0,
         Some(value) => value.as_i64().unwrap_or(i64::MAX),
     };
+    let runtime_estimate_ms = match object.get("runtime_estimate_ms") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or(StoreError::InvalidSubmission(
+            InputError::InvalidRuntimeEstimate,
+        ))?),
+    };
+    let runtime_estimate_ms =
+        validate_runtime_estimate(runtime_estimate_ms).map_err(StoreError::InvalidSubmission)?;
     let mut accelerator = parse_accelerator_request(object)?;
     if let Some(manifest) = object.get("manifest_yaml") {
         if object.contains_key("name") || object.contains_key("gpu_count") {
@@ -190,6 +232,7 @@ fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSu
             validate_submit_with_accelerator(&name, count, MAX_GPU_COUNT, priority, accelerator)
                 .map_err(StoreError::InvalidSubmission)?;
         request.retry_on_node_failure = retry_on_node_failure;
+        request.runtime_estimate_ms = runtime_estimate_ms;
         return Ok(request);
     }
     // Missing or wrongly typed fields use the domain's invalid empty/zero inputs.
@@ -206,6 +249,7 @@ fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSu
         validate_submit_with_accelerator(name, count, MAX_GPU_COUNT, priority, accelerator)
             .map_err(StoreError::InvalidSubmission)?;
     request.retry_on_node_failure = retry_on_node_failure;
+    request.runtime_estimate_ms = runtime_estimate_ms;
     Ok(request)
 }
 

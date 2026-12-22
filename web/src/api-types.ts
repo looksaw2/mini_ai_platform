@@ -18,6 +18,13 @@ export interface TaskView {
   retry_on_node_failure?: boolean;
   attempt_count?: number;
   failure_reason?: "NODE_UNAVAILABLE" | null;
+  runtime_estimate_ms?: number;
+  queue_estimate?: {
+    reason: "NO_SINGLE_NODE_FIT" | "RESOURCE_OR_MODEL_UNAVAILABLE" | "NODE_CONSTRAINT_MISMATCH" | "QUEUE_POLICY_BLOCKED" | "TRANSIENT_CONTENTION";
+    estimated_start_in_ms: number | null;
+    confidence: "LOW" | "MEDIUM" | "HIGH";
+    fallback_runtime_used: boolean;
+  };
 }
 
 export interface NodeLocation {

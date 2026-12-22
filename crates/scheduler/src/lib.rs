@@ -1,3 +1,4 @@
+pub mod estimator;
 pub mod placement;
 pub mod queue;
 

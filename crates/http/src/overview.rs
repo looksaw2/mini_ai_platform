@@ -97,8 +97,16 @@ pub(super) async fn get(
     State(store): State<Arc<dyn SimulationStore>>,
 ) -> Result<Json<Overview>, ApiError> {
     let snapshot = store.snapshot().await?;
+    let estimates = snapshot.queue_estimates;
     Ok(Json(Overview {
-        tasks: snapshot.tasks.into_iter().map(TaskView::from).collect(),
+        tasks: snapshot
+            .tasks
+            .into_iter()
+            .map(|task| {
+                let estimate = estimates.get(&task.id.to_string()).copied();
+                TaskView::with_estimate(task, estimate)
+            })
+            .collect(),
         nodes: snapshot.nodes.into_iter().map(NodeView::from).collect(),
     }))
 }

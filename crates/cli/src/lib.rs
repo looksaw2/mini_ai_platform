@@ -71,6 +71,7 @@ enum Command {
         name: Option<String>,
         gpu_count: Option<u32>,
         priority: i16,
+        runtime_estimate_ms: Option<u64>,
         resource_name: Option<String>,
         model: Option<String>,
         min_memory_mib: Option<u32>,
@@ -643,6 +644,7 @@ where
                 "--name",
                 "--gpu-count",
                 "--priority",
+                "--runtime-estimate-ms",
                 "--resource-name",
                 "--model",
                 "--min-memory-mib",
@@ -731,6 +733,16 @@ where
                 return Err("--priority 必须是 -100 到 100 之间的整数。".into());
             }
             let priority_class_name = values.get("--priority-class").cloned();
+            let runtime_estimate_ms = values
+                .get("--runtime-estimate-ms")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|duration| (1..=2_147_483_647).contains(duration))
+                        .ok_or("--runtime-estimate-ms 必须是 1 到 2147483647 之间的整数。")
+                })
+                .transpose()?;
             let retry_on_node_failure = parsed.flags.contains("--retry-on-node-failure");
             let resource_name = values.get("--resource-name").cloned();
             let model = values.get("--model").cloned();
@@ -763,6 +775,7 @@ where
                         || model.is_some()
                         || min_memory_mib.is_some()
                         || !required_labels.is_empty()
+                        || runtime_estimate_ms.is_some()
                     {
                         return Err(
                             "资源约束和 --priority 仅用于模拟表单任务；YAML 用 --priority-class 和清单自身的调度约束。".into(),
@@ -791,6 +804,7 @@ where
                 name,
                 gpu_count,
                 priority,
+                runtime_estimate_ms,
                 resource_name,
                 model,
                 min_memory_mib,
@@ -1083,6 +1097,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             name,
             gpu_count,
             priority,
+            runtime_estimate_ms,
             resource_name,
             model,
             min_memory_mib,
@@ -1113,6 +1128,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
                             name: name.as_deref().unwrap_or_default(),
                             gpu_count: gpu_count.unwrap_or_default(),
                             priority,
+                            runtime_estimate_ms,
                             resource_name,
                             model,
                             min_memory_mib,
@@ -2385,6 +2401,7 @@ fn print_help() {
     println!(
         "  simulated submit accepts --retry-on-node-failure; task status reports attempts and node failure reason"
     );
+    println!("  simulated submit accepts --runtime-estimate-ms to provide a queue forecast hint");
     println!(
         "  mini-ai auth can-i VERB RESOURCE[/SUBRESOURCE] --cluster ID [-n NAMESPACE] [--name NAME]"
     );
@@ -2634,6 +2651,18 @@ pub struct Task {
     pub attempt_count: u16,
     #[serde(default)]
     pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub runtime_estimate_ms: Option<u64>,
+    #[serde(default)]
+    pub queue_estimate: Option<QueueEstimateView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QueueEstimateView {
+    pub reason: String,
+    pub estimated_start_in_ms: Option<u64>,
+    pub confidence: String,
+    pub fallback_runtime_used: bool,
 }
 
 fn print_task(task: &Task) {
@@ -2663,6 +2692,20 @@ fn print_task(task: &Task) {
             .as_deref()
             .unwrap_or("(queued / unassigned)")
     );
+    if let Some(runtime_estimate_ms) = task.runtime_estimate_ms {
+        println!("runtime_estimate_ms: {runtime_estimate_ms}");
+    }
+    if let Some(estimate) = &task.queue_estimate {
+        println!("queue_reason: {}", estimate.reason);
+        match estimate.estimated_start_in_ms {
+            Some(ms) => println!("estimated_start_in_ms: {ms}"),
+            None => println!("estimated_start_in_ms: unavailable"),
+        }
+        println!("estimate_confidence: {}", estimate.confidence);
+        if estimate.fallback_runtime_used {
+            println!("estimate_note: used QUEUE_ETA_FALLBACK_RUNTIME_MS");
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2831,6 +2874,7 @@ struct SimulationSubmission<'a> {
     name: &'a str,
     gpu_count: u32,
     priority: i16,
+    runtime_estimate_ms: Option<u64>,
     resource_name: Option<String>,
     model: Option<String>,
     min_memory_mib: Option<u32>,
@@ -4794,6 +4838,55 @@ mod tests {
                 "train",
                 "--file",
                 "job.yaml",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_bounded_runtime_estimate_for_simulated_submit() {
+        let command = parse_args([
+            "submit",
+            "--cluster",
+            "simulation",
+            "--name",
+            "train",
+            "--gpu-count",
+            "2",
+            "--runtime-estimate-ms",
+            "18000",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Submit {
+                runtime_estimate_ms: Some(18_000),
+                ..
+            }
+        ));
+        assert!(
+            parse_args([
+                "submit",
+                "--cluster",
+                "simulation",
+                "--file",
+                "job.yaml",
+                "--runtime-estimate-ms",
+                "18000",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "submit",
+                "--cluster",
+                "simulation",
+                "--name",
+                "train",
+                "--gpu-count",
+                "1",
+                "--runtime-estimate-ms",
+                "0",
             ])
             .is_err()
         );

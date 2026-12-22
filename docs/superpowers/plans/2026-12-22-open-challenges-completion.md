@@ -154,11 +154,11 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 **Contract:** persist queue-entered, run-started, and terminal timestamps plus optional user-supplied runtime estimate. Emit one reason code: `NO_SINGLE_NODE_FIT`, `RESOURCE_OR_MODEL_UNAVAILABLE`, `NODE_CONSTRAINT_MISMATCH`, `QUEUE_POLICY_BLOCKED`, or `TRANSIENT_CONTENTION`. Estimate start time by replaying the active queue policy against current node/resource occupancy and predicted releases. Running-task duration predictions use the median of the configured recent history bucket (resource/model/GPU count); before `QUEUE_ETA_MIN_HISTORY` samples, use environment-backed `QUEUE_ETA_FALLBACK_RUNTIME_MS` and mark confidence `LOW`. Include point estimate and confidence, not a guaranteed deadline.
 
-- [ ] Add failing estimator tests for each reason, priority aging, strict FIFO, backfill, heterogeneous nodes, timed/manual mode, missing history, and integer/time overflow.
-- [ ] Add timing columns/indexes and backfill existing rows with safe nullable semantics; write timestamps at the same transition boundaries as task state.
-- [ ] Implement deterministic queue replay and history bucketing; calculate and cache no process-local values (derive on read or persist versioned snapshots).
-- [ ] Add response fields and Web/CLI rendering with localized reason text, ETA, confidence, and a clear fallback explanation.
-- [ ] Validate on deterministic timed workloads (including the exact forecast start within one reconcile tick) and a replay of saved scheduler traces; record observed forecast error by confidence bucket.
+- [x] Add failing estimator tests for each reason, priority aging, strict FIFO, backfill, heterogeneous nodes, timed/manual mode, missing history, and integer/time overflow.
+- [x] Add timing columns/indexes and backfill existing rows with safe nullable semantics; write timestamps at the same transition boundaries as task state.
+- [x] Implement deterministic queue replay and history bucketing; calculate and cache no process-local values (derive on read or persist versioned snapshots).
+- [x] Add response fields and Web/CLI rendering with localized reason text, ETA, confidence, and a clear fallback explanation.
+- [x] Validate on deterministic timed workloads (including the exact forecast start within one reconcile tick) and a replay of saved scheduler traces; record observed forecast error by confidence bucket.
 - [ ] Commit M16 and await approval.
 
 ### Task 7: M17 — Task filtering, sorting, pagination, and detail

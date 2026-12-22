@@ -5,7 +5,7 @@ import { readKubePriorityClasses } from "../api";
 import { Button, fieldClass } from "./ui/Controls";
 import { Notice } from "./ui/Notice";
 
-export type SubmitInput = { name: string; gpu_count: number; priority: number; resource_name?: string; model?: string; min_memory_mib?: number; required_labels?: Record<string, string>; retry_on_node_failure?: boolean } | { manifest_yaml: string; priority_class_name?: string };
+export type SubmitInput = { name: string; gpu_count: number; priority: number; runtime_estimate_ms?: number; resource_name?: string; model?: string; min_memory_mib?: number; required_labels?: Record<string, string>; retry_on_node_failure?: boolean } | { manifest_yaml: string; priority_class_name?: string };
 
 const exampleJob = `apiVersion: batch/v1
 kind: Job
@@ -59,6 +59,7 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
   const [name, setName] = useState("");
   const [count, setCount] = useState("1");
   const [priority, setPriority] = useState("0");
+  const [runtimeEstimate, setRuntimeEstimate] = useState("");
   const [resourceName, setResourceName] = useState("");
   const [model, setModel] = useState("");
   const [minimumMemory, setMinimumMemory] = useState("");
@@ -144,6 +145,11 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
       setError("优先级必须是 -100 到 100 之间的整数。");
       return;
     }
+    const runtimeEstimateMs = runtimeEstimate.trim() ? Number(runtimeEstimate) : undefined;
+    if (runtimeEstimateMs !== undefined && (!Number.isSafeInteger(runtimeEstimateMs) || runtimeEstimateMs < 1 || runtimeEstimateMs > 2147483647)) {
+      setError("运行时估计必须是 1 到 2147483647 毫秒之间的整数。");
+      return;
+    }
     const minimumMemoryMiB = minimumMemory.trim() ? Number(minimumMemory) : undefined;
     if (minimumMemoryMiB !== undefined && (!Number.isSafeInteger(minimumMemoryMiB) || minimumMemoryMiB <= 0)) {
       setError("最小显存必须是正整数 MiB。");
@@ -165,7 +171,7 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
       requiredLabels[key] = value;
     }
     setError("");
-    onSubmit({ name: label, gpu_count: cards, priority: taskPriority,
+    onSubmit({ name: label, gpu_count: cards, priority: taskPriority, ...(runtimeEstimateMs === undefined ? {} : { runtime_estimate_ms: runtimeEstimateMs }),
       ...(resourceName.trim() ? { resource_name: resourceName.trim() } : {}),
       ...(model.trim() ? { model: model.trim() } : {}),
       ...(minimumMemoryMiB ? { min_memory_mib: minimumMemoryMiB } : {}),
@@ -280,6 +286,11 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
         <input aria-label="优先级" className={fieldClass} id={nameId + "-priority"} type="number" min={-100} max={100} step={1} value={priority}
           onChange={(event) => setPriority(event.target.value)} />
         <span className="text-xs font-normal text-muted">范围 -100 到 100；等待越久，有效优先级逐步提高。</span>
+      </label>}
+      {workloadMode === "simulation" && mode === "form" && <label className="grid gap-1.5 text-sm font-medium" htmlFor={nameId + "-runtime-estimate"}>
+        预计运行时长（毫秒，可选）
+        <input aria-label="预计运行时长（毫秒）" className={fieldClass} id={nameId + "-runtime-estimate"} type="number" min={1} max={2147483647} step={1} value={runtimeEstimate} onChange={(event) => setRuntimeEstimate(event.target.value)} disabled={disabled} placeholder="留空时使用历史或环境回退值" />
+        <span className="text-xs font-normal text-muted">用于估算队列开始时间；这不是任务超时设置。</span>
       </label>}
         </>
       )}

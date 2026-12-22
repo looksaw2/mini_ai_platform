@@ -10,7 +10,7 @@ test("browser drives the scheduler and checks each visible transition against th
   }
 
   function row(name: string) {
-    return page.getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) });
+    return page.getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: false }) });
   }
 
   async function submit(name: string, count: number) {

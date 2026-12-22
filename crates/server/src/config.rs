@@ -103,6 +103,30 @@ impl AppConfig {
             1,
             10,
         )? as u8;
+        let queue_eta_min_history = positive_bounded_numeric_setting(
+            read("QUEUE_ETA_MIN_HISTORY"),
+            "QUEUE_ETA_MIN_HISTORY",
+            3,
+            100,
+        )? as u16;
+        let queue_eta_history_limit = positive_bounded_numeric_setting(
+            read("QUEUE_ETA_HISTORY_LIMIT"),
+            "QUEUE_ETA_HISTORY_LIMIT",
+            50,
+            500,
+        )? as u16;
+        let queue_eta_fallback_runtime_ms = positive_bounded_numeric_setting(
+            read("QUEUE_ETA_FALLBACK_RUNTIME_MS"),
+            "QUEUE_ETA_FALLBACK_RUNTIME_MS",
+            60_000,
+            2_147_483_647,
+        )?;
+        let queue_eta_contention_ttl_ms = positive_bounded_numeric_setting(
+            read("QUEUE_ETA_CONTENTION_TTL_MS"),
+            "QUEUE_ETA_CONTENTION_TTL_MS",
+            5_000,
+            300_000,
+        )?;
         let task_duration_ms = match read("SIM_EXECUTION_MODE").as_deref() {
             None | Some("manual") => None,
             Some("timed") => Some(duration_ms),
@@ -172,6 +196,10 @@ impl AppConfig {
                 policy,
                 task_duration_ms,
                 node_failure_retry_count,
+                queue_eta_min_history,
+                queue_eta_history_limit,
+                queue_eta_fallback_runtime_ms,
+                queue_eta_contention_ttl_ms,
             },
             simulation_resource,
             refresh_interval_ms,
@@ -257,6 +285,22 @@ fn bounded_numeric_setting(
                 reason: "expected an integer within the supported range",
             }),
     }
+}
+
+fn positive_bounded_numeric_setting(
+    value: Option<String>,
+    variable: &'static str,
+    default: u32,
+    maximum: u32,
+) -> Result<u32, ConfigError> {
+    let parsed = bounded_numeric_setting(value, variable, default, maximum)?;
+    if parsed == 0 {
+        return Err(ConfigError {
+            variable,
+            reason: "expected an integer within the supported range",
+        });
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn positive_env(name: &'static str, default: u32) -> Result<u32, &'static str> {
@@ -478,5 +522,30 @@ mod tests {
             "SIM_NODE_FAILURE_RETRY_COUNT: expected an integer within the supported range"
         );
         assert!(load(Some("once")).is_err());
+    }
+
+    #[test]
+    fn queue_eta_history_and_fallback_are_environment_configured_and_bounded() {
+        let load = |minimum: &str, limit: &str, fallback: &str, contention: &str| {
+            AppConfig::load(|name| match name {
+                "DATABASE_URL" => Some("postgres://user@db.example:5432/demo".into()),
+                "DB_SCHEMA" => Some("example".into()),
+                "BIND_ADDR" => Some("127.0.0.1:0".into()),
+                "QUEUE_ETA_MIN_HISTORY" => Some(minimum.into()),
+                "QUEUE_ETA_HISTORY_LIMIT" => Some(limit.into()),
+                "QUEUE_ETA_FALLBACK_RUNTIME_MS" => Some(fallback.into()),
+                "QUEUE_ETA_CONTENTION_TTL_MS" => Some(contention.into()),
+                _ => None,
+            })
+        };
+        let config = load("5", "80", "45000", "12000").unwrap();
+        assert_eq!(config.scheduler.queue_eta_min_history, 5);
+        assert_eq!(config.scheduler.queue_eta_history_limit, 80);
+        assert_eq!(config.scheduler.queue_eta_fallback_runtime_ms, 45_000);
+        assert_eq!(config.scheduler.queue_eta_contention_ttl_ms, 12_000);
+        assert!(load("0", "80", "45000", "5000").is_err());
+        assert!(load("5", "501", "45000", "5000").is_err());
+        assert!(load("5", "80", "0", "5000").is_err());
+        assert!(load("5", "80", "45000", "300001").is_err());
     }
 }

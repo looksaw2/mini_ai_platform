@@ -32,6 +32,7 @@ pub(super) enum ApiErrorCode {
     InvalidName,
     InvalidGpuCount,
     InvalidPriority,
+    InvalidRuntimeEstimate,
     InvalidManifest,
     GpuRequestExceedsNode,
     ServiceUnavailable,
@@ -104,6 +105,10 @@ impl From<InputError> for ApiError {
             InputError::GpuRequestExceedsNode => (
                 ApiErrorCode::GpuRequestExceedsNode,
                 "申请的 GPU 卡数超过单节点容量。",
+            ),
+            InputError::InvalidRuntimeEstimate => (
+                ApiErrorCode::InvalidRuntimeEstimate,
+                "运行时估计必须在 1 到 2147483647 毫秒之间。",
             ),
         };
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, message)

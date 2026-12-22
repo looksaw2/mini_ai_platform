@@ -243,6 +243,7 @@ mod capacity_tests {
             retry_on_node_failure: false,
             attempt_count: 0,
             failure_reason: None,
+            runtime_estimate_ms: None,
         }
     }
 

@@ -38,6 +38,25 @@ it("submits a bounded simulated task priority", () => {
   expect(submit).toHaveBeenCalledExactlyOnceWith({ name: "train", gpu_count: 1, priority: 12 });
 });
 
+it("submits a positive user runtime estimate for queue forecasting", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);
+  fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "timed-task" } });
+  fireEvent.change(screen.getByLabelText("预计运行时长（毫秒）"), { target: { value: "12000" } });
+  fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ name: "timed-task", gpu_count: 1, priority: 0, runtime_estimate_ms: 12000 });
+});
+
+it("rejects an out of range runtime estimate", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);
+  fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "invalid-runtime" } });
+  fireEvent.change(screen.getByLabelText("预计运行时长（毫秒）"), { target: { value: "0" } });
+  fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+  expect(screen.getByRole("alert").textContent).toContain("运行时估计");
+  expect(submit).not.toHaveBeenCalled();
+});
+
 it("includes the node failure retry policy only when selected for a simulated task", () => {
   const submit = vi.fn();
   render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);
