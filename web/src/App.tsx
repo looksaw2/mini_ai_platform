@@ -205,7 +205,7 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
           <h2 id="submit-title" className="flex items-center gap-2 font-semibold">
             <Plus aria-hidden="true" className="size-4 text-forest" />新建任务
           </h2>
-          <SubmitForm busy={busy} readOnly={cluster.kind === "kubernetes" && cluster.read_only === true} gpuResource={cluster.gpu_resource ?? undefined} workloadMode={cluster.kind} hasKubernetesCluster={hasKubernetesCluster}
+          <SubmitForm busy={busy} cluster={cluster.id} readOnly={cluster.kind === "kubernetes" && cluster.read_only === true} gpuResource={cluster.gpu_resource ?? undefined} workloadMode={cluster.kind} hasKubernetesCluster={hasKubernetesCluster}
             onSelectKubernetes={onSelectKubernetes} onSubmit={(input) => void write({ kind: "submit", input })} />
           {feedback?.operation === "submit" && <OperationFeedback {...feedback} />}
         </section>

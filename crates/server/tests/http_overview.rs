@@ -56,8 +56,8 @@ async fn overview_projects_history_and_idle_nodes() {
         assert_eq!(
             body["tasks"],
             json!([
-                {"id":original,"name":"A","gpu_count":4,"current_node":null,"status":"COMPLETED"},
-                {"id":queued,"name":"候补","gpu_count":3,"current_node":"node-a","status":"RUNNING"}
+                {"id":original,"name":"A","gpu_count":4,"priority":0,"current_node":null,"status":"COMPLETED"},
+                {"id":queued,"name":"候补","gpu_count":3,"priority":0,"current_node":"node-a","status":"RUNNING"}
             ])
         );
         assert_eq!(

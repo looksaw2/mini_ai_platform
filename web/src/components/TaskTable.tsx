@@ -41,12 +41,13 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnl
   const cell = "px-4 py-3";
   return (
     <div className="overflow-x-auto rounded-xl border border-line" tabIndex={0} role="region" aria-label="任务表格">
-      <table className="w-full min-w-[32rem] table-fixed text-left text-sm" aria-label="任务列表">
+      <table className="w-full min-w-[36rem] table-fixed text-left text-sm" aria-label="任务列表">
         <thead className="border-b border-line bg-canvas text-xs whitespace-nowrap text-muted">
           <tr>
             <th className={`${cell} w-[32%]`}>任务名称</th>
             <th className={cell}>类型</th>
             <th className={cell}>GPU 卡数</th>
+            <th className={cell}>优先级</th>
             <th className={cell}>状态</th>
             {allowComplete && <th className={cell}>当前节点</th>}
             <th className={`${cell} w-28 text-right`}>操作</th>
@@ -58,6 +59,7 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnl
               <th scope="row" className={`${cell} font-medium wrap-anywhere`}>{task.name}</th>
               <td className={cell}><span className="rounded-full bg-canvas px-2 py-1 text-xs text-muted">{task.kind ?? "模拟任务"}</span></td>
               <td className={`${cell} tabular-nums`}>{task.gpu_count}</td>
+              <td className={`${cell} text-xs tabular-nums`}>{task.priority_class_name ?? task.priority ?? "—"}</td>
               <td className={cell}>
                 <span key={task.status} className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset motion-safe:animate-enter ${statusTone[task.status]}`}>
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current opacity-70" />{statusLabel[task.status]}

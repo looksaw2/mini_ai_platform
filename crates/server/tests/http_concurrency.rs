@@ -662,7 +662,7 @@ async fn same_task_end_is_serialized_by_task_row_in_fine_grained_modes() {
             wait_for_both_queries(
                 &pool,
                 &markers,
-                "SELECT id, name, gpu_count, queue_seq, status, assigned_node_id FROM tasks",
+                "SELECT id, name, gpu_count, priority, queue_seq, status, assigned_node_id FROM tasks",
             )
             .await;
             held_task.commit().await.unwrap();

@@ -4,6 +4,10 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SubmitForm } from "./SubmitForm";
 
+vi.mock("../api", () => ({
+  readKubePriorityClasses: vi.fn().mockResolvedValue(["high-priority", "low-priority"]),
+}));
+
 afterEach(cleanup);
 
 it("validates locally and keeps valid submissions typed", () => {
@@ -22,7 +26,26 @@ it("validates locally and keeps valid submissions typed", () => {
 
   fireEvent.change(screen.getByLabelText("GPU 卡数"), { target: { value: "2" } });
   fireEvent.click(button);
-  expect(submit).toHaveBeenCalledExactlyOnceWith({ name: "模型训练", gpu_count: 2 });
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ name: "模型训练", gpu_count: 2, priority: 0 });
+});
+
+it("submits a bounded simulated task priority", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);
+  fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "train" } });
+  fireEvent.change(screen.getByLabelText("优先级"), { target: { value: "12" } });
+  fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ name: "train", gpu_count: 1, priority: 12 });
+});
+
+it("rejects simulated priority outside the supported range", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);
+  fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "train" } });
+  fireEvent.change(screen.getByLabelText("优先级"), { target: { value: "101" } });
+  fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+  expect(screen.getByRole("alert").textContent).toContain("-100 到 100");
+  expect(submit).not.toHaveBeenCalled();
 });
 
 it("prevents a submission while another write is in progress", () => {
@@ -50,6 +73,18 @@ it("submits a Kubernetes Job or Deployment manifest without rewriting its YAML",
   fireEvent.change(screen.getByLabelText("Kubernetes YAML"), { target: { value: yaml } });
   fireEvent.click(screen.getByRole("button", { name: "提交 YAML" }));
   expect(submit).toHaveBeenCalledExactlyOnceWith({ manifest_yaml: yaml });
+});
+
+it("offers discovered Kubernetes PriorityClasses and submits the selection", async () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} cluster="production" workloadMode="kubernetes" onSubmit={submit} />);
+  fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+  const select = await screen.findByLabelText("PriorityClass");
+  fireEvent.change(select, { target: { value: "high-priority" } });
+  const yaml = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: trainer\n";
+  fireEvent.change(screen.getByLabelText("Kubernetes YAML"), { target: { value: yaml } });
+  fireEvent.click(screen.getByRole("button", { name: "提交 YAML" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ manifest_yaml: yaml, priority_class_name: "high-priority" });
 });
 
 it("loads a selected YAML file, keeps it editable, and submits its exact contents", async () => {

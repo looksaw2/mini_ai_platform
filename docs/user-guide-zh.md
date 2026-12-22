@@ -75,7 +75,7 @@ docker compose --env-file .env up --build
 
 默认节点选点算法是 **Best Fit**：只从单台空闲卡足够的节点中选择，并优先选放入后剩余空间更小的节点。上述例子里，4 卡任务只能放到 `node-a`，2 卡任务选择正好有 2 张空闲卡的 `node-b`。
 
-默认队列策略是 **backfill**：按受理顺序查看等待任务；某个任务当前放不下时保留它在队列中，并继续尝试后面的任务。若设置 `SCHEDULER_QUEUE_POLICY=strict_fifo`，队首任务阻塞时就停止，后面的任务不能越过它。调度策略和可切换环境变量见[策略说明](scheduling-policies.md)。
+默认队列策略是 **backfill**：先按有效优先级排序；某个任务当前放不下时保留它在队列中，并继续尝试后面的任务。模拟任务可设置 `priority`（默认 0，范围 -100 到 100）；任务每等待一个 `SCHEDULER_PRIORITY_AGING_INTERVAL_MS` 间隔，有效优先级增加 1。backfill 中等待达到 `SCHEDULER_MAX_BACKFILL_WAIT_MS` 的任务会为自身保留一个可容纳它的节点，同时允许后续任务使用其他节点。若设置 `SCHEDULER_QUEUE_POLICY=strict_fifo`，按有效优先级排在前面的任务一旦阻塞，就停止尝试后续任务。调度策略和可切换环境变量见[策略说明](scheduling-policies.md)。
 
 ## 任务二：Web 与 API 完整链路
 

@@ -33,6 +33,34 @@ export function readKubeResources(cluster: string): Promise<ApiResource[]> {
   return read<ApiResource[]>(`${clusterPrefix(cluster)}/resources`);
 }
 
+export async function readKubePriorityClasses(cluster: string): Promise<string[]> {
+  const resources = await readKubeResources(cluster);
+  const priorityClasses = resources.find((resource) =>
+    resource.kind === "PriorityClass"
+    && resource.group === "scheduling.k8s.io"
+    && resource.version === "v1"
+    && resource.resource === "priorityclasses"
+    && resource.verbs.includes("list")
+  );
+  if (!priorityClasses) return [];
+  const names: string[] = [];
+  let continueToken: string | undefined;
+  let pageCount = 0;
+  do {
+    if (++pageCount > 100) throw new Error("PriorityClass list exceeded the 100 page safety limit.");
+    const page = await readKubeResourceList(cluster, priorityClasses, {
+      limit: 500,
+      continue_token: continueToken,
+    });
+    for (const item of page.items) {
+      const name = (item.metadata as { name?: unknown } | undefined)?.name;
+      if (typeof name === "string" && name.length > 0) names.push(name);
+    }
+    continueToken = page.continue_token ?? undefined;
+  } while (continueToken);
+  return [...new Set(names)].sort((left, right) => left.localeCompare(right));
+}
+
 export function readKubePulses(cluster: string): Promise<PulseResponse> {
   return read<PulseResponse>(`${clusterPrefix(cluster)}/pulses`);
 }

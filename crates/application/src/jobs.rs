@@ -164,6 +164,7 @@ pub struct JobView {
     pub gpu_count: u16,
     pub kind: WorkloadKind,
     pub status: JobStatus,
+    pub priority_class_name: Option<String>,
 }
 
 pub struct Overview {
@@ -313,6 +314,13 @@ fn view(record: JobRecord, job: Option<&LiveJob>) -> JobView {
         gpu_count: record.gpu_count,
         kind: record.kind,
         status,
+        priority_class_name: record.manifest_yaml.as_deref().and_then(|yaml| {
+            let parsed: yaml_serde::Value = yaml_serde::from_str(yaml).ok()?;
+            let value = serde_json::to_value(parsed).ok()?;
+            value["spec"]["template"]["spec"]["priorityClassName"]
+                .as_str()
+                .map(str::to_owned)
+        }),
     }
 }
 
@@ -328,6 +336,24 @@ mod tests {
         live: Mutex<Option<LiveJob>>,
         creates: AtomicUsize,
         deletes: AtomicUsize,
+    }
+
+    #[test]
+    fn job_view_reports_priority_class_from_persisted_manifest() {
+        let yaml = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: train\nspec:\n  template:\n    spec:\n      priorityClassName: high-priority\n";
+        let task = view(
+            JobRecord {
+                id: Uuid::nil(),
+                name: "train".into(),
+                gpu_count: 1,
+                kind: WorkloadKind::Job,
+                manifest_yaml: Some(yaml.into()),
+                job_uid: Some("uid-1".into()),
+                canceled: false,
+            },
+            None,
+        );
+        assert_eq!(task.priority_class_name.as_deref(), Some("high-priority"));
     }
 
     struct Lock {

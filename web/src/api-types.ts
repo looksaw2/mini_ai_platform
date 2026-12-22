@@ -4,6 +4,8 @@ export interface TaskView {
   id: string;
   name: string;
   gpu_count: number;
+  priority?: number;
+  priority_class_name?: string;
   status: ApiTaskStatus;
   current_node: string | null;
   kind?: "Job" | "Deployment";

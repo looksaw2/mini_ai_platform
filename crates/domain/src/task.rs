@@ -6,6 +6,8 @@ use super::cluster::NodeId;
 
 /// Largest whole-card allocation the platform accepts.
 pub const MAX_GPU_COUNT: u16 = 32_767;
+pub const MIN_TASK_PRIORITY: i16 = -100;
+pub const MAX_TASK_PRIORITY: i16 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TaskId(Uuid);
@@ -65,6 +67,7 @@ mod tests {
 pub enum InputError {
     InvalidName,
     InvalidGpuCount,
+    InvalidPriority,
     GpuRequestExceedsNode,
 }
 
@@ -126,6 +129,7 @@ mod field_tests {
 pub struct ValidatedSubmit {
     pub name: String,
     pub gpu_count: u16,
+    pub priority: i16,
 }
 
 pub fn validate_submit(
@@ -133,13 +137,26 @@ pub fn validate_submit(
     gpu_count: i64,
     max_node_capacity: u16,
 ) -> Result<ValidatedSubmit, InputError> {
+    validate_submit_with_priority(name, gpu_count, max_node_capacity, 0)
+}
+
+pub fn validate_submit_with_priority(
+    name: &str,
+    gpu_count: i64,
+    max_node_capacity: u16,
+    priority: i64,
+) -> Result<ValidatedSubmit, InputError> {
     let checked = validate_fields(name, gpu_count)?;
+    if !(i64::from(MIN_TASK_PRIORITY)..=i64::from(MAX_TASK_PRIORITY)).contains(&priority) {
+        return Err(InputError::InvalidPriority);
+    }
     if checked.gpu_count > i64::from(max_node_capacity) {
         return Err(InputError::GpuRequestExceedsNode);
     }
     Ok(ValidatedSubmit {
         name: checked.name,
         gpu_count: checked.gpu_count as u16,
+        priority: priority as i16,
     })
 }
 
@@ -153,7 +170,8 @@ mod submit_tests {
             validate_submit(" 任务 ", 4, 4),
             Ok(ValidatedSubmit {
                 name: "任务".into(),
-                gpu_count: 4
+                gpu_count: 4,
+                priority: 0,
             })
         );
     }
@@ -170,6 +188,20 @@ mod submit_tests {
             validate_submit("任务", 3, 2),
             Err(InputError::GpuRequestExceedsNode)
         );
+    }
+
+    #[test]
+    fn priority_range_is_validated() {
+        for priority in [-100, -1, 0, 1, 100] {
+            let submit = validate_submit_with_priority("任务", 1, 4, priority).unwrap();
+            assert_eq!(i64::from(submit.priority), priority);
+        }
+        for priority in [i64::MIN, -101, 101, i64::MAX] {
+            assert_eq!(
+                validate_submit_with_priority("任务", 1, 4, priority),
+                Err(InputError::InvalidPriority)
+            );
+        }
     }
 }
 
@@ -257,6 +289,7 @@ pub struct Task {
     pub id: TaskId,
     pub name: String,
     pub gpu_count: u16,
+    pub priority: i16,
     pub queue_seq: i64,
     pub status: TaskStatus,
     pub assigned_node_id: Option<NodeId>,
@@ -312,6 +345,7 @@ mod allocation_tests {
             id: TaskId::new(),
             name: "训练".into(),
             gpu_count: 4,
+            priority: 0,
             queue_seq: 1,
             status,
             assigned_node_id,

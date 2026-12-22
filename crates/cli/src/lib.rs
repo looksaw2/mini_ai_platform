@@ -67,8 +67,12 @@ enum Command {
     Logout,
     Submit {
         cluster: String,
-        file: PathBuf,
+        file: Option<PathBuf>,
+        name: Option<String>,
+        gpu_count: Option<u32>,
+        priority: i16,
         request_id: Option<Uuid>,
+        priority_class_name: Option<String>,
     },
     Status {
         cluster: String,
@@ -627,7 +631,19 @@ where
         });
     }
     let (value_options, flag_options, max_positional): (&[&str], &[&str], usize) = match command {
-        "submit" => (&["--cluster", "--file", "--request-id"], &[], 0),
+        "submit" => (
+            &[
+                "--cluster",
+                "--file",
+                "--name",
+                "--gpu-count",
+                "--priority",
+                "--request-id",
+                "--priority-class",
+            ],
+            &[],
+            0,
+        ),
         "status" => (&["--cluster", "--task"], &[], 0),
         "api-resources" => (&["--cluster"], &[], 0),
         "events" => (
@@ -681,10 +697,69 @@ where
                 .get("--request-id")
                 .map(|value| Uuid::parse_str(value).map_err(|_| "--request-id 必须是 UUID。"))
                 .transpose()?;
+            let file = values.get("--file").map(PathBuf::from);
+            let name = values.get("--name").cloned();
+            let gpu_count = values
+                .get("--gpu-count")
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|count| *count > 0)
+                        .ok_or("--gpu-count 必须是正整数。")
+                })
+                .transpose()?;
+            let priority = values
+                .get("--priority")
+                .map(|value| {
+                    value
+                        .parse::<i16>()
+                        .map_err(|_| "--priority 必须是 -100 到 100 之间的整数。")
+                })
+                .transpose()?
+                .unwrap_or(0);
+            if !(-100..=100).contains(&priority) {
+                return Err("--priority 必须是 -100 到 100 之间的整数。".into());
+            }
+            let priority_class_name = values.get("--priority-class").cloned();
+            let has_form_fields = name.is_some() || gpu_count.is_some();
+            match (
+                file.is_some(),
+                has_form_fields,
+                name.is_some(),
+                gpu_count.is_some(),
+            ) {
+                (true, false, false, false) => {
+                    if values.contains_key("--priority") {
+                        return Err(
+                            "YAML 提交使用 --priority-class；--priority 仅用于模拟任务。".into(),
+                        );
+                    }
+                }
+                (false, true, true, true) if priority_class_name.is_none() => {}
+                (false, true, false, true) => {
+                    return Err("模拟提交必须同时提供 --name 和 --gpu-count。".into());
+                }
+                (false, true, true, false) => {
+                    return Err("模拟提交必须同时提供 --name 和 --gpu-count。".into());
+                }
+                (false, false, false, false) => {
+                    return Err("submit 需要 --file，或同时提供 --name 和 --gpu-count。".into());
+                }
+                _ => {
+                    return Err(
+                        "YAML 和模拟表单参数不能同时使用；--priority-class 只用于 YAML。".into(),
+                    );
+                }
+            }
             Ok(Command::Submit {
                 cluster: required("--cluster")?,
-                file: PathBuf::from(required("--file")?),
+                file,
+                name,
+                gpu_count,
+                priority,
                 request_id,
+                priority_class_name,
             })
         }
         "status" => {
@@ -949,14 +1024,37 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         Command::Submit {
             cluster,
             file,
+            name,
+            gpu_count,
+            priority,
             request_id,
+            priority_class_name,
         } => {
-            let manifest = fs::read_to_string(&file)?;
             let request_id = request_id.unwrap_or_else(Uuid::new_v4);
             println!("request_id: {request_id}");
             std::io::Write::flush(&mut std::io::stdout())?;
             let client = api_client().await?;
-            let task = client.submit_yaml(&cluster, &manifest, request_id).await?;
+            let task = if let Some(file) = file {
+                let manifest = fs::read_to_string(file)?;
+                client
+                    .submit_yaml(
+                        &cluster,
+                        &manifest,
+                        request_id,
+                        priority_class_name.as_deref(),
+                    )
+                    .await?
+            } else {
+                client
+                    .submit_simulated(
+                        &cluster,
+                        name.as_deref().unwrap_or_default(),
+                        gpu_count.unwrap_or_default(),
+                        priority,
+                        request_id,
+                    )
+                    .await?
+            };
             print_task(&task);
             Ok(())
         }
@@ -2211,7 +2309,7 @@ fn editable_manifest_value(object: &serde_json::Value) -> CliResult<serde_json::
 
 fn print_help() {
     println!(
-        "mini-ai commands:\n  mini-ai login\n  mini-ai logout\n  mini-ai api-resources --cluster ID\n  mini-ai get RESOURCE [NAME] --cluster ID [-n NAMESPACE | -A] [-l SELECTOR] [--field-selector SELECTOR] [--sort-by .FIELD.PATH] [-o table|wide|json|yaml] [-w]\n  mini-ai describe RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai events --cluster ID [-n NAMESPACE | -A] [--field-selector SELECTOR]\nmini-ai top nodes|pods --cluster ID [-n NAMESPACE | -A] [--containers]\n  mini-ai logs POD_NAME --cluster ID [-n NAMESPACE] [--container NAME | --all-containers] [--previous] [--timestamps] [--tail LINES] [-f]\n  mini-ai exec POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty] -- COMMAND [ARG...]\n  mini-ai attach POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty]\n  mini-ai port-forward TARGET LOCAL_PORT:REMOTE_PORT --cluster ID [-n NAMESPACE] [--address 127.0.0.1]\n  TARGET: pod/NAME, service/NAME, deployment/NAME, statefulset/NAME, daemonset/NAME, replicaset/NAME\n  mini-ai scale RESOURCE NAME --cluster ID --replicas COUNT [-n NAMESPACE]\n  mini-ai restart RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai trigger cronjobs NAME --cluster ID [-n NAMESPACE]\n  mini-ai cordon NODE --cluster ID\n  mini-ai uncordon NODE --cluster ID\n  mini-ai drain NODE --cluster ID [--force] [--delete-emptydir-data]\n  mini-ai apply --cluster ID --file manifest.yaml [-n NAMESPACE]\n  mini-ai edit RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai copy RESOURCE SOURCE_NAME NEW_NAME --cluster ID [-n NAMESPACE]\n  mini-ai delete RESOURCE NAME [NAME...] --cluster ID [-n NAMESPACE] [-y]\n  mini-ai submit --cluster ID --file workload.yaml [--request-id UUID]\n  mini-ai status --cluster ID --task UUID\n\nEnvironment: MINI_AI_API_URL, OIDC_ISSUER_URL, OIDC_CLI_CLIENT_ID, MINI_AI_ACCESS_TOKEN (optional)"
+        "mini-ai commands:\n  mini-ai login\n  mini-ai logout\n  mini-ai api-resources --cluster ID\n  mini-ai get RESOURCE [NAME] --cluster ID [-n NAMESPACE | -A] [-l SELECTOR] [--field-selector SELECTOR] [--sort-by .FIELD.PATH] [-o table|wide|json|yaml] [-w]\n  mini-ai describe RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai events --cluster ID [-n NAMESPACE | -A] [--field-selector SELECTOR]\nmini-ai top nodes|pods --cluster ID [-n NAMESPACE | -A] [--containers]\n  mini-ai logs POD_NAME --cluster ID [-n NAMESPACE] [--container NAME | --all-containers] [--previous] [--timestamps] [--tail LINES] [-f]\n  mini-ai exec POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty] -- COMMAND [ARG...]\n  mini-ai attach POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty]\n  mini-ai port-forward TARGET LOCAL_PORT:REMOTE_PORT --cluster ID [-n NAMESPACE] [--address 127.0.0.1]\n  TARGET: pod/NAME, service/NAME, deployment/NAME, statefulset/NAME, daemonset/NAME, replicaset/NAME\n  mini-ai scale RESOURCE NAME --cluster ID --replicas COUNT [-n NAMESPACE]\n  mini-ai restart RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai trigger cronjobs NAME --cluster ID [-n NAMESPACE]\n  mini-ai cordon NODE --cluster ID\n  mini-ai uncordon NODE --cluster ID\n  mini-ai drain NODE --cluster ID [--force] [--delete-emptydir-data]\n  mini-ai apply --cluster ID --file manifest.yaml [-n NAMESPACE]\n  mini-ai edit RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai copy RESOURCE SOURCE_NAME NEW_NAME --cluster ID [-n NAMESPACE]\n  mini-ai delete RESOURCE NAME [NAME...] --cluster ID [-n NAMESPACE] [-y]\n  mini-ai submit --cluster ID (--file workload.yaml [--priority-class CLASS] | --name NAME --gpu-count COUNT [--priority -100..100]) [--request-id UUID]\n  mini-ai status --cluster ID --task UUID\n\nEnvironment: MINI_AI_API_URL, OIDC_ISSUER_URL, OIDC_CLI_CLIENT_ID, MINI_AI_ACCESS_TOKEN (optional)"
     );
     println!("  mini-ai xray RESOURCE NAME --cluster ID [-n NAMESPACE] [--depth 1..4]");
     println!("  mini-ai used-by RESOURCE NAME --cluster ID [-n NAMESPACE]");
@@ -2446,6 +2544,10 @@ pub struct Task {
     pub id: String,
     pub name: String,
     pub gpu_count: u32,
+    #[serde(default)]
+    pub priority: i16,
+    #[serde(default)]
+    pub priority_class_name: Option<String>,
     pub status: String,
     pub current_node: Option<String>,
     pub kind: Option<String>,
@@ -2459,6 +2561,12 @@ fn print_task(task: &Task) {
     }
     println!("status: {}", task.status);
     println!("gpu_count: {}", task.gpu_count);
+    if task.kind.is_none() {
+        println!("priority: {}", task.priority);
+    }
+    if let Some(priority_class_name) = &task.priority_class_name {
+        println!("priority_class_name: {priority_class_name}");
+    }
     println!(
         "node: {}",
         task.current_node
@@ -2626,6 +2734,13 @@ struct ClusterInfo {
 struct Submission<'a> {
     manifest_yaml: &'a str,
     request_id: String,
+}
+
+#[derive(Serialize)]
+struct SimulationSubmission<'a> {
+    name: &'a str,
+    gpu_count: u32,
+    priority: i16,
 }
 
 #[derive(Clone)]
@@ -3146,7 +3261,41 @@ impl ApiClient {
         Ok(())
     }
 
-    async fn submit_yaml(&self, cluster: &str, yaml: &str, request_id: Uuid) -> CliResult<Task> {
+    async fn submit_yaml(
+        &self,
+        cluster: &str,
+        yaml: &str,
+        request_id: Uuid,
+        priority_class_name: Option<&str>,
+    ) -> CliResult<Task> {
+        let yaml = if let Some(priority_class_name) = priority_class_name {
+            let resources = self.api_resources(cluster).await?;
+            let resource = resources
+                .iter()
+                .find(|resource| {
+                    resource.kind == "PriorityClass"
+                        && resource.group == "scheduling.k8s.io"
+                        && resource.version == "v1"
+                        && resource.resource == "priorityclasses"
+                        && resource.verbs.iter().any(|verb| verb == "list")
+                })
+                .ok_or("当前集群未发现可列出的 scheduling.k8s.io/v1 PriorityClass 资源。")?;
+            let classes = self
+                .list_resources(cluster, resource, None, None, None)
+                .await?;
+            if !classes
+                .iter()
+                .any(|class| class["metadata"]["name"].as_str() == Some(priority_class_name))
+            {
+                return Err(format!(
+                    "PriorityClass `{priority_class_name}` 不存在或当前凭证无法读取。 "
+                )
+                .into());
+            }
+            apply_priority_class_yaml(yaml, priority_class_name)?
+        } else {
+            yaml.to_owned()
+        };
         let url = format!(
             "{}/api/v1/clusters/{}/tasks",
             self.base,
@@ -3157,8 +3306,37 @@ impl ApiClient {
             .post(url)
             .bearer_auth(&self.token)
             .json(&Submission {
-                manifest_yaml: yaml,
+                manifest_yaml: &yaml,
                 request_id: request_id.to_string(),
+            })
+            .send()
+            .await?;
+        let response = checked_json::<TaskResponse>(response).await?;
+        Ok(response.task)
+    }
+
+    async fn submit_simulated(
+        &self,
+        cluster: &str,
+        name: &str,
+        gpu_count: u32,
+        priority: i16,
+        request_id: Uuid,
+    ) -> CliResult<Task> {
+        let url = format!(
+            "{}/api/v1/clusters/{}/tasks",
+            self.base,
+            encode_path(cluster)
+        );
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .header("Idempotency-Key", request_id.to_string())
+            .json(&SimulationSubmission {
+                name,
+                gpu_count,
+                priority,
             })
             .send()
             .await?;
@@ -3180,6 +3358,22 @@ impl ApiClient {
             .find(|task| task.id == id.to_string())
             .ok_or_else(|| format!("任务 {id} 不存在，或不属于当前用户。").into())
     }
+}
+
+fn apply_priority_class_yaml(yaml: &str, name: &str) -> CliResult<String> {
+    let parsed: yaml_serde::Value = yaml_serde::from_str(yaml)?;
+    let mut manifest = serde_json::to_value(parsed)?;
+    let pod_spec = manifest
+        .get_mut("spec")
+        .and_then(|spec| spec.get_mut("template"))
+        .and_then(|template| template.get_mut("spec"))
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("YAML 必须是 Job 或 Deployment，并包含 spec.template.spec。")?;
+    pod_spec.insert(
+        "priorityClassName".into(),
+        serde_json::Value::String(name.to_owned()),
+    );
+    Ok(yaml_serde::to_string(&manifest)?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4415,11 +4609,12 @@ mod tests {
 
     use super::{
         ApiResourceView, Command, RemoteCommandMode, ResourceColumnView, RolloutRevision,
-        copy_manifest_yaml, cpu_quantity_millicores, cronjob_job_manifest, editable_manifest_yaml,
-        editor_argv, find_resource, memory_quantity_bytes, parse_args, parse_port_mapping,
-        port_forward_url, remote_command_url, render_resource, render_resource_table,
-        restart_manifest, rfc3339_now, rollout_revisions, rollout_undo_manifest, scale_manifest,
-        select_rollout_undo_revision, sum_container_quantities, triggered_job_name,
+        apply_priority_class_yaml, copy_manifest_yaml, cpu_quantity_millicores,
+        cronjob_job_manifest, editable_manifest_yaml, editor_argv, find_resource,
+        memory_quantity_bytes, parse_args, parse_port_mapping, port_forward_url,
+        remote_command_url, render_resource, render_resource_table, restart_manifest, rfc3339_now,
+        rollout_revisions, rollout_undo_manifest, scale_manifest, select_rollout_undo_revision,
+        sum_container_quantities, triggered_job_name,
     };
 
     #[test]
@@ -4440,8 +4635,89 @@ mod tests {
                 cluster,
                 file,
                 request_id: Some(_),
-            } if cluster == "kind-console" && file == Path::new("deployment.yaml")
+                priority_class_name: None,
+                priority: 0,
+                name: None,
+                gpu_count: None,
+            } if cluster == "kind-console" && file.as_deref() == Some(Path::new("deployment.yaml"))
         ));
+    }
+
+    #[test]
+    fn parses_priority_class_for_yaml_submission() {
+        let command = parse_args([
+            "submit",
+            "--cluster",
+            "kind-console",
+            "--file",
+            "job.yaml",
+            "--priority-class",
+            "high-priority",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Submit { priority_class_name: Some(name), .. } if name == "high-priority"
+        ));
+    }
+
+    #[test]
+    fn parses_simulated_submit_priority_and_rejects_invalid_modes() {
+        let command = parse_args([
+            "submit",
+            "--cluster",
+            "simulation",
+            "--name",
+            "train",
+            "--gpu-count",
+            "2",
+            "--priority",
+            "9",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Submit { name: Some(name), gpu_count: Some(2), priority: 9, file: None, .. }
+                if name == "train"
+        ));
+        assert!(
+            parse_args([
+                "submit",
+                "--cluster",
+                "simulation",
+                "--name",
+                "train",
+                "--gpu-count",
+                "1",
+                "--priority",
+                "101",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "submit",
+                "--cluster",
+                "simulation",
+                "--name",
+                "train",
+                "--file",
+                "job.yaml",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_priority_class_is_applied_to_the_pod_template() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: server\nspec:\n  template:\n    spec:\n      containers: []\n";
+        let rendered = apply_priority_class_yaml(yaml, "high-priority").unwrap();
+        let parsed: yaml_serde::Value = yaml_serde::from_str(&rendered).unwrap();
+        let value = serde_json::to_value(parsed).unwrap();
+        assert_eq!(
+            value["spec"]["template"]["spec"]["priorityClassName"],
+            "high-priority"
+        );
     }
 
     #[test]
