@@ -112,8 +112,17 @@ impl From<JobView> for Task {
 struct NodeView {
     name: String,
     total: u32,
+    labels: std::collections::BTreeMap<String, String>,
+    accelerators: Vec<KubernetesAcceleratorView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<LocationView>,
+}
+
+#[derive(Serialize)]
+struct KubernetesAcceleratorView {
+    resource_name: String,
+    model: String,
+    total: u32,
 }
 
 #[derive(Serialize)]
@@ -146,6 +155,16 @@ impl From<Node> for NodeView {
         Self {
             name: node.name,
             total: node.total,
+            labels: node.labels,
+            accelerators: node
+                .accelerators
+                .into_iter()
+                .map(|pool| KubernetesAcceleratorView {
+                    resource_name: pool.resource_name,
+                    model: pool.model,
+                    total: pool.total,
+                })
+                .collect(),
             location: node.location.map(LocationView::from),
         }
     }

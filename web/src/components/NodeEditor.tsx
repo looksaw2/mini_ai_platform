@@ -11,7 +11,13 @@ kind: SimulatedNode
 metadata:
   name: gpu-node-seattle
 spec:
-  gpuCapacity: 4
+  labels:
+    accelerator-zone: us-west-2a
+  accelerators:
+    - resourceName: nvidia.com/gpu
+      model: A100
+      count: 4
+      memoryMiB: 40960
   location:
     label: Seattle
     region: us-west-2
@@ -32,8 +38,16 @@ function manifestFor(node?: NodeView) {
     "metadata:",
     `  name: ${node.name}`,
     "spec:",
-    `  gpuCapacity: ${node.total}`,
   ];
+  if (node.labels && Object.keys(node.labels).length > 0) {
+    lines.push("  labels:");
+    for (const [key, value] of Object.entries(node.labels)) lines.push(`    ${key}: ${quoted(value)}`);
+  }
+  lines.push("  accelerators:");
+  for (const pool of node.accelerators?.length ? node.accelerators : [{ resource_name: "nvidia.com/gpu", model: "unspecified", total: node.total, memory_mib: null }]) {
+    lines.push(`    - resourceName: ${quoted(pool.resource_name)}`, `      model: ${quoted(pool.model)}`, `      count: ${pool.total}`);
+    if (pool.memory_mib != null) lines.push(`      memoryMiB: ${pool.memory_mib}`);
+  }
   if (location) {
     lines.push("  location:", `    label: ${quoted(location.label)}`);
     if (location.region) lines.push(`    region: ${quoted(location.region)}`);
@@ -171,7 +185,7 @@ export function NodeEditor({ cluster, nodes, onChanged }: { cluster: string; nod
               onChange={(event) => { setYaml(event.target.value); setYamlFileName(""); setNotice(""); }} disabled={busy}
               placeholder={exampleYaml} />
           </label>
-          <p className="text-xs leading-5 text-muted">可设置节点名称、GPU 容量和地球坐标。仅适用于模拟集群；真实集群容量从 Kubernetes 读取。</p>
+          <p className="text-xs leading-5 text-muted">可设置多个 GPU 资源池、型号、显存、节点标签和地球坐标。仅适用于模拟集群；真实集群容量从 Kubernetes 读取。</p>
           <div className="flex flex-wrap gap-2">
             <Button type="submit" compact disabled={busy}>{selected ? "保存 YAML" : "新增节点"}</Button>
             {selected && <Button variant="danger" compact type="button" onClick={() => void remove()} disabled={busy}>移除节点</Button>}

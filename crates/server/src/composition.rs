@@ -364,7 +364,12 @@ pub async fn router(
                     .collect::<Result<BTreeMap<_, _>, _>>()
             })
             .transpose()?;
-        store.bind_simulation(&id, definition.initial_nodes.as_ref(), node_locations.as_ref()).await
+        store.bind_simulation(
+            &id,
+            definition.initial_nodes.as_ref(),
+            node_locations.as_ref(),
+            config.simulation_resource.as_deref(),
+        ).await
             .map_err(|_| "SIM_CLUSTERS_JSON: schema is bound to another cluster or its inventory could not be initialized")?;
         // A policy change may unblock tasks even if the next request is a read.
         store

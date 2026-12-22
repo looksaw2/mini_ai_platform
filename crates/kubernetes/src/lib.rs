@@ -11,8 +11,8 @@ use futures_util::{SinkExt, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{Api, Client, Config as KubeClientConfig};
 use platform_application::jobs::{
-    BackendUnavailable, JobBackend, JobStatus, LiveJob, ManifestError, Node, WorkloadKind,
-    WorkloadSpec,
+    BackendUnavailable, JobBackend, JobStatus, LiveJob, ManifestError, Node, NodeAccelerator,
+    WorkloadKind, WorkloadSpec,
 };
 use platform_application::kubernetes_console::{
     AccessReviewRequest, AccessReviewResponse, AccessRulesResponse, ApiResource,
@@ -167,23 +167,48 @@ impl JobBackend for Kubernetes {
         let data = response_json(self.request(Method::GET, "api/v1/nodes").send().await).await?;
         let mut nodes = Vec::new();
         for node in items(&data)? {
-            let count = node["status"]["allocatable"][&self.config.gpu_resource]
+            let allocatable = node["status"]["allocatable"]
+                .as_object()
+                .ok_or(BackendUnavailable)?;
+            let count = allocatable[&self.config.gpu_resource]
                 .as_str()
                 .map(str::parse::<u32>)
                 .transpose()
                 .map_err(|_| BackendUnavailable)?
                 .unwrap_or(0);
-            if count > 0 {
-                let name = node["metadata"]["name"]
-                    .as_str()
-                    .ok_or(BackendUnavailable)?;
-                let labels = &node["metadata"]["labels"];
-                let region = labels["topology.kubernetes.io/region"]
-                    .as_str()
-                    .map(str::to_owned);
-                let zone = labels["topology.kubernetes.io/zone"]
-                    .as_str()
-                    .map(str::to_owned);
+            let name = node["metadata"]["name"]
+                .as_str()
+                .ok_or(BackendUnavailable)?;
+            let labels = node["metadata"]["labels"]
+                .as_object()
+                .into_iter()
+                .flat_map(|labels| labels.iter())
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_owned()))
+                })
+                .collect::<BTreeMap<_, _>>();
+            let accelerators = allocatable
+                .iter()
+                .filter_map(|(resource_name, quantity)| {
+                    if !resource_name.contains('/') {
+                        return None;
+                    }
+                    let total = quantity.as_str()?.parse::<u32>().ok()?;
+                    let model_label = match resource_name.split('/').next().unwrap_or_default() {
+                        "nvidia.com" => labels.get("nvidia.com/gpu.product"),
+                        "amd.com" => labels.get("amd.com/gpu.model"),
+                        _ => labels.get("accelerator-model"),
+                    };
+                    (total > 0).then(|| NodeAccelerator {
+                        resource_name: resource_name.clone(),
+                        model: model_label.cloned().unwrap_or_else(|| "unspecified".into()),
+                        total,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if count > 0 || !accelerators.is_empty() {
+                let region = labels.get("topology.kubernetes.io/region").cloned();
+                let zone = labels.get("topology.kubernetes.io/zone").cloned();
                 let location = self
                     .config
                     .node_locations
@@ -208,6 +233,8 @@ impl JobBackend for Kubernetes {
                 nodes.push(Node {
                     name: name.to_owned(),
                     total: count,
+                    labels,
+                    accelerators,
                     location,
                 });
             }
@@ -2277,6 +2304,72 @@ fn workload_status(resource: &Value, kind: WorkloadKind) -> JobStatus {
 mod manifest_tests {
     use super::*;
     use platform_application::jobs::WorkloadKind;
+
+    #[tokio::test]
+    async fn nodes_discover_allocatable_vendor_resources_and_labels_from_kubernetes() {
+        use axum::{Json, Router, routing::get};
+        use std::future::IntoFuture;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/v1/nodes",
+            get(|| async {
+                Json(json!({"items": [{
+                    "metadata": {"name":"gpu-worker","labels": {
+                        "topology.kubernetes.io/region":"us-west-2",
+                        "nvidia.com/gpu.product":"NVIDIA-A100-SXM4-80GB",
+                        "amd.com/gpu.model":"MI300X"
+                    }},
+                    "status": {"allocatable": {
+                        "cpu":"64", "nvidia.com/gpu":"4", "amd.com/gpu":"2"
+                    }}
+                }]}))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let backend = Kubernetes::new(
+            KubernetesConfig {
+                api_url: format!("http://{address}/").parse().unwrap(),
+                namespace: "training".into(),
+                gpu_resource: "nvidia.com/gpu".into(),
+                scheduler_name: None,
+                job_image: "trainer:v1".into(),
+                job_command: None,
+                job_args: None,
+                job_backoff_limit: 0,
+                read_only: false,
+                node_locations: BTreeMap::new(),
+                resource_aliases: BTreeMap::new(),
+                resource_columns: BTreeMap::new(),
+                request_timeout: Duration::from_secs(2),
+            },
+            "test-token".into(),
+            None,
+        )
+        .unwrap();
+        let nodes = backend.nodes().await.unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].total, 4);
+        assert_eq!(
+            nodes[0]
+                .labels
+                .get("topology.kubernetes.io/region")
+                .unwrap(),
+            "us-west-2"
+        );
+        assert_eq!(nodes[0].accelerators.len(), 2);
+        assert!(nodes[0].accelerators.iter().any(|pool| {
+            pool.resource_name == "nvidia.com/gpu"
+                && pool.model == "NVIDIA-A100-SXM4-80GB"
+                && pool.total == 4
+        }));
+        assert!(nodes[0].accelerators.iter().any(|pool| {
+            pool.resource_name == "amd.com/gpu" && pool.model == "MI300X" && pool.total == 2
+        }));
+        server.abort();
+    }
 
     #[test]
     fn cluster_scheduler_applies_to_forms_and_uploaded_workloads() {

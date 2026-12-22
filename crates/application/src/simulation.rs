@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use platform_domain::{
-    cluster::{NodeCapacity, NodeId, NodeLocation},
+    cluster::{NodeCapacity, NodeId, NodeLocation, NodeSpec},
     task::{EndDecision, FinishAction, Task, TaskId, ValidatedSubmit},
 };
 
@@ -40,4 +40,14 @@ pub trait SimulationStore: Send + Sync {
         capacity: Option<u16>,
         location: Option<NodeLocation>,
     ) -> Result<(), StoreError>;
+
+    async fn change_node_inventory(&self, node: NodeSpec) -> Result<(), StoreError> {
+        let capacity = node
+            .accelerators
+            .iter()
+            .try_fold(0u16, |sum, pool| sum.checked_add(pool.count))
+            .ok_or(StoreError::InvalidNodeCapacity)?;
+        self.change_node(&node.id, Some(capacity), node.location)
+            .await
+    }
 }

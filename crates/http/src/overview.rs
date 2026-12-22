@@ -3,7 +3,8 @@ use serde::Serialize;
 
 use super::{error::ApiError, tasks::TaskView};
 use platform_application::simulation::SimulationStore;
-use platform_domain::cluster::{NodeCapacity, NodeLocation};
+use platform_domain::cluster::{AcceleratorCapacity, NodeCapacity, NodeLocation};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Serialize)]
@@ -12,8 +13,33 @@ struct NodeView {
     total: u16,
     allocated: u16,
     free: u16,
+    labels: BTreeMap<String, String>,
+    accelerators: Vec<AcceleratorView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<LocationView>,
+}
+
+#[derive(Serialize)]
+struct AcceleratorView {
+    resource_name: String,
+    model: String,
+    memory_mib: Option<u32>,
+    total: u16,
+    allocated: u16,
+    free: u16,
+}
+
+impl From<AcceleratorCapacity> for AcceleratorView {
+    fn from(pool: AcceleratorCapacity) -> Self {
+        Self {
+            resource_name: pool.resource_name,
+            model: pool.model,
+            memory_mib: pool.memory_mib,
+            total: pool.total,
+            allocated: pool.allocated,
+            free: pool.free,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -48,6 +74,12 @@ impl From<NodeCapacity> for NodeView {
             total: node.total,
             allocated: node.allocated,
             free: node.free,
+            labels: node.labels,
+            accelerators: node
+                .accelerators
+                .into_iter()
+                .map(AcceleratorView::from)
+                .collect(),
             location: node.location.map(LocationView::from),
         }
     }

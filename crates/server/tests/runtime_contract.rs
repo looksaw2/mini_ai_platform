@@ -224,8 +224,8 @@ async fn t12b_two_processes_share_state() {
         assert_eq!(
             final_view["nodes"],
             serde_json::json!([
-                {"name":"node-a","total":4,"allocated":1,"free":3},
-                {"name":"node-b","total":2,"allocated":0,"free":2}
+                {"name":"node-a","total":4,"allocated":1,"free":3,"labels":{},"accelerators":[{"resource_name":"nvidia.com/gpu","model":"unspecified","memory_mib":null,"total":4,"allocated":1,"free":3}]},
+                {"name":"node-b","total":2,"allocated":0,"free":2,"labels":{},"accelerators":[{"resource_name":"nvidia.com/gpu","model":"unspecified","memory_mib":null,"total":2,"allocated":0,"free":2}]}
             ])
         );
         b.child.kill().await.unwrap();

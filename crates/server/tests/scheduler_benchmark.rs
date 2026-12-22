@@ -8,7 +8,12 @@ use process::ApiProcess;
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use sqlx::PgPool;
-use std::{env, time::Instant};
+use std::{
+    collections::BTreeMap,
+    env,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 fn positive_env(name: &str, default: usize) -> usize {
     env::var(name)
@@ -183,4 +188,254 @@ async fn scheduler_submit_complete_throughput() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "manual seeded scheduler policy comparison across all placement and queue policies"]
+async fn scheduler_seeded_policy_matrix() {
+    let seed = env::var("SCHEDULER_BENCH_SEED")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(20_261_222);
+    let clients = positive_env("SCHEDULER_BENCH_CONCURRENCY", 64);
+    let operations_per_client = positive_env("SCHEDULER_BENCH_OPERATIONS_PER_CLIENT", 4);
+    let hold_ms = positive_env("SCHEDULER_BENCH_HOLD_MS", 10) as u64;
+    let starvation_threshold_ms = positive_env("SCHEDULER_BENCH_STARVATION_MS", 5_000) as u128;
+    let concurrency = env::var("SCHEDULER_CONCURRENCY_STRATEGY").unwrap_or_else(|_| "node".into());
+    assert!(matches!(concurrency.as_str(), "global" | "node" | "gpu"));
+    let results = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+
+    for placement in ["best_fit", "first_fit", "worst_fit"] {
+        for queue in ["backfill", "strict_fifo", "smallest_first", "largest_first"] {
+            let results = results.clone();
+            let placement = placement.to_owned();
+            let queue = queue.to_owned();
+            let concurrency = concurrency.clone();
+            with_empty_database(move |url, schema| async move {
+                let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO nodes (id, capacity, labels)
+                     SELECT 'bench-node-' || lpad(number::TEXT, 4, '0'), 4,
+                            jsonb_build_object('zone', CASE WHEN number <= 5 THEN 'west' ELSE 'east' END)
+                     FROM generate_series(1, 10) AS nodes(number)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO simulated_gpus (node_id, resource_name, model, memory_mib, gpu_index)
+                     SELECT nodes.id, 'vendor.test/gpu',
+                            CASE WHEN split_part(nodes.id, '-', 3)::INTEGER <= 5 THEN 'A100' ELSE 'H100' END,
+                            CASE WHEN split_part(nodes.id, '-', 3)::INTEGER <= 5 THEN 40960 ELSE 81920 END,
+                            slots.gpu_index::SMALLINT
+                     FROM nodes
+                     CROSS JOIN LATERAL generate_series(0, nodes.capacity::INTEGER - 1) AS slots(gpu_index)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                let settings = [
+                    ("SCHEDULER_CONCURRENCY_STRATEGY", concurrency.as_str()),
+                    ("SCHEDULER_PLACEMENT_STRATEGY", placement.as_str()),
+                    ("SCHEDULER_QUEUE_POLICY", queue.as_str()),
+                    ("SCHEDULER_RECONCILE_INTERVAL_MS", "25"),
+                ];
+                let mut first = ApiProcess::launch_configured(&url, &schema, &settings).await;
+                let mut second = ApiProcess::launch_configured(&url, &schema, &settings).await;
+                let bases = [first.base_url.clone(), second.base_url.clone()];
+                let client = Client::new();
+                let total = clients * operations_per_client;
+                let started = Instant::now();
+                let mut jobs = tokio::task::JoinSet::new();
+                for worker in 0..clients {
+                    let client = client.clone();
+                    let query_pool = pool.clone();
+                    let base = bases[worker % bases.len()].clone();
+                    jobs.spawn(async move {
+                        let mut samples = Vec::with_capacity(operations_per_client);
+                        for operation in 0..operations_per_client {
+                            let mixed = seed
+                                .wrapping_add((worker as u64) << 32)
+                                .wrapping_add(operation as u64)
+                                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                            let scenario = worker % 4;
+                            let model = match scenario {
+                                0 | 2 => "A100",
+                                1 => "H100",
+                                _ if mixed & 1 == 0 => "A100",
+                                _ => "H100",
+                            };
+                            let zone = if model == "A100" { "west" } else { "east" };
+                            let gpu_count = match scenario {
+                                0 => 1,
+                                1 => 2,
+                                2 => 4,
+                                _ => (mixed % 4 + 1) as u32,
+                            };
+                            let category = match scenario {
+                                0 => "homogeneous-a100",
+                                1 => "homogeneous-h100",
+                                2 => "large-fragmentation-pressure",
+                                _ => "mixed-size-heterogeneous",
+                            };
+                            let submitted_at = Instant::now();
+                            let response = client
+                                .post(format!("{base}/tasks"))
+                                .json(&json!({
+                                    "name": format!("seed-{seed}-{worker}-{operation}"),
+                                    "gpu_count": gpu_count,
+                                    "resource_name": "vendor.test/gpu",
+                                    "model": model,
+                                    "min_memory_mib": if model == "A100" { 40_000 } else { 80_000 },
+                                    "required_labels": {"zone": zone}
+                                }))
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(response.status(), StatusCode::CREATED);
+                            let body: serde_json::Value = response.json().await.unwrap();
+                            let task_id = body["task"]["id"].as_str().unwrap();
+                            let (wait_ms, running_at) = if body["task"]["status"] == "RUNNING" {
+                                (0, Instant::now())
+                            } else {
+                                assert_eq!(body["task"]["status"], "QUEUED");
+                                let wait = wait_until_running(
+                                    &query_pool,
+                                    uuid::Uuid::parse_str(task_id).unwrap(),
+                                )
+                                .await;
+                                (wait, Instant::now())
+                            };
+                            let occupied: i64 = sqlx::query_scalar(
+                                "SELECT count(*) FROM simulated_gpus WHERE task_id IS NOT NULL",
+                            )
+                            .fetch_one(&query_pool)
+                            .await
+                            .unwrap();
+                            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                            let finish_at = Instant::now();
+                            let response = client
+                                .post(format!("{base}/tasks/{task_id}/complete"))
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(response.status(), StatusCode::OK);
+                            samples.push((
+                                category.to_owned(),
+                                wait_ms,
+                                running_at.elapsed().as_millis(),
+                                submitted_at.elapsed().as_millis(),
+                                finish_at.elapsed().as_millis(),
+                                gpu_count,
+                                occupied,
+                            ));
+                        }
+                        samples
+                    });
+                }
+
+                let mut samples = Vec::with_capacity(total);
+                while let Some(result) = jobs.join_next().await {
+                    samples.extend(result.unwrap());
+                }
+                let elapsed = started.elapsed();
+                let waits = samples.iter().map(|sample| sample.1).collect::<Vec<_>>();
+                let gpu_ms = samples
+                    .iter()
+                    .map(|sample| u128::from(sample.5) * sample.2)
+                    .sum::<u128>();
+                let max_occupied = samples.iter().map(|sample| sample.6).max().unwrap_or(0);
+                let mut scenarios = BTreeMap::<String, Vec<u128>>::new();
+                for sample in &samples {
+                    scenarios.entry(sample.0.clone()).or_default().push(sample.1);
+                }
+                let scenario_results = scenarios
+                    .into_iter()
+                    .map(|(name, values)| {
+                        let max = values.iter().copied().max().unwrap_or(0);
+                        let starved = values.iter().filter(|value| **value > starvation_threshold_ms).count();
+                        (name, json!({
+                            "tasks": values.len(),
+                            "queue_wait_p50_ms": percentile(&mut values.clone(), 50),
+                            "queue_wait_p95_ms": percentile(&mut values.clone(), 95),
+                            "queue_wait_max_ms": max,
+                            "starvation_count": starved,
+                        }))
+                    })
+                    .collect::<serde_json::Map<_, _>>();
+                let completed: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE status = 'COMPLETED'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let allocated: i64 = sqlx::query_scalar("SELECT count(*) FROM simulated_gpus WHERE task_id IS NOT NULL")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let postgres_version: String = sqlx::query_scalar("SHOW server_version")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(completed, total as i64);
+                assert_eq!(allocated, 0);
+                let result = json!({
+                    "seed": seed,
+                    "placement": placement,
+                    "queue_policy": queue,
+                    "concurrency": concurrency,
+                    "postgres_version": postgres_version,
+                    "os": env::consts::OS,
+                    "architecture": env::consts::ARCH,
+                    "available_parallelism": std::thread::available_parallelism().map(|count| count.get()).unwrap_or(0),
+                    "nodes": 10,
+                    "gpus": 40,
+                    "clients": clients,
+                    "operations_per_client": operations_per_client,
+                    "tasks": total,
+                    "hold_ms": hold_ms,
+                    "starvation_threshold_ms": starvation_threshold_ms,
+                    "elapsed_ms": elapsed.as_millis(),
+                    "makespan_ms": elapsed.as_millis(),
+                    "gpu_utilization_pct": (gpu_ms as f64 / (40.0 * elapsed.as_millis().max(1) as f64)) * 100.0,
+                    "max_observed_gpu_utilization_pct": (max_occupied as f64 / 40.0) * 100.0,
+                    "queue_wait_p50_ms": percentile(&mut waits.clone(), 50),
+                    "queue_wait_p95_ms": percentile(&mut waits.clone(), 95),
+                    "queue_wait_max_ms": waits.iter().copied().max().unwrap_or(0),
+                    "starvation_count": waits.iter().filter(|value| **value > starvation_threshold_ms).count(),
+                    "write_count": total * 2,
+                    "write_throughput_per_second": (total * 2) as f64 / elapsed.as_secs_f64(),
+                    "scenarios": scenario_results,
+                });
+                results.lock().unwrap().push(result);
+                first.child.kill().await.unwrap();
+                let _ = first.child.wait().await;
+                second.child.kill().await.unwrap();
+                let _ = second.child.wait().await;
+                pool.close().await;
+            })
+            .await;
+        }
+    }
+    let output = serde_json::to_vec_pretty(&json!({
+        "benchmark": "m12_seeded_policy_matrix",
+        "runtime": {
+            "os": env::consts::OS,
+            "architecture": env::consts::ARCH,
+            "available_parallelism": std::thread::available_parallelism().map(|count| count.get()).unwrap_or(0),
+            "rustc": std::process::Command::new("rustc").arg("--version").output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()).unwrap_or_default(),
+        },
+        "results": &*results.lock().unwrap(),
+    })).unwrap();
+    if let Ok(path) = env::var("SCHEDULER_BENCH_OUTPUT") {
+        let path = std::path::PathBuf::from(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, output).unwrap();
+    } else {
+        println!("{}", String::from_utf8(output).unwrap());
+    }
 }

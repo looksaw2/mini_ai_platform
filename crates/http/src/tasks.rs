@@ -13,9 +13,10 @@ use platform_application::{
     simulation::{SimulationStore, SubmitResult},
 };
 use platform_domain::task::{
-    EndDecision, FinishAction, MAX_GPU_COUNT, Task, TaskId, TaskStatus, ValidatedSubmit,
-    validate_submit_with_priority,
+    AcceleratorRequest, EndDecision, FinishAction, InputError, MAX_GPU_COUNT, Task, TaskId,
+    TaskStatus, ValidatedSubmit, validate_submit_with_accelerator,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Serialize)]
@@ -35,6 +36,10 @@ pub(super) struct TaskView {
     priority: i16,
     status: ApiTaskStatus,
     current_node: Option<String>,
+    resource_name: Option<String>,
+    model: Option<String>,
+    min_memory_mib: Option<u32>,
+    required_labels: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<&'static str>,
 }
@@ -54,6 +59,10 @@ impl From<Task> for TaskView {
                 TaskStatus::Canceled => ApiTaskStatus::Canceled,
             },
             current_node,
+            resource_name: task.accelerator.resource_name,
+            model: task.accelerator.model,
+            min_memory_mib: task.accelerator.min_memory_mib,
+            required_labels: task.accelerator.required_labels,
             kind: None,
         }
     }
@@ -124,14 +133,47 @@ fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSu
         None => 0,
         Some(value) => value.as_i64().unwrap_or(i64::MAX),
     };
+    let mut accelerator = parse_accelerator_request(object)?;
     if let Some(manifest) = object.get("manifest_yaml") {
         if object.contains_key("name") || object.contains_key("gpu_count") {
             return Err(StoreError::InvalidSubmissionJson);
         }
         let manifest = manifest.as_str().ok_or(StoreError::InvalidManifest)?;
-        let (name, count) = parse_simulation_manifest(manifest, resource)?;
-        return validate_submit_with_priority(&name, count, MAX_GPU_COUNT, priority)
-            .map_err(StoreError::InvalidSubmission);
+        let (name, count, manifest_accelerator) = parse_simulation_manifest(manifest, resource)?;
+        if accelerator.resource_name.is_some()
+            && accelerator.resource_name != manifest_accelerator.resource_name
+        {
+            return Err(StoreError::InvalidSubmission(
+                InputError::InvalidAcceleratorConstraint,
+            ));
+        }
+        if !manifest_accelerator.required_labels.is_empty() {
+            for (key, value) in &manifest_accelerator.required_labels {
+                if accelerator
+                    .required_labels
+                    .get(key)
+                    .is_some_and(|existing| existing != value)
+                {
+                    return Err(StoreError::InvalidSubmission(
+                        InputError::InvalidAcceleratorConstraint,
+                    ));
+                }
+                accelerator
+                    .required_labels
+                    .insert(key.clone(), value.clone());
+            }
+        }
+        if accelerator.resource_name.is_none() {
+            accelerator.resource_name = manifest_accelerator.resource_name;
+        }
+        return validate_submit_with_accelerator(
+            &name,
+            count,
+            MAX_GPU_COUNT,
+            priority,
+            accelerator,
+        )
+        .map_err(StoreError::InvalidSubmission);
     }
     // Missing or wrongly typed fields use the domain's invalid empty/zero inputs.
     // This keeps the name-before-count validation order for malformed field pairs.
@@ -143,14 +185,64 @@ fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSu
         .get("gpu_count")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    validate_submit_with_priority(name, count, MAX_GPU_COUNT, priority)
+    validate_submit_with_accelerator(name, count, MAX_GPU_COUNT, priority, accelerator)
         .map_err(StoreError::InvalidSubmission)
+}
+
+fn parse_accelerator_request(
+    object: &serde_json::Map<String, Value>,
+) -> Result<AcceleratorRequest, StoreError> {
+    let text = |field: &str| -> Result<Option<String>, StoreError> {
+        match object.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(StoreError::InvalidSubmission(
+                InputError::InvalidAcceleratorConstraint,
+            )),
+        }
+    };
+    let min_memory_mib = match object.get("min_memory_mib") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or(StoreError::InvalidSubmission(
+                    InputError::InvalidAcceleratorConstraint,
+                ))?,
+        ),
+    };
+    let required_labels = match object.get("required_labels") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(labels)) => labels
+            .iter()
+            .map(|(key, value)| {
+                value
+                    .as_str()
+                    .map(|value| (key.clone(), value.to_owned()))
+                    .ok_or(StoreError::InvalidSubmission(
+                        InputError::InvalidAcceleratorConstraint,
+                    ))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?,
+        Some(_) => {
+            return Err(StoreError::InvalidSubmission(
+                InputError::InvalidAcceleratorConstraint,
+            ));
+        }
+    };
+    Ok(AcceleratorRequest {
+        resource_name: text("resource_name")?,
+        model: text("model")?,
+        min_memory_mib,
+        required_labels,
+    })
 }
 
 fn parse_simulation_manifest(
     yaml: &str,
     configured_resource: Option<&str>,
-) -> Result<(String, i64), StoreError> {
+) -> Result<(String, i64, AcceleratorRequest), StoreError> {
     if yaml.trim().is_empty() || yaml.len() > 128 * 1024 {
         return Err(StoreError::InvalidManifest);
     }
@@ -174,6 +266,7 @@ fn parse_simulation_manifest(
         .ok_or(StoreError::InvalidManifest)?;
 
     let mut gpu_per_pod = 0u64;
+    let mut gpu_resources = std::collections::BTreeSet::new();
     for container in containers {
         let requests = container["resources"]["requests"].as_object();
         let limits = container["resources"]["limits"].as_object();
@@ -190,6 +283,7 @@ fn parse_simulation_manifest(
             resources.insert(key.clone());
         }
         for resource in resources {
+            gpu_resources.insert(resource.clone());
             let requested = requests.and_then(|items| items.get(&resource));
             let limited = limits.and_then(|items| items.get(&resource));
             let request_count = requested.map(gpu_quantity).transpose()?;
@@ -208,6 +302,23 @@ fn parse_simulation_manifest(
     if gpu_per_pod == 0 {
         return Err(StoreError::InvalidManifest);
     }
+    if gpu_resources.len() != 1 {
+        return Err(StoreError::InvalidManifest);
+    }
+    let required_labels = match pod_spec.get("nodeSelector") {
+        None => BTreeMap::new(),
+        Some(Value::Object(labels)) => labels
+            .iter()
+            .map(|(key, value)| {
+                value
+                    .as_str()
+                    .map(|value| (key.clone(), value.to_owned()))
+                    .ok_or(StoreError::InvalidManifest)
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?,
+        Some(_) => return Err(StoreError::InvalidManifest),
+    };
+    let resource_name = gpu_resources.into_iter().next();
     let replicas = match spec.get(replicas_key) {
         None => 1,
         Some(value) => value.as_u64().ok_or(StoreError::InvalidManifest)?,
@@ -216,7 +327,16 @@ fn parse_simulation_manifest(
         .checked_mul(replicas)
         .filter(|count| *count > 0 && *count <= i64::MAX as u64)
         .ok_or(StoreError::InvalidManifest)?;
-    Ok((name.to_owned(), total as i64))
+    Ok((
+        name.to_owned(),
+        total as i64,
+        AcceleratorRequest {
+            resource_name,
+            model: None,
+            min_memory_mib: None,
+            required_labels,
+        },
+    ))
 }
 
 fn gpu_quantity(value: &Value) -> Result<u64, StoreError> {

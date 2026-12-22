@@ -56,15 +56,15 @@ async fn overview_projects_history_and_idle_nodes() {
         assert_eq!(
             body["tasks"],
             json!([
-                {"id":original,"name":"A","gpu_count":4,"priority":0,"current_node":null,"status":"COMPLETED"},
-                {"id":queued,"name":"候补","gpu_count":3,"priority":0,"current_node":"node-a","status":"RUNNING"}
+                {"id":original,"name":"A","gpu_count":4,"priority":0,"resource_name":null,"model":null,"min_memory_mib":null,"required_labels":{},"current_node":null,"status":"COMPLETED"},
+                {"id":queued,"name":"候补","gpu_count":3,"priority":0,"resource_name":null,"model":null,"min_memory_mib":null,"required_labels":{},"current_node":"node-a","status":"RUNNING"}
             ])
         );
         assert_eq!(
             body["nodes"],
             json!([
-                {"name":"node-a","total":4,"allocated":3,"free":1},
-                {"name":"node-b","total":2,"allocated":0,"free":2}
+                {"name":"node-a","total":4,"allocated":3,"free":1,"labels":{},"accelerators":[{"resource_name":"nvidia.com/gpu","model":"unspecified","memory_mib":null,"total":4,"allocated":3,"free":1}]},
+                {"name":"node-b","total":2,"allocated":0,"free":2,"labels":{},"accelerators":[{"resource_name":"nvidia.com/gpu","model":"unspecified","memory_mib":null,"total":2,"allocated":0,"free":2}]}
             ])
         );
         server.abort();

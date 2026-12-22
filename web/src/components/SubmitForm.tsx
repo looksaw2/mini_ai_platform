@@ -5,7 +5,7 @@ import { readKubePriorityClasses } from "../api";
 import { Button, fieldClass } from "./ui/Controls";
 import { Notice } from "./ui/Notice";
 
-export type SubmitInput = { name: string; gpu_count: number; priority: number } | { manifest_yaml: string; priority_class_name?: string };
+export type SubmitInput = { name: string; gpu_count: number; priority: number; resource_name?: string; model?: string; min_memory_mib?: number; required_labels?: Record<string, string> } | { manifest_yaml: string; priority_class_name?: string };
 
 const exampleJob = `apiVersion: batch/v1
 kind: Job
@@ -59,6 +59,10 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
   const [name, setName] = useState("");
   const [count, setCount] = useState("1");
   const [priority, setPriority] = useState("0");
+  const [resourceName, setResourceName] = useState("");
+  const [model, setModel] = useState("");
+  const [minimumMemory, setMinimumMemory] = useState("");
+  const [nodeSelector, setNodeSelector] = useState("");
   const [priorityClasses, setPriorityClasses] = useState<string[]>([]);
   const [priorityClassesLoading, setPriorityClassesLoading] = useState(false);
   const [priorityClassName, setPriorityClassName] = useState("");
@@ -139,8 +143,33 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
       setError("优先级必须是 -100 到 100 之间的整数。");
       return;
     }
+    const minimumMemoryMiB = minimumMemory.trim() ? Number(minimumMemory) : undefined;
+    if (minimumMemoryMiB !== undefined && (!Number.isSafeInteger(minimumMemoryMiB) || minimumMemoryMiB <= 0)) {
+      setError("最小显存必须是正整数 MiB。");
+      return;
+    }
+    const requiredLabels: Record<string, string> = {};
+    for (const line of nodeSelector.split(/\r?\n/).map((value) => value.trim()).filter(Boolean)) {
+      const separator = line.indexOf("=");
+      if (separator < 1) {
+        setError("节点标签请按 key=value 每行填写。");
+        return;
+      }
+      const key = line.slice(0, separator).trim();
+      const value = line.slice(separator + 1).trim();
+      if (!key || !value || key in requiredLabels) {
+        setError("节点标签不能为空，也不能重复。");
+        return;
+      }
+      requiredLabels[key] = value;
+    }
     setError("");
-    onSubmit({ name: label, gpu_count: cards, priority: taskPriority });
+    onSubmit({ name: label, gpu_count: cards, priority: taskPriority,
+      ...(resourceName.trim() ? { resource_name: resourceName.trim() } : {}),
+      ...(model.trim() ? { model: model.trim() } : {}),
+      ...(minimumMemoryMiB ? { min_memory_mib: minimumMemoryMiB } : {}),
+      ...(Object.keys(requiredLabels).length ? { required_labels: requiredLabels } : {}),
+    });
   }
 
   return (
@@ -225,6 +254,20 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
         <input className={fieldClass} id={countId} type="number" min={1} step={1} value={count}
           onChange={(event) => setCount(event.target.value)} required />
       </label>
+      {workloadMode === "simulation" && <div className="grid gap-3 rounded-xl border border-line bg-canvas/55 p-3 sm:grid-cols-2">
+        <label className="grid gap-1.5 text-sm font-medium">Kubernetes 扩展资源名
+          <input className={fieldClass} value={resourceName} onChange={(event) => setResourceName(event.target.value)} placeholder="nvidia.com/gpu" disabled={disabled} />
+        </label>
+        <label className="grid gap-1.5 text-sm font-medium">GPU 型号
+          <input className={fieldClass} value={model} onChange={(event) => setModel(event.target.value)} placeholder="A100" disabled={disabled} />
+        </label>
+        <label className="grid gap-1.5 text-sm font-medium">每卡最小显存（MiB）
+          <input className={fieldClass} inputMode="numeric" value={minimumMemory} onChange={(event) => setMinimumMemory(event.target.value)} placeholder="40960" disabled={disabled} />
+        </label>
+        <label className="grid gap-1.5 text-sm font-medium">节点标签（每行 key=value）
+          <textarea className={`${fieldClass} min-h-20 resize-y font-mono text-xs`} value={nodeSelector} onChange={(event) => setNodeSelector(event.target.value)} placeholder="accelerator-zone=us-west-2a" disabled={disabled} />
+        </label>
+      </div>}
       {workloadMode === "simulation" && <label className="grid gap-1.5 text-sm font-medium" htmlFor={nameId + "-priority"}>
         优先级
         <input aria-label="优先级" className={fieldClass} id={nameId + "-priority"} type="number" min={-100} max={100} step={1} value={priority}

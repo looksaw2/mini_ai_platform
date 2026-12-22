@@ -56,7 +56,13 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnl
         <tbody className="divide-y divide-line">
           {tasks.map((task) => (
             <tr key={task.id} className="hover:bg-canvas/65 motion-safe:transition-colors">
-              <th scope="row" className={`${cell} font-medium wrap-anywhere`}>{task.name}</th>
+              <th scope="row" className={`${cell} font-medium wrap-anywhere`}>
+                {task.name}
+                {(task.model || task.resource_name || task.min_memory_mib || Object.keys(task.required_labels ?? {}).length > 0) && <span className="mt-1 block font-normal text-xs text-muted">
+                  {[task.model, task.resource_name, task.min_memory_mib ? `${Math.round(task.min_memory_mib / 1024)} GiB/卡` : undefined,
+                    ...Object.entries(task.required_labels ?? {}).map(([key, value]) => `${key}=${value}`)].filter(Boolean).join(" · ")}
+                </span>}
+              </th>
               <td className={cell}><span className="rounded-full bg-canvas px-2 py-1 text-xs text-muted">{task.kind ?? "模拟任务"}</span></td>
               <td className={`${cell} tabular-nums`}>{task.gpu_count}</td>
               <td className={`${cell} text-xs tabular-nums`}>{task.priority_class_name ?? task.priority ?? "—"}</td>

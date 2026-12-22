@@ -97,6 +97,10 @@ impl From<InputError> for ApiError {
                 ApiErrorCode::InvalidPriority,
                 "任务优先级必须是 -100 到 100 之间的整数。",
             ),
+            InputError::InvalidAcceleratorConstraint => (
+                ApiErrorCode::InvalidResource,
+                "GPU 资源、型号、显存下限或节点标签约束无效。",
+            ),
             InputError::GpuRequestExceedsNode => (
                 ApiErrorCode::GpuRequestExceedsNode,
                 "申请的 GPU 卡数超过单节点容量。",

@@ -2089,6 +2089,7 @@ dependencies = [
  "platform-domain",
  "platform-scheduler",
  "serde",
+ "serde_json",
  "sqlx",
  "tokio",
  "uuid",

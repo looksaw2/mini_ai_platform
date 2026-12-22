@@ -5,17 +5,19 @@ use platform_application::{
     simulation::{EndResult, SimulationStore, Snapshot, SubmitResult},
 };
 use platform_domain::{
-    cluster::{NodeCapacity, NodeId, NodeLocation, NodeSpec, node_capacities},
+    cluster::{AcceleratorCapacity, AcceleratorSpec, NodeCapacity, NodeId, NodeLocation, NodeSpec},
     task::{
-        EndDecision, FinishAction, InputError, Task, TaskId, TaskStatus, ValidatedSubmit,
-        decide_end,
+        AcceleratorRequest, EndDecision, FinishAction, InputError, Task, TaskId, TaskStatus,
+        ValidatedSubmit, decide_end,
     },
 };
 use platform_scheduler::{
     GpuOrder, QueuePolicy, SchedulingPolicy,
-    queue::{Placement, QueuedTask},
+    queue::{AcceleratorPlacement, QueuedTask},
 };
+use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
 use crate::{commit_error, database_error, overview};
@@ -109,17 +111,22 @@ impl PgStore {
         }
         let schedulable: bool = sqlx::query_scalar(
             "SELECT EXISTS (
-                 SELECT 1 FROM tasks WHERE status = 'QUEUED'
-                   AND (NOT $1 OR id = (
+                 SELECT 1 FROM tasks t WHERE t.status = 'QUEUED'
+                   AND (NOT $1 OR t.id = (
                        SELECT id FROM tasks WHERE status = 'QUEUED'
                        ORDER BY priority + floor(
                            extract(epoch FROM (statement_timestamp() - queued_at)) * 1000 / $2
                        ) DESC, queue_seq ASC LIMIT 1
                    ))
-                   AND gpu_count <= (
-                      SELECT count(*) FROM simulated_gpus g JOIN nodes n ON g.node_id = n.id
-                      WHERE n.active AND g.task_id IS NULL
-                      GROUP BY g.node_id ORDER BY count(*) DESC LIMIT 1
+                   AND EXISTS (
+                      SELECT 1 FROM simulated_gpus g JOIN nodes n ON g.node_id = n.id
+                      WHERE n.active AND n.labels @> t.required_labels
+                        AND g.task_id IS NULL
+                        AND (t.resource_name IS NULL OR g.resource_name = t.resource_name)
+                        AND (t.accelerator_model IS NULL OR g.model = t.accelerator_model)
+                        AND (t.min_memory_mib IS NULL OR g.memory_mib >= t.min_memory_mib)
+                      GROUP BY g.node_id, g.resource_name, g.model
+                      HAVING count(*) >= t.gpu_count
                    )
              )",
         )
@@ -141,6 +148,7 @@ impl PgStore {
         cluster_id: &str,
         initial_nodes: Option<&std::collections::BTreeMap<String, u16>>,
         node_locations: Option<&std::collections::BTreeMap<String, NodeLocation>>,
+        default_resource: Option<&str>,
     ) -> Result<(), StoreError> {
         let mut transaction = self.begin_write().await?;
         let registered: Option<String> = sqlx::query_scalar(
@@ -210,6 +218,29 @@ impl PgStore {
                     .map_err(database_error)?;
             }
         }
+        if let Some(default_resource) = default_resource
+            && default_resource != "nvidia.com/gpu"
+        {
+            let has_tasks: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tasks)")
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(database_error)?;
+            let has_non_legacy_inventory: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM simulated_gpus WHERE resource_name <> 'nvidia.com/gpu' OR model <> 'unspecified')",
+            )
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(database_error)?;
+            if !has_tasks && !has_non_legacy_inventory {
+                sqlx::query(
+                    "UPDATE simulated_gpus SET resource_name = $1 WHERE resource_name = 'nvidia.com/gpu'",
+                )
+                .bind(default_resource)
+                .execute(&mut *transaction)
+                .await
+                .map_err(database_error)?;
+            }
+        }
         if initialize_gpu_slots {
             let nodes: Vec<(String, i16)> =
                 sqlx::query_as("SELECT id, capacity FROM nodes ORDER BY id")
@@ -217,13 +248,18 @@ impl PgStore {
                     .await
                     .map_err(database_error)?;
             for (id, capacity) in nodes {
-                resize_gpu_slots(
-                    &mut transaction,
-                    &id,
-                    Some(capacity),
-                    self.settings.policy.gpu_order,
+                sqlx::query(
+                    "INSERT INTO simulated_gpus (node_id, resource_name, model, gpu_index)
+                     SELECT $1, $3, 'unspecified', gpu_index::SMALLINT
+                     FROM generate_series(0, $2::INTEGER - 1) AS slot(gpu_index)
+                     ON CONFLICT (node_id, resource_name, model, gpu_index) DO NOTHING",
                 )
-                .await?;
+                .bind(id)
+                .bind(capacity)
+                .bind(default_resource.unwrap_or("nvidia.com/gpu"))
+                .execute(&mut *transaction)
+                .await
+                .map_err(database_error)?;
             }
         }
         transaction.commit().await.map_err(commit_error)
@@ -298,52 +334,122 @@ impl SimulationStore for PgStore {
         capacity: Option<u16>,
         location: Option<NodeLocation>,
     ) -> Result<(), StoreError> {
-        let capacity = capacity
-            .map(|value| {
-                i16::try_from(value)
-                    .ok()
-                    .filter(|value| *value > 0)
-                    .ok_or(StoreError::InvalidNodeCapacity)
-            })
-            .transpose()?;
+        let Some(capacity) = capacity else {
+            let mut transaction = self.begin_write().await?;
+            let result = async {
+                let allocated: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM simulated_gpus WHERE node_id = $1 AND task_id IS NOT NULL",
+                )
+                .bind(id.as_str())
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(database_error)?;
+                if allocated > 0 {
+                    return Err(StoreError::NodeInUse);
+                }
+                if sqlx::query("UPDATE nodes SET active = FALSE WHERE id = $1")
+                    .bind(id.as_str())
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(database_error)?
+                    .rows_affected()
+                    == 0
+                {
+                    return Err(StoreError::NodeNotFound);
+                }
+                ensure_queued_tasks_placeable(&mut transaction).await?;
+                schedule_pending(&mut transaction, self.settings).await
+            }
+            .await;
+            return finish_transaction(transaction, result).await;
+        };
+        if capacity == 0 || capacity > platform_domain::task::MAX_GPU_COUNT {
+            return Err(StoreError::InvalidNodeCapacity);
+        }
+        let labels: Option<Json<BTreeMap<String, String>>> =
+            sqlx::query_scalar("SELECT labels FROM nodes WHERE id = $1")
+                .bind(id.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database_error)?;
+        self.change_node_inventory(NodeSpec {
+            id: id.clone(),
+            labels: labels.map(|labels| labels.0).unwrap_or_default(),
+            accelerators: vec![platform_domain::cluster::AcceleratorSpec {
+                resource_name: "nvidia.com/gpu".into(),
+                model: "unspecified".into(),
+                count: capacity,
+                memory_mib: None,
+            }],
+            location,
+        })
+        .await
+    }
+
+    async fn change_node_inventory(&self, node: NodeSpec) -> Result<(), StoreError> {
+        validate_node_spec(&node)?;
         let mut transaction = self.begin_write().await?;
         let result = async {
-            let allocated: i64 = sqlx::query_scalar(
-                "SELECT coalesce(sum(gpu_count), 0) FROM tasks WHERE assigned_node_id = $1 AND status = 'RUNNING'",
-            ).bind(id.as_str()).fetch_one(&mut *transaction).await.map_err(database_error)?;
-            if allocated > i64::from(capacity.unwrap_or(0)) {
-                return Err(StoreError::NodeInUse);
-            }
-            if let Some(capacity) = capacity {
-                sqlx::query(
-                    "INSERT INTO nodes (id, capacity, location_label, location_region, location_zone,
-                                        latitude_microdegrees, longitude_microdegrees)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                     ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity, active = TRUE,
-                         location_label = EXCLUDED.location_label, location_region = EXCLUDED.location_region,
-                         location_zone = EXCLUDED.location_zone, latitude_microdegrees = EXCLUDED.latitude_microdegrees,
-                         longitude_microdegrees = EXCLUDED.longitude_microdegrees",
-                ).bind(id.as_str()).bind(capacity)
-                 .bind(location.as_ref().map(|value| value.label.as_str()))
-                 .bind(location.as_ref().and_then(|value| value.region.as_deref()))
-                 .bind(location.as_ref().and_then(|value| value.zone.as_deref()))
-                 .bind(location.as_ref().and_then(|value| value.latitude_microdegrees))
-                 .bind(location.as_ref().and_then(|value| value.longitude_microdegrees))
-                 .execute(&mut *transaction).await.map_err(database_error)?;
-            } else if sqlx::query("UPDATE nodes SET active = FALSE WHERE id = $1")
-                .bind(id.as_str()).execute(&mut *transaction).await.map_err(database_error)?.rows_affected() == 0
-            {
-                return Err(StoreError::NodeNotFound);
-            }
+            let total = node.accelerators.iter().try_fold(0u16, |sum, pool| sum.checked_add(pool.count))
+                .ok_or(StoreError::InvalidNodeCapacity)?;
+            let capacity = i16::try_from(total).map_err(|_| StoreError::InvalidNodeCapacity)?;
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1)")
+                .bind(node.id.as_str()).fetch_one(&mut *transaction).await.map_err(database_error)?;
+            sqlx::query(
+                "INSERT INTO nodes (id, capacity, labels, active, location_label, location_region, location_zone,
+                                    latitude_microdegrees, longitude_microdegrees)
+                 VALUES ($1, $2, $3, TRUE, $4, $5, $6, $7, $8)
+                 ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity, labels = EXCLUDED.labels, active = TRUE,
+                     location_label = EXCLUDED.location_label, location_region = EXCLUDED.location_region,
+                     location_zone = EXCLUDED.location_zone, latitude_microdegrees = EXCLUDED.latitude_microdegrees,
+                     longitude_microdegrees = EXCLUDED.longitude_microdegrees",
+            )
+            .bind(node.id.as_str()).bind(capacity).bind(Json(&node.labels))
+            .bind(node.location.as_ref().map(|value| value.label.as_str()))
+            .bind(node.location.as_ref().and_then(|value| value.region.as_deref()))
+            .bind(node.location.as_ref().and_then(|value| value.zone.as_deref()))
+            .bind(node.location.as_ref().and_then(|value| value.latitude_microdegrees))
+            .bind(node.location.as_ref().and_then(|value| value.longitude_microdegrees))
+            .execute(&mut *transaction).await.map_err(database_error)?;
 
-            let largest = max_capacity(&mut transaction).await?;
-            let would_strand: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE status = 'QUEUED' AND gpu_count > $1)",
-            ).bind(largest).fetch_one(&mut *transaction).await.map_err(database_error)?;
-            if would_strand {
-                return Err(StoreError::QueueWouldStrand);
+            let requested = node.accelerators.iter().map(|pool| (pool.resource_name.as_str(), pool.model.as_str())).collect::<std::collections::BTreeSet<_>>();
+            let existing: Vec<(String, String, i64)> = sqlx::query_as(
+                "SELECT resource_name, model, count(*)::BIGINT FROM simulated_gpus WHERE node_id = $1 GROUP BY resource_name, model",
+            ).bind(node.id.as_str()).fetch_all(&mut *transaction).await.map_err(database_error)?;
+            for (resource_name, model, _) in &existing {
+                if !requested.contains(&(resource_name.as_str(), model.as_str())) {
+                    let allocated: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM simulated_gpus WHERE node_id = $1 AND resource_name = $2 AND model = $3 AND task_id IS NOT NULL",
+                    ).bind(node.id.as_str()).bind(resource_name).bind(model).fetch_one(&mut *transaction).await.map_err(database_error)?;
+                    if allocated > 0 { return Err(StoreError::NodeInUse); }
+                    sqlx::query("DELETE FROM simulated_gpus WHERE node_id = $1 AND resource_name = $2 AND model = $3")
+                        .bind(node.id.as_str()).bind(resource_name).bind(model).execute(&mut *transaction).await.map_err(database_error)?;
+                }
             }
-            resize_gpu_slots(&mut transaction, id.as_str(), capacity, self.settings.policy.gpu_order).await?;
+            for pool in &node.accelerators {
+                let running_constraint_conflict: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM simulated_gpus g JOIN tasks t ON t.id = g.task_id
+                        WHERE g.node_id = $1 AND g.resource_name = $2 AND g.model = $3
+                          AND t.min_memory_mib IS NOT NULL AND ($4::INTEGER IS NULL OR t.min_memory_mib > $4)
+                     )",
+                ).bind(node.id.as_str()).bind(&pool.resource_name).bind(&pool.model).bind(pool.memory_mib.map(i32::try_from).transpose().map_err(|_| StoreError::InvalidNodeCapacity)?)
+                 .fetch_one(&mut *transaction).await.map_err(database_error)?;
+                if running_constraint_conflict { return Err(StoreError::NodeInUse); }
+                resize_accelerator_pool(
+                    &mut transaction,
+                    node.id.as_str(),
+                    pool,
+                    self.settings.policy.gpu_order,
+                )
+                .await?;
+            }
+            let running_label_conflict: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM tasks WHERE status = 'RUNNING' AND assigned_node_id = $1 AND NOT $2::JSONB @> required_labels)",
+            ).bind(node.id.as_str()).bind(Json(&node.labels)).fetch_one(&mut *transaction).await.map_err(database_error)?;
+            if running_label_conflict { return Err(StoreError::NodeInUse); }
+            if !exists && node.accelerators.is_empty() { return Err(StoreError::InvalidNodeCapacity); }
+            ensure_queued_tasks_placeable(&mut transaction).await?;
             schedule_pending(&mut transaction, self.settings).await
         }.await;
         finish_transaction(transaction, result).await
@@ -381,82 +487,163 @@ impl SimulationStore for PgStore {
     }
 }
 
-async fn max_capacity(connection: &mut PgConnection) -> Result<i16, StoreError> {
-    sqlx::query_scalar("SELECT coalesce(max(capacity), 0::smallint) FROM nodes WHERE active")
-        .fetch_one(connection)
-        .await
-        .map_err(database_error)
+fn validate_node_spec(node: &NodeSpec) -> Result<(), StoreError> {
+    let total = node
+        .accelerators
+        .iter()
+        .try_fold(0u16, |sum, pool| sum.checked_add(pool.count))
+        .ok_or(StoreError::InvalidNodeCapacity)?;
+    if total == 0 || total > platform_domain::task::MAX_GPU_COUNT || node.labels.len() > 64 {
+        return Err(StoreError::InvalidNodeCapacity);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for pool in &node.accelerators {
+        let resource = pool.resource_name.as_str();
+        let model = pool.model.trim();
+        if resource.is_empty()
+            || resource.len() > 253
+            || pool.count == 0
+            || model.is_empty()
+            || model.len() > 128
+            || pool.memory_mib == Some(0)
+            || !seen.insert((resource.to_owned(), model.to_owned()))
+        {
+            return Err(StoreError::InvalidNodeCapacity);
+        }
+        if !resource.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'.' | b'-' | b'_' | b'/')
+        }) || model.chars().any(char::is_control)
+        {
+            return Err(StoreError::InvalidNodeCapacity);
+        }
+    }
+    if node.labels.iter().any(|(key, value)| {
+        key.is_empty()
+            || key.len() > 253
+            || value.len() > 63
+            || key.chars().any(char::is_control)
+            || value.chars().any(char::is_control)
+    }) {
+        return Err(StoreError::InvalidNodeCapacity);
+    }
+    Ok(())
 }
 
-async fn resize_gpu_slots(
+async fn ensure_queued_tasks_placeable(connection: &mut PgConnection) -> Result<(), StoreError> {
+    let stranded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM tasks t WHERE t.status = 'QUEUED' AND NOT EXISTS (
+                SELECT 1 FROM simulated_gpus g JOIN nodes n ON n.id = g.node_id
+                WHERE n.active AND n.labels @> t.required_labels
+                  AND (t.resource_name IS NULL OR g.resource_name = t.resource_name)
+                  AND (t.accelerator_model IS NULL OR g.model = t.accelerator_model)
+                  AND (t.min_memory_mib IS NULL OR g.memory_mib >= t.min_memory_mib)
+                GROUP BY g.node_id, g.resource_name, g.model
+                HAVING count(*) >= t.gpu_count
+            )
+        )",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(database_error)?;
+    if stranded {
+        Err(StoreError::QueueWouldStrand)
+    } else {
+        Ok(())
+    }
+}
+
+async fn resize_accelerator_pool(
     connection: &mut PgConnection,
     node_id: &str,
-    capacity: Option<i16>,
+    pool: &AcceleratorSpec,
     order: GpuOrder,
 ) -> Result<(), StoreError> {
-    let Some(capacity) = capacity else {
-        return Ok(());
-    };
     let allocated: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM simulated_gpus WHERE node_id = $1 AND task_id IS NOT NULL",
+        "SELECT count(*) FROM simulated_gpus
+         WHERE node_id = $1 AND resource_name = $2 AND model = $3 AND task_id IS NOT NULL",
     )
     .bind(node_id)
+    .bind(&pool.resource_name)
+    .bind(&pool.model)
     .fetch_one(&mut *connection)
     .await
     .map_err(database_error)?;
-    if allocated > i64::from(capacity) {
+    if allocated > i64::from(pool.count) {
         return Err(StoreError::NodeInUse);
     }
-    sqlx::query("UPDATE simulated_gpus SET task_id = NULL WHERE node_id = $1")
-        .bind(node_id)
-        .execute(&mut *connection)
-        .await
-        .map_err(database_error)?;
-    sqlx::query("DELETE FROM simulated_gpus WHERE node_id = $1 AND gpu_index >= $2")
-        .bind(node_id)
-        .bind(capacity)
-        .execute(&mut *connection)
-        .await
-        .map_err(database_error)?;
-    sqlx::query(
-        "INSERT INTO simulated_gpus (node_id, gpu_index)
-         SELECT $1, gpu_index::SMALLINT
-         FROM generate_series(0, $2::INTEGER - 1) AS slot(gpu_index)
-         ON CONFLICT (node_id, gpu_index) DO NOTHING",
+    let task_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT t.id FROM tasks t JOIN simulated_gpus g ON g.task_id = t.id
+         WHERE g.node_id = $1 AND g.resource_name = $2 AND g.model = $3
+         GROUP BY t.id, t.queue_seq ORDER BY t.queue_seq",
     )
     .bind(node_id)
-    .bind(capacity)
+    .bind(&pool.resource_name)
+    .bind(&pool.model)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(database_error)?;
+    let memory_mib = pool
+        .memory_mib
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|_| StoreError::InvalidNodeCapacity)?;
+    sqlx::query(
+        "DELETE FROM simulated_gpus WHERE node_id = $1 AND resource_name = $2 AND model = $3",
+    )
+    .bind(node_id)
+    .bind(&pool.resource_name)
+    .bind(&pool.model)
     .execute(&mut *connection)
     .await
     .map_err(database_error)?;
     sqlx::query(
-        "WITH running AS (
-             SELECT id, gpu_count,
-                    COALESCE(
-                        sum(gpu_count) OVER (
-                            ORDER BY queue_seq ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                        ),
-                        0
-                    )::INTEGER AS first_gpu
-             FROM tasks
-             WHERE status = 'RUNNING' AND assigned_node_id = $1
-         ), assigned AS (
-             SELECT running.id,
-                    (CASE WHEN $3 THEN $2::INTEGER - 1 - (running.first_gpu + slot.gpu_offset)
-                          ELSE running.first_gpu + slot.gpu_offset END)::SMALLINT AS gpu_index
-             FROM running
-             CROSS JOIN LATERAL generate_series(0, running.gpu_count::INTEGER - 1) AS slot(gpu_offset)
-         )
-         UPDATE simulated_gpus AS gpu SET task_id = assigned.id
-         FROM assigned
-         WHERE gpu.node_id = $1 AND gpu.gpu_index = assigned.gpu_index",
+        "INSERT INTO simulated_gpus (node_id, resource_name, model, gpu_index, memory_mib)
+         SELECT $1, $2, $3, slot::SMALLINT, $5
+         FROM generate_series(0, $4::INTEGER - 1) AS slots(slot)",
     )
     .bind(node_id)
-    .bind(i32::from(capacity))
-    .bind(order == GpuOrder::HighestFirst)
+    .bind(&pool.resource_name)
+    .bind(&pool.model)
+    .bind(i32::from(pool.count))
+    .bind(memory_mib)
     .execute(&mut *connection)
     .await
     .map_err(database_error)?;
+    let mut offset = 0i32;
+    for task_id in task_ids {
+        let gpu_count: i16 = sqlx::query_scalar("SELECT gpu_count FROM tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(database_error)?;
+        for gpu_offset in 0..i32::from(gpu_count) {
+            let gpu_index = if order == GpuOrder::HighestFirst {
+                i32::from(pool.count) - 1 - offset - gpu_offset
+            } else {
+                offset + gpu_offset
+            };
+            let updated = sqlx::query(
+                "UPDATE simulated_gpus SET task_id = $5
+                 WHERE node_id = $1 AND resource_name = $2 AND model = $3
+                   AND gpu_index = $4 AND task_id IS NULL",
+            )
+            .bind(node_id)
+            .bind(&pool.resource_name)
+            .bind(&pool.model)
+            .bind(i16::try_from(gpu_index).map_err(|_| StoreError::Invariant)?)
+            .bind(task_id)
+            .execute(&mut *connection)
+            .await
+            .map_err(database_error)?;
+            if updated.rows_affected() != 1 {
+                return Err(StoreError::Invariant);
+            }
+        }
+        offset += i32::from(gpu_count);
+    }
     Ok(())
 }
 
@@ -465,22 +652,65 @@ async fn insert_task(
     request: ValidatedSubmit,
     settings: SchedulerSettings,
 ) -> Result<Task, StoreError> {
-    if request.gpu_count > max_capacity(connection).await? as u16 {
+    let max_capacity = max_eligible_capacity(connection, &request.accelerator).await?;
+    if request.gpu_count > max_capacity {
         return Err(StoreError::InvalidSubmission(
             InputError::GpuRequestExceedsNode,
         ));
     }
     let id = TaskId::new();
-    sqlx::query("INSERT INTO tasks (id, name, gpu_count, priority, status) VALUES ($1, $2, $3, $4, 'QUEUED')")
+    let required_labels = serde_json::to_value(&request.accelerator.required_labels)
+        .map_err(|_| StoreError::Invariant)?;
+    sqlx::query("INSERT INTO tasks (id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'QUEUED')")
         .bind(id.as_uuid())
         .bind(request.name)
         .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
         .bind(request.priority)
+        .bind(request.accelerator.resource_name)
+        .bind(request.accelerator.model)
+        .bind(request.accelerator.min_memory_mib.map(i32::try_from).transpose().map_err(|_| StoreError::Invariant)?)
+        .bind(Json(required_labels))
         .execute(&mut *connection)
         .await
         .map_err(database_error)?;
     schedule_pending(connection, settings).await?;
     read_task(connection, id).await
+}
+
+async fn max_eligible_capacity(
+    connection: &mut PgConnection,
+    request: &AcceleratorRequest,
+) -> Result<u16, StoreError> {
+    let labels =
+        serde_json::to_value(&request.required_labels).map_err(|_| StoreError::Invariant)?;
+    let max: i16 = sqlx::query_scalar(
+        "SELECT coalesce(max(pool_size), 0)::SMALLINT
+         FROM (
+             SELECT count(*)::SMALLINT AS pool_size
+             FROM simulated_gpus g
+             JOIN nodes n ON n.id = g.node_id
+             WHERE n.active
+               AND ($1::TEXT IS NULL OR g.resource_name = $1)
+               AND ($2::TEXT IS NULL OR g.model = $2)
+               AND ($3::INTEGER IS NULL OR g.memory_mib >= $3)
+               AND n.labels @> $4::JSONB
+             GROUP BY g.node_id, g.resource_name, g.model, g.memory_mib
+         ) eligible_pools",
+    )
+    .bind(request.resource_name.as_deref())
+    .bind(request.model.as_deref())
+    .bind(
+        request
+            .min_memory_mib
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| StoreError::Invariant)?,
+    )
+    .bind(Json(labels))
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(database_error)?;
+    u16::try_from(max).map_err(|_| StoreError::Invariant)
 }
 
 async fn finish_transaction<T>(
@@ -514,6 +744,10 @@ pub(super) struct TaskRow {
     name: String,
     gpu_count: i16,
     priority: i16,
+    resource_name: Option<String>,
+    accelerator_model: Option<String>,
+    min_memory_mib: Option<i32>,
+    required_labels: serde_json::Value,
     queue_seq: i64,
     status: String,
     assigned_node_id: Option<String>,
@@ -538,6 +772,17 @@ impl TryFrom<TaskRow> for Task {
                 .try_into()
                 .map_err(|_| StoreError::Invariant)?,
             priority: row.priority,
+            accelerator: AcceleratorRequest {
+                resource_name: row.resource_name,
+                model: row.accelerator_model,
+                min_memory_mib: row
+                    .min_memory_mib
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(|_| StoreError::Invariant)?,
+                required_labels: serde_json::from_value(row.required_labels)
+                    .map_err(|_| StoreError::Invariant)?,
+            },
             queue_seq: row.queue_seq,
             status,
             assigned_node_id: row
@@ -555,7 +800,7 @@ impl TryFrom<TaskRow> for Task {
 
 async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
     sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, priority, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1",
+        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1",
     )
     .bind(id.as_uuid())
     .fetch_optional(connection)
@@ -567,7 +812,7 @@ async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, St
 
 async fn lock_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
     sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, priority, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1 FOR UPDATE",
+        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1 FOR UPDATE",
     )
     .bind(id.as_uuid())
     .fetch_optional(&mut *connection)
@@ -584,33 +829,13 @@ async fn schedule_pending(
     if settings.concurrency != Concurrency::Global {
         return schedule_pending_fine_grained(connection, settings).await;
     }
-    let nodes = sqlx::query_as::<_, (String, i16)>("SELECT id, capacity FROM nodes WHERE active")
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(database_error)?
-        .into_iter()
-        .map(|(id, capacity)| {
-            Ok(NodeSpec {
-                id: id.parse().map_err(|_| StoreError::Invariant)?,
-                capacity: capacity.try_into().map_err(|_| StoreError::Invariant)?,
-                location: None,
-            })
-        })
-        .collect::<Result<Vec<_>, StoreError>>()?;
-    let tasks = sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, priority, queue_seq, status, assigned_node_id
-         FROM tasks WHERE status IN ('QUEUED', 'RUNNING')",
-    )
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(database_error)?
-    .into_iter()
-    .map(Task::try_from)
-    .collect::<Result<Vec<_>, _>>()?;
     let queue = pending_tasks(connection, settings.policy).await?;
-    let capacities = node_capacities(&nodes, &tasks).map_err(|_| StoreError::Invariant)?;
+    let capacities = available_capacities(connection).await?;
 
-    for placement in settings.policy.plan_queue(&queue, &capacities) {
+    for placement in settings
+        .policy
+        .plan_queue_with_accelerators(&queue, &capacities)
+    {
         let gpu_count = queue
             .iter()
             .find(|task| task.id == placement.task_id)
@@ -629,18 +854,21 @@ async fn schedule_pending_fine_grained(
 ) -> Result<(), StoreError> {
     let queue = pending_tasks(connection, settings.policy).await?;
     let mut capacities = available_capacities(connection).await?;
-    let mut reserved_nodes = Vec::<NodeId>::new();
-    for task in queue {
+    let mut reserved_pools = Vec::<(NodeId, String, String)>::new();
+    for task in &queue {
         let mut placed = false;
-        let unreserved = capacities
-            .iter()
-            .filter(|node| !reserved_nodes.contains(&node.id))
-            .cloned()
-            .collect::<Vec<_>>();
-        for node_id in settings.policy.candidates(&unreserved, task.gpu_count) {
-            let placement = Placement {
+        let request = request_for_task(task);
+        let unreserved = without_reserved_pools(&capacities, &reserved_pools);
+        for candidate in
+            settings
+                .policy
+                .candidates_for_request(&unreserved, task.gpu_count, &request)
+        {
+            let placement = AcceleratorPlacement {
                 task_id: task.id,
-                node_id,
+                node_id: candidate.node_id,
+                resource_name: candidate.resource_name,
+                model: candidate.model,
             };
             if place_task(connection, placement, task.gpu_count, settings).await? {
                 placed = true;
@@ -652,25 +880,58 @@ async fn schedule_pending_fine_grained(
             break;
         }
         if !placed && task.waited_ms >= settings.policy.max_backfill_wait_ms {
-            let potential = unreserved
-                .iter()
-                .map(|node| NodeCapacity {
-                    allocated: 0,
-                    free: node.total,
-                    ..node.clone()
-                })
-                .collect::<Vec<_>>();
+            let potential = unreserved.iter().map(full_capacity).collect::<Vec<_>>();
             if let Some(node_id) = settings
                 .policy
-                .candidates(&potential, task.gpu_count)
+                .candidates_for_request(&potential, task.gpu_count, &request)
                 .into_iter()
                 .next()
             {
-                reserved_nodes.push(node_id);
+                reserved_pools.push((node_id.node_id, node_id.resource_name, node_id.model));
             }
         }
     }
     Ok(())
+}
+
+fn request_for_task(task: &QueuedTask) -> AcceleratorRequest {
+    AcceleratorRequest {
+        resource_name: task.resource_name.clone(),
+        model: task.model.clone(),
+        min_memory_mib: task.min_memory_mib,
+        required_labels: task.required_labels.clone(),
+    }
+}
+
+fn without_reserved_pools(
+    nodes: &[NodeCapacity],
+    reserved: &[(NodeId, String, String)],
+) -> Vec<NodeCapacity> {
+    nodes
+        .iter()
+        .cloned()
+        .map(|mut node| {
+            node.accelerators.retain(|pool| {
+                !reserved.iter().any(|(node_id, resource_name, model)| {
+                    node.id == *node_id
+                        && pool.resource_name == *resource_name
+                        && pool.model == *model
+                })
+            });
+            node
+        })
+        .collect()
+}
+
+fn full_capacity(node: &NodeCapacity) -> NodeCapacity {
+    let mut full = node.clone();
+    full.allocated = 0;
+    full.free = full.total;
+    for pool in &mut full.accelerators {
+        pool.allocated = 0;
+        pool.free = pool.total;
+    }
+    full
 }
 
 #[derive(FromRow)]
@@ -680,6 +941,10 @@ struct PendingTaskRow {
     queue_seq: i64,
     priority: i16,
     waited_ms: i64,
+    resource_name: Option<String>,
+    model: Option<String>,
+    min_memory_mib: Option<i32>,
+    required_labels: serde_json::Value,
 }
 
 async fn pending_tasks(
@@ -688,7 +953,8 @@ async fn pending_tasks(
 ) -> Result<Vec<QueuedTask>, StoreError> {
     let rows = sqlx::query_as::<_, PendingTaskRow>(
         "SELECT id, gpu_count, queue_seq, priority,
-                GREATEST(0, floor(extract(epoch FROM (statement_timestamp() - queued_at)) * 1000))::BIGINT AS waited_ms
+                GREATEST(0, floor(extract(epoch FROM (statement_timestamp() - queued_at)) * 1000))::BIGINT AS waited_ms,
+                resource_name, accelerator_model AS model, min_memory_mib, required_labels
          FROM tasks WHERE status = 'QUEUED'",
     )
     .fetch_all(&mut *connection)
@@ -709,6 +975,15 @@ async fn pending_tasks(
                     .waited_ms
                     .try_into()
                     .map_err(|_| StoreError::Invariant)?,
+                resource_name: row.resource_name,
+                model: row.model,
+                min_memory_mib: row
+                    .min_memory_mib
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(|_| StoreError::Invariant)?,
+                required_labels: serde_json::from_value(row.required_labels)
+                    .map_err(|_| StoreError::Invariant)?,
             })
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
@@ -721,38 +996,106 @@ async fn pending_tasks(
 async fn available_capacities(
     connection: &mut PgConnection,
 ) -> Result<Vec<NodeCapacity>, StoreError> {
-    let rows: Vec<(String, i16, i64)> = sqlx::query_as(
-        "SELECT n.id, n.capacity,
-                count(g.gpu_index) FILTER (WHERE g.task_id IS NULL)::BIGINT AS free
+    #[derive(FromRow)]
+    struct Row {
+        id: String,
+        capacity: i16,
+        labels: Json<BTreeMap<String, String>>,
+        resource_name: String,
+        model: String,
+        memory_mib: Option<i32>,
+        total: i64,
+        free: i64,
+        location_label: Option<String>,
+        location_region: Option<String>,
+        location_zone: Option<String>,
+        latitude_microdegrees: Option<i32>,
+        longitude_microdegrees: Option<i32>,
+    }
+    let rows = sqlx::query_as::<_, Row>(
+        "SELECT n.id, n.capacity, n.labels, g.resource_name, g.model, g.memory_mib,
+                count(*)::BIGINT AS total,
+                count(*) FILTER (WHERE g.task_id IS NULL)::BIGINT AS free,
+                n.location_label, n.location_region, n.location_zone,
+                n.latitude_microdegrees, n.longitude_microdegrees
          FROM nodes n
-         LEFT JOIN simulated_gpus g ON g.node_id = n.id
+         JOIN simulated_gpus g ON g.node_id = n.id
          WHERE n.active
-         GROUP BY n.id, n.capacity",
+         GROUP BY n.id, n.capacity, n.labels, g.resource_name, g.model, g.memory_mib,
+                  n.location_label, n.location_region, n.location_zone,
+                  n.latitude_microdegrees, n.longitude_microdegrees
+         ORDER BY n.id, g.resource_name, g.model, g.memory_mib",
     )
     .fetch_all(connection)
     .await
     .map_err(database_error)?;
-    rows.into_iter()
-        .map(|(id, total, free)| {
-            let total = u16::try_from(total).map_err(|_| StoreError::Invariant)?;
-            let free = u16::try_from(free).map_err(|_| StoreError::Invariant)?;
-            if free > total {
-                return Err(StoreError::Invariant);
-            }
-            Ok(NodeCapacity {
-                id: id.parse().map_err(|_| StoreError::Invariant)?,
-                total,
-                allocated: total - free,
-                free,
-                location: None,
-            })
-        })
-        .collect()
+    let mut nodes = Vec::<NodeCapacity>::new();
+    let mut positions = HashMap::<String, usize>::new();
+    let mut declared_capacities = HashMap::<String, u16>::new();
+    for row in rows {
+        let total = u16::try_from(row.total).map_err(|_| StoreError::Invariant)?;
+        let free = u16::try_from(row.free).map_err(|_| StoreError::Invariant)?;
+        let memory_mib = row
+            .memory_mib
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| StoreError::Invariant)?;
+        if free > total {
+            return Err(StoreError::Invariant);
+        }
+        let position = if let Some(position) = positions.get(&row.id) {
+            *position
+        } else {
+            let position = nodes.len();
+            let id = row.id.parse().map_err(|_| StoreError::Invariant)?;
+            let location = row.location_label.map(|label| NodeLocation {
+                label,
+                region: row.location_region,
+                zone: row.location_zone,
+                latitude_microdegrees: row.latitude_microdegrees,
+                longitude_microdegrees: row.longitude_microdegrees,
+            });
+            nodes.push(NodeCapacity {
+                id,
+                total: 0,
+                allocated: 0,
+                free: 0,
+                labels: row.labels.0,
+                accelerators: Vec::new(),
+                location,
+            });
+            positions.insert(row.id.clone(), position);
+            declared_capacities.insert(
+                row.id.clone(),
+                row.capacity.try_into().map_err(|_| StoreError::Invariant)?,
+            );
+            position
+        };
+        let node = &mut nodes[position];
+        node.total = node.total.checked_add(total).ok_or(StoreError::Invariant)?;
+        node.free = node.free.checked_add(free).ok_or(StoreError::Invariant)?;
+        node.allocated = node.total - node.free;
+        node.accelerators.push(AcceleratorCapacity {
+            resource_name: row.resource_name,
+            model: row.model,
+            memory_mib,
+            total,
+            allocated: total - free,
+            free,
+        });
+    }
+    if nodes
+        .iter()
+        .any(|node| declared_capacities.get(node.id.as_str()).copied() != Some(node.total))
+    {
+        return Err(StoreError::Invariant);
+    }
+    Ok(nodes)
 }
 
 async fn place_task(
     connection: &mut PgConnection,
-    placement: Placement,
+    placement: AcceleratorPlacement,
     gpu_count: u16,
     settings: SchedulerSettings,
 ) -> Result<bool, StoreError> {
@@ -785,11 +1128,13 @@ async fn place_task(
     };
     let query = format!(
         "SELECT gpu_index FROM simulated_gpus
-         WHERE node_id = $1 AND task_id IS NULL
-         ORDER BY gpu_index {order} LIMIT $2 {lock}"
+         WHERE node_id = $1 AND resource_name = $2 AND model = $3 AND task_id IS NULL
+         ORDER BY gpu_index {order} LIMIT $4 {lock}"
     );
     let gpu_indices: Vec<i16> = sqlx::query_scalar(&query)
         .bind(placement.node_id.as_str())
+        .bind(&placement.resource_name)
+        .bind(&placement.model)
         .bind(i64::from(gpu_count))
         .fetch_all(&mut *connection)
         .await
@@ -817,10 +1162,12 @@ async fn place_task(
 
     for gpu_index in gpu_indices {
         let result = sqlx::query(
-            "UPDATE simulated_gpus SET task_id = $3
-             WHERE node_id = $1 AND gpu_index = $2 AND task_id IS NULL",
+            "UPDATE simulated_gpus SET task_id = $5
+             WHERE node_id = $1 AND resource_name = $2 AND model = $3 AND gpu_index = $4 AND task_id IS NULL",
         )
         .bind(placement.node_id.as_str())
+        .bind(&placement.resource_name)
+        .bind(&placement.model)
         .bind(gpu_index)
         .bind(placement.task_id.as_uuid())
         .execute(&mut *connection)

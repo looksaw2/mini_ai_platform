@@ -1,4 +1,5 @@
-use platform_application::simulation::SimulationStore;
+use platform_application::{StoreError, simulation::SimulationStore};
+use platform_domain::cluster::{AcceleratorSpec, NodeSpec};
 
 mod common;
 
@@ -7,6 +8,7 @@ use common::with_database;
 use platform_postgres as store;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use tokio::{net::TcpListener, task::JoinHandle};
 
 async fn serve(pool: PgPool) -> (String, JoinHandle<()>) {
@@ -50,6 +52,274 @@ async fn submit_reports_running_or_queued() {
             assert_eq!(task["status"], status);
             assert_eq!(task["current_node"], node);
         }
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn task_constraints_wait_and_recover_on_matching_pool() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let database = store::PgStore::new(pool.clone());
+        database
+            .change_node_inventory(NodeSpec {
+                id: "node-a".parse().unwrap(),
+                labels: BTreeMap::from([("zone".into(), "west".into())]),
+                accelerators: vec![AcceleratorSpec {
+                    resource_name: "vendor.test/gpu".into(),
+                    model: "A100".into(),
+                    count: 4,
+                    memory_mib: Some(40_000),
+                }],
+                location: None,
+            })
+            .await
+            .unwrap();
+        database
+            .change_node_inventory(NodeSpec {
+                id: "node-b".parse().unwrap(),
+                labels: BTreeMap::from([("zone".into(), "east".into())]),
+                accelerators: vec![AcceleratorSpec {
+                    resource_name: "vendor.test/gpu".into(),
+                    model: "A100".into(),
+                    count: 2,
+                    memory_mib: Some(80_000),
+                }],
+                location: None,
+            })
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+        let blocker = client
+            .post(&url)
+            .json(&json!({"name":"occupy east", "gpu_count":2}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(blocker["task"]["current_node"], "node-b");
+
+        let waiting = client
+            .post(&url)
+            .json(&json!({
+                "name":"east memory-bound task",
+                "gpu_count":1,
+                "resource_name":"vendor.test/gpu",
+                "model":"A100",
+                "min_memory_mib":64_000,
+                "required_labels":{"zone":"east"}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(waiting["task"]["status"], "QUEUED");
+
+        let released = client
+            .post(format!(
+                "{url}/{}/complete",
+                blocker["task"]["id"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(released.status(), StatusCode::OK);
+
+        let snapshot = database.snapshot().await.unwrap();
+        let waiting_task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id.to_string() == waiting["task"]["id"])
+            .unwrap();
+        assert_eq!(
+            waiting_task.status,
+            platform_domain::task::TaskStatus::Running
+        );
+        assert_eq!(waiting_task.current_node().unwrap().as_str(), "node-b");
+        assert_eq!(
+            waiting_task.accelerator.resource_name.as_deref(),
+            Some("vendor.test/gpu")
+        );
+        assert_eq!(waiting_task.accelerator.model.as_deref(), Some("A100"));
+        assert_eq!(waiting_task.accelerator.min_memory_mib, Some(64_000));
+        assert_eq!(
+            waiting_task
+                .accelerator
+                .required_labels
+                .get("zone")
+                .map(String::as_str),
+            Some("east")
+        );
+        let east = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.id.as_str() == "node-b")
+            .unwrap();
+        assert_eq!(east.labels.get("zone").map(String::as_str), Some("east"));
+        assert_eq!(east.accelerators[0].memory_mib, Some(80_000));
+        let overview = client
+            .get(format!("{}/overview", url.trim_end_matches("/tasks")))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(overview["nodes"][1]["labels"]["zone"], "east");
+        assert_eq!(overview["nodes"][1]["accelerators"][0]["model"], "A100");
+        assert_eq!(
+            overview["nodes"][1]["accelerators"][0]["memory_mib"],
+            80_000
+        );
+        assert_eq!(overview["tasks"][1]["resource_name"], "vendor.test/gpu");
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn accelerator_pools_are_not_combined_and_inventory_resize_preserves_owners() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let database = store::PgStore::new(pool.clone());
+        database
+            .change_node_inventory(NodeSpec {
+                id: "node-a".parse().unwrap(),
+                labels: BTreeMap::from([("region".into(), "west".into())]),
+                accelerators: vec![
+                    AcceleratorSpec {
+                        resource_name: "vendor.test/gpu".into(),
+                        model: "A100".into(),
+                        count: 2,
+                        memory_mib: Some(40_000),
+                    },
+                    AcceleratorSpec {
+                        resource_name: "vendor.test/gpu".into(),
+                        model: "H100".into(),
+                        count: 2,
+                        memory_mib: Some(80_000),
+                    },
+                ],
+                location: None,
+            })
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+
+        let cross_model = client
+            .post(&url)
+            .json(&json!({
+                "name":"must fit one accelerator pool",
+                "gpu_count":3,
+                "resource_name":"vendor.test/gpu"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_model.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let running = client
+            .post(&url)
+            .json(&json!({
+                "name":"A100 exact fit",
+                "gpu_count":2,
+                "resource_name":"vendor.test/gpu",
+                "model":"A100",
+                "required_labels":{"region":"west"}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(running["task"]["status"], "RUNNING");
+        assert_eq!(running["task"]["current_node"], "node-a");
+
+        let shrink = database
+            .change_node_inventory(NodeSpec {
+                id: "node-a".parse().unwrap(),
+                labels: BTreeMap::from([("region".into(), "west".into())]),
+                accelerators: vec![
+                    AcceleratorSpec {
+                        resource_name: "vendor.test/gpu".into(),
+                        model: "A100".into(),
+                        count: 1,
+                        memory_mib: Some(40_000),
+                    },
+                    AcceleratorSpec {
+                        resource_name: "vendor.test/gpu".into(),
+                        model: "H100".into(),
+                        count: 2,
+                        memory_mib: Some(80_000),
+                    },
+                ],
+                location: None,
+            })
+            .await;
+        assert!(matches!(shrink, Err(StoreError::NodeInUse)));
+        let before_release = database.snapshot().await.unwrap();
+        let node = before_release
+            .nodes
+            .iter()
+            .find(|node| node.id.as_str() == "node-a")
+            .unwrap();
+        assert_eq!(node.total, 4);
+        assert_eq!(node.allocated, 2);
+
+        let released = client
+            .post(format!(
+                "{url}/{}/complete",
+                running["task"]["id"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(released.status(), StatusCode::OK);
+        database
+            .change_node_inventory(NodeSpec {
+                id: "node-a".parse().unwrap(),
+                labels: BTreeMap::from([("region".into(), "west".into())]),
+                accelerators: vec![
+                    AcceleratorSpec {
+                        resource_name: "vendor.test/gpu".into(),
+                        model: "A100".into(),
+                        count: 1,
+                        memory_mib: Some(40_000),
+                    },
+                    AcceleratorSpec {
+                        resource_name: "vendor.test/gpu".into(),
+                        model: "H100".into(),
+                        count: 2,
+                        memory_mib: Some(80_000),
+                    },
+                ],
+                location: None,
+            })
+            .await
+            .unwrap();
+        let after_resize = database.snapshot().await.unwrap();
+        let node = after_resize
+            .nodes
+            .iter()
+            .find(|node| node.id.as_str() == "node-a")
+            .unwrap();
+        assert_eq!(node.total, 3);
+        assert_eq!(
+            node.accelerators.iter().map(|pool| pool.total).sum::<u16>(),
+            3
+        );
         server.abort();
     })
     .await;
@@ -720,7 +990,7 @@ spec:
           image: example/server:latest
           resources:
             requests:
-              example.test/mock-gpu: 1
+              nvidia.com/gpu: 1
       restartPolicy: Always
 "#;
         let deployment_response = client

@@ -71,6 +71,10 @@ enum Command {
         name: Option<String>,
         gpu_count: Option<u32>,
         priority: i16,
+        resource_name: Option<String>,
+        model: Option<String>,
+        min_memory_mib: Option<u32>,
+        required_labels: BTreeMap<String, String>,
         request_id: Option<Uuid>,
         priority_class_name: Option<String>,
     },
@@ -638,6 +642,10 @@ where
                 "--name",
                 "--gpu-count",
                 "--priority",
+                "--resource-name",
+                "--model",
+                "--min-memory-mib",
+                "--node-selector",
                 "--request-id",
                 "--priority-class",
             ],
@@ -722,6 +730,23 @@ where
                 return Err("--priority 必须是 -100 到 100 之间的整数。".into());
             }
             let priority_class_name = values.get("--priority-class").cloned();
+            let resource_name = values.get("--resource-name").cloned();
+            let model = values.get("--model").cloned();
+            let min_memory_mib = values
+                .get("--min-memory-mib")
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|memory| *memory > 0)
+                        .ok_or("--min-memory-mib 必须是正整数。")
+                })
+                .transpose()?;
+            let required_labels = values
+                .get("--node-selector")
+                .map(|selectors| parse_node_selector(selectors))
+                .transpose()?
+                .unwrap_or_default();
             let has_form_fields = name.is_some() || gpu_count.is_some();
             match (
                 file.is_some(),
@@ -730,9 +755,14 @@ where
                 gpu_count.is_some(),
             ) {
                 (true, false, false, false) => {
-                    if values.contains_key("--priority") {
+                    if values.contains_key("--priority")
+                        || resource_name.is_some()
+                        || model.is_some()
+                        || min_memory_mib.is_some()
+                        || !required_labels.is_empty()
+                    {
                         return Err(
-                            "YAML 提交使用 --priority-class；--priority 仅用于模拟任务。".into(),
+                            "资源约束和 --priority 仅用于模拟表单任务；YAML 用 --priority-class 和清单自身的调度约束。".into(),
                         );
                     }
                 }
@@ -758,6 +788,10 @@ where
                 name,
                 gpu_count,
                 priority,
+                resource_name,
+                model,
+                min_memory_mib,
+                required_labels,
                 request_id,
                 priority_class_name,
             })
@@ -1005,6 +1039,24 @@ where
     }
 }
 
+fn parse_node_selector(input: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut labels = BTreeMap::new();
+    for selector in input.split(',') {
+        let (key, value) = selector
+            .split_once('=')
+            .ok_or("--node-selector 使用 key=value,key2=value2 格式。")?;
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty()
+            || value.is_empty()
+            || labels.insert(key.to_owned(), value.to_owned()).is_some()
+        {
+            return Err("--node-selector 不能包含空值或重复标签。".into());
+        }
+    }
+    Ok(labels)
+}
+
 pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     match parse_args(args).map_err(cli_error)? {
         Command::Help => {
@@ -1027,6 +1079,10 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             name,
             gpu_count,
             priority,
+            resource_name,
+            model,
+            min_memory_mib,
+            required_labels,
             request_id,
             priority_class_name,
         } => {
@@ -1048,9 +1104,15 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
                 client
                     .submit_simulated(
                         &cluster,
-                        name.as_deref().unwrap_or_default(),
-                        gpu_count.unwrap_or_default(),
-                        priority,
+                        SimulationSubmission {
+                            name: name.as_deref().unwrap_or_default(),
+                            gpu_count: gpu_count.unwrap_or_default(),
+                            priority,
+                            resource_name,
+                            model,
+                            min_memory_mib,
+                            required_labels,
+                        },
                         request_id,
                     )
                     .await?
@@ -2309,7 +2371,7 @@ fn editable_manifest_value(object: &serde_json::Value) -> CliResult<serde_json::
 
 fn print_help() {
     println!(
-        "mini-ai commands:\n  mini-ai login\n  mini-ai logout\n  mini-ai api-resources --cluster ID\n  mini-ai get RESOURCE [NAME] --cluster ID [-n NAMESPACE | -A] [-l SELECTOR] [--field-selector SELECTOR] [--sort-by .FIELD.PATH] [-o table|wide|json|yaml] [-w]\n  mini-ai describe RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai events --cluster ID [-n NAMESPACE | -A] [--field-selector SELECTOR]\nmini-ai top nodes|pods --cluster ID [-n NAMESPACE | -A] [--containers]\n  mini-ai logs POD_NAME --cluster ID [-n NAMESPACE] [--container NAME | --all-containers] [--previous] [--timestamps] [--tail LINES] [-f]\n  mini-ai exec POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty] -- COMMAND [ARG...]\n  mini-ai attach POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty]\n  mini-ai port-forward TARGET LOCAL_PORT:REMOTE_PORT --cluster ID [-n NAMESPACE] [--address 127.0.0.1]\n  TARGET: pod/NAME, service/NAME, deployment/NAME, statefulset/NAME, daemonset/NAME, replicaset/NAME\n  mini-ai scale RESOURCE NAME --cluster ID --replicas COUNT [-n NAMESPACE]\n  mini-ai restart RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai trigger cronjobs NAME --cluster ID [-n NAMESPACE]\n  mini-ai cordon NODE --cluster ID\n  mini-ai uncordon NODE --cluster ID\n  mini-ai drain NODE --cluster ID [--force] [--delete-emptydir-data]\n  mini-ai apply --cluster ID --file manifest.yaml [-n NAMESPACE]\n  mini-ai edit RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai copy RESOURCE SOURCE_NAME NEW_NAME --cluster ID [-n NAMESPACE]\n  mini-ai delete RESOURCE NAME [NAME...] --cluster ID [-n NAMESPACE] [-y]\n  mini-ai submit --cluster ID (--file workload.yaml [--priority-class CLASS] | --name NAME --gpu-count COUNT [--priority -100..100]) [--request-id UUID]\n  mini-ai status --cluster ID --task UUID\n\nEnvironment: MINI_AI_API_URL, OIDC_ISSUER_URL, OIDC_CLI_CLIENT_ID, MINI_AI_ACCESS_TOKEN (optional)"
+        "mini-ai commands:\n  mini-ai login\n  mini-ai logout\n  mini-ai api-resources --cluster ID\n  mini-ai get RESOURCE [NAME] --cluster ID [-n NAMESPACE | -A] [-l SELECTOR] [--field-selector SELECTOR] [--sort-by .FIELD.PATH] [-o table|wide|json|yaml] [-w]\n  mini-ai describe RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai events --cluster ID [-n NAMESPACE | -A] [--field-selector SELECTOR]\nmini-ai top nodes|pods --cluster ID [-n NAMESPACE | -A] [--containers]\n  mini-ai logs POD_NAME --cluster ID [-n NAMESPACE] [--container NAME | --all-containers] [--previous] [--timestamps] [--tail LINES] [-f]\n  mini-ai exec POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty] -- COMMAND [ARG...]\n  mini-ai attach POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty]\n  mini-ai port-forward TARGET LOCAL_PORT:REMOTE_PORT --cluster ID [-n NAMESPACE] [--address 127.0.0.1]\n  TARGET: pod/NAME, service/NAME, deployment/NAME, statefulset/NAME, daemonset/NAME, replicaset/NAME\n  mini-ai scale RESOURCE NAME --cluster ID --replicas COUNT [-n NAMESPACE]\n  mini-ai restart RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai trigger cronjobs NAME --cluster ID [-n NAMESPACE]\n  mini-ai cordon NODE --cluster ID\n  mini-ai uncordon NODE --cluster ID\n  mini-ai drain NODE --cluster ID [--force] [--delete-emptydir-data]\n  mini-ai apply --cluster ID --file manifest.yaml [-n NAMESPACE]\n  mini-ai edit RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai copy RESOURCE SOURCE_NAME NEW_NAME --cluster ID [-n NAMESPACE]\n  mini-ai delete RESOURCE NAME [NAME...] --cluster ID [-n NAMESPACE] [-y]\n  mini-ai submit --cluster ID (--file workload.yaml [--priority-class CLASS] | --name NAME --gpu-count COUNT [--priority -100..100] [--resource-name RESOURCE] [--model MODEL] [--min-memory-mib MIB] [--node-selector key=value[,key=value...]]) [--request-id UUID]\n  mini-ai status --cluster ID --task UUID\n\nEnvironment: MINI_AI_API_URL, OIDC_ISSUER_URL, OIDC_CLI_CLIENT_ID, MINI_AI_ACCESS_TOKEN (optional)"
     );
     println!("  mini-ai xray RESOURCE NAME --cluster ID [-n NAMESPACE] [--depth 1..4]");
     println!("  mini-ai used-by RESOURCE NAME --cluster ID [-n NAMESPACE]");
@@ -2551,6 +2613,12 @@ pub struct Task {
     pub status: String,
     pub current_node: Option<String>,
     pub kind: Option<String>,
+    #[serde(default)]
+    pub resource_name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub min_memory_mib: Option<u32>,
 }
 
 fn print_task(task: &Task) {
@@ -2741,6 +2809,10 @@ struct SimulationSubmission<'a> {
     name: &'a str,
     gpu_count: u32,
     priority: i16,
+    resource_name: Option<String>,
+    model: Option<String>,
+    min_memory_mib: Option<u32>,
+    required_labels: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -3318,9 +3390,7 @@ impl ApiClient {
     async fn submit_simulated(
         &self,
         cluster: &str,
-        name: &str,
-        gpu_count: u32,
-        priority: i16,
+        submission: SimulationSubmission<'_>,
         request_id: Uuid,
     ) -> CliResult<Task> {
         let url = format!(
@@ -3333,11 +3403,7 @@ impl ApiClient {
             .post(url)
             .bearer_auth(&self.token)
             .header("Idempotency-Key", request_id.to_string())
-            .json(&SimulationSubmission {
-                name,
-                gpu_count,
-                priority,
-            })
+            .json(&submission)
             .send()
             .await?;
         let response = checked_json::<TaskResponse>(response).await?;
@@ -4605,6 +4671,7 @@ mod auth {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     use super::{
@@ -4639,6 +4706,7 @@ mod tests {
                 priority: 0,
                 name: None,
                 gpu_count: None,
+                ..
             } if cluster == "kind-console" && file.as_deref() == Some(Path::new("deployment.yaml"))
         ));
     }
@@ -4703,6 +4771,57 @@ mod tests {
                 "train",
                 "--file",
                 "job.yaml",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_simulated_accelerator_constraints() {
+        let command = parse_args([
+            "submit",
+            "--cluster",
+            "simulation",
+            "--name",
+            "train",
+            "--gpu-count",
+            "2",
+            "--resource-name",
+            "vendor.test/gpu",
+            "--model",
+            "A100",
+            "--min-memory-mib",
+            "40960",
+            "--node-selector",
+            "topology=west,zone=one",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Submit {
+                resource_name: Some(resource),
+                model: Some(model),
+                min_memory_mib: Some(40960),
+                required_labels,
+                ..
+            } if resource == "vendor.test/gpu"
+                && model == "A100"
+                && required_labels == BTreeMap::from([
+                    ("topology".to_owned(), "west".to_owned()),
+                    ("zone".to_owned(), "one".to_owned()),
+                ])
+        ));
+        assert!(
+            parse_args([
+                "submit",
+                "--cluster",
+                "simulation",
+                "--name",
+                "train",
+                "--gpu-count",
+                "1",
+                "--node-selector",
+                "zone=west,zone=east",
             ])
             .is_err()
         );

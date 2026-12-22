@@ -90,16 +90,16 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 **Goal:** model distinct accelerator types per node and place each task only on a single node satisfying all hard constraints.
 
-**Files:** `migrations/0012_simulated_accelerator_inventory.sql`; `crates/domain/src/cluster.rs`; `crates/domain/src/task.rs`; `crates/scheduler/src/placement.rs`; `crates/scheduler/src/queue.rs`; `crates/postgres/src/mutations.rs`; `crates/http/src/inventory.rs`; `web/src/components/NodeEditor.tsx`; `web/src/components/SubmitForm.tsx`; `crates/server/tests/acceptance.rs`; `crates/server/tests/scheduler_benchmark.rs`; `tests/chaos/README.md`; focused tests.
+**Files:** `migrations/0012_typed_simulated_accelerators.sql`; `crates/domain/src/cluster.rs`; `crates/domain/src/task.rs`; `crates/scheduler/src/placement.rs`; `crates/scheduler/src/queue.rs`; `crates/postgres/src/mutations.rs`; `crates/http/src/inventory.rs`; `web/src/components/NodeEditor.tsx`; `web/src/components/SubmitForm.tsx`; `crates/server/tests/acceptance.rs`; `crates/server/tests/scheduler_benchmark.rs`; `tests/chaos/README.md`; focused tests.
 
 **Contract:** simulated node YAML `mini-ai-platform/v1 SimulatedNode` gains `spec.labels` and `spec.accelerators[]` entries with `resource_name`, `model`, `count`, and optional `memory_mib`. A task may request one resource name/model, minimum memory per GPU, and required node labels. A task's requested GPUs must all have the same requested resource/model and fit on one eligible node. Resource/model/label facts are persisted, not process-local. Real K8s model constraints use explicit node labels/required affinity or vendor extended resources supported by that cluster; the platform does not assume a universal GPU-memory resource key. Existing simple `gpuCapacity` YAML remains accepted as a compatibility alias for the configured default resource.
 
-- [ ] Add failing YAML/domain/scheduler tests: `simulated_node_yaml_parses_multiple_gpu_models`, `task_requires_one_model_on_one_node`, `hard_node_labels_exclude_nonmatching_nodes`, `minimum_memory_filters_nodes`, and `legacy_gpu_capacity_maps_to_default_resource`.
-- [ ] Add SQL constraints and indexes for per-node accelerator slots; migrate current simulated slots without changing task ownership or capacity.
-- [ ] Make Best Fit/First Fit/Worst Fit score only eligible resource pools and preserve slot-level transactional locking.
-- [ ] Add Web node editor and task form controls for resource/model/labels; add matching CLI flags; show discovered real-cluster accelerator resources separately from simulated inventory.
-- [ ] Extend seeded workload traces to homogeneous, heterogeneous, fragmented, and mixed-size arrivals. Report utilization, makespan, queue-wait p50/p95/max, starvation count, and write throughput for every placement/queue policy combination.
-- [ ] Run Rust acceptance/concurrency, Web component/e2e tests, manifest parser tests, and the isolated 10-node/64-client benchmark with fixed seeds; store raw result files and environment metadata.
+- [x] Add failing YAML/domain/scheduler tests: `simulated_node_yaml_parses_multiple_gpu_models`, `task_requires_one_model_on_one_node`, `hard_node_labels_exclude_nonmatching_nodes`, `minimum_memory_filters_nodes`, and `legacy_gpu_capacity_maps_to_default_resource`.
+- [x] Add SQL constraints and indexes for per-node accelerator slots; migrate current simulated slots without changing task ownership or capacity.
+- [x] Make Best Fit/First Fit/Worst Fit score only eligible resource pools and preserve slot-level transactional locking.
+- [x] Add Web node editor and task form controls for resource/model/labels; add matching CLI flags; show discovered real-cluster accelerator resources separately from simulated inventory.
+- [x] Extend seeded workload traces to homogeneous, heterogeneous, fragmented, and mixed-size arrivals. Report utilization, makespan, queue-wait p50/p95/max, starvation count, and write throughput for every placement/queue policy combination.
+- [x] Run Rust acceptance/concurrency, Web component/e2e tests, manifest parser tests, and the isolated 10-node/64-client benchmark with fixed seeds; store raw result files and environment metadata.
 - [ ] Commit and manually review M12 before M13 begins its dependent integration.
 
 ### Task 3: M13 — Durable Kubernetes intents and restart-safe reconciliation
