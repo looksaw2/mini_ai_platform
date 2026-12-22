@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>GPU 任务如何进入 Kubernetes | Mini AI Platform</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #14231b;
+      --muted: #627168;
+      --line: #dce4dd;
+      --paper: #f4f6f3;
+      --white: #fff;
+      --forest: #173b28;
+      --green: #b7f35a;
+      --blue: #dcecff;
+      --blue-ink: #1c4d83;
+      --amber: #fff2d6;
+      --amber-ink: #704b08;
+      --rose: #ffebe7;
+      --rose-ink: #873b30;
+      --shadow: 0 18px 48px rgb(18 42 27 / 8%);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-synthesis: none;
+      text-rendering: optimizeLegibility;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; color: var(--ink); background: var(--paper); line-height: 1.7; }
+    a { color: #23623c; text-underline-offset: .18em; }
+    a:hover { color: #102c1c; }
+    code, pre, kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    code { font-size: .92em; }
+    .topbar { position: sticky; z-index: 5; top: 0; display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 12px max(24px, calc((100vw - 1240px) / 2)); border-bottom: 1px solid rgb(220 228 221 / 88%); background: rgb(255 255 255 / 92%); backdrop-filter: blur(18px); }
+    .brand { display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 750; text-decoration: none; white-space: nowrap; }
+    .brand img { width: 38px; height: 38px; object-fit: contain; }
+    .nav { display: flex; align-items: center; gap: 18px; overflow-x: auto; white-space: nowrap; font-size: 13px; }
+    .nav a { color: var(--muted); font-weight: 650; text-decoration: none; }
+    main { width: min(1160px, calc(100% - 36px)); margin: 28px auto 84px; }
+    .hero { overflow: hidden; position: relative; padding: clamp(28px, 5vw, 58px); border-radius: 30px; color: white; background: radial-gradient(ellipse at 82% 20%, rgb(183 243 90 / 20%), transparent 30%), linear-gradient(130deg, #0c2115, #163d28 60%, #102719); box-shadow: var(--shadow); }
+    .hero::after { position: absolute; right: -70px; bottom: -160px; width: 460px; height: 460px; border: 1px solid rgb(183 243 90 / 20%); border-radius: 50%; box-shadow: 0 0 0 28px rgb(183 243 90 / 4%), 0 0 0 72px rgb(183 243 90 / 3%); content: ""; pointer-events: none; }
+    .eyebrow { margin: 0 0 10px; color: var(--green); font-size: 12px; font-weight: 800; letter-spacing: .16em; text-transform: uppercase; }
+    h1 { position: relative; z-index: 1; max-width: 760px; margin: 0; font-size: clamp(34px, 5vw, 58px); letter-spacing: -.04em; line-height: 1.12; }
+    .hero-copy { position: relative; z-index: 1; max-width: 760px; margin: 19px 0 0; color: #d7e7db; font-size: clamp(16px, 2vw, 19px); }
+    .badges { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 9px; margin-top: 24px; }
+    .badge { padding: 6px 11px; border: 1px solid rgb(224 245 229 / 22%); border-radius: 999px; color: #e9f5ec; background: rgb(255 255 255 / 8%); font-size: 12px; font-weight: 700; }
+    .section { scroll-margin-top: 82px; margin-top: 30px; padding: clamp(22px, 4vw, 38px); border: 1px solid var(--line); border-radius: 24px; background: var(--white); box-shadow: 0 8px 26px rgb(18 42 27 / 4%); }
+    .section-head { display: flex; align-items: flex-start; gap: 15px; margin-bottom: 23px; }
+    .number { flex: 0 0 auto; display: grid; width: 42px; height: 42px; place-items: center; border-radius: 13px; color: var(--forest); background: #e7f6d9; font-size: 13px; font-weight: 850; }
+    h2 { margin: 0; font-size: clamp(23px, 3vw, 31px); letter-spacing: -.025em; line-height: 1.28; }
+    h3 { margin: 0 0 8px; font-size: 17px; line-height: 1.35; }
+    p { margin: 9px 0; }
+    .lede { max-width: 900px; margin: 0; color: var(--muted); }
+    .small { color: var(--muted); font-size: 13px; }
+    .diagram-wrap { margin-top: 24px; padding: 18px; border: 1px solid #d9e4dc; border-radius: 20px; background: linear-gradient(145deg, #f9fcf8, #f0f5ef); }
+    .diagram-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 15px; font-size: 13px; font-weight: 800; }
+    .diagram-title span:last-child { color: var(--muted); font-size: 11px; font-weight: 650; }
+    .flow { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+    .flow-card { position: relative; min-height: 142px; padding: 14px 12px; border: 1px solid var(--line); border-radius: 15px; background: white; }
+    .flow-card:not(:last-child)::after { position: absolute; z-index: 1; top: 47%; right: -12px; width: 15px; height: 15px; border-top: 2px solid #7d9a83; border-right: 2px solid #7d9a83; content: ""; transform: rotate(45deg); }
+    .flow-icon { display: grid; width: 30px; height: 30px; place-items: center; margin-bottom: 11px; border-radius: 9px; color: var(--forest); background: #edf6e8; font-size: 15px; font-weight: 850; }
+    .flow-card strong { display: block; margin-bottom: 4px; font-size: 13px; }
+    .flow-card span { display: block; color: var(--muted); font-size: 11px; line-height: 1.5; }
+    .flow-card.highlight { border-color: #a6d875; background: #f7fdeb; }
+    .db-note { display: flex; align-items: flex-start; gap: 10px; margin-top: 12px; padding: 12px 14px; border-radius: 12px; color: #3e5847; background: #eaf3eb; font-size: 13px; }
+    .db-note strong { white-space: nowrap; }
+    .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .card { padding: 20px; border: 1px solid var(--line); border-radius: 17px; background: #fff; }
+    .card p { color: var(--muted); }
+    .tag { display: inline-flex; padding: 3px 8px; border-radius: 7px; color: #284d37; background: #e8f4e6; font-size: 11px; font-weight: 800; }
+    .tag.blue { color: var(--blue-ink); background: var(--blue); }
+    .tag.amber { color: var(--amber-ink); background: var(--amber); }
+    .tag.red { color: var(--rose-ink); background: var(--rose); }
+    .step-list { display: grid; gap: 10px; margin: 18px 0 0; padding: 0; list-style: none; counter-reset: item; }
+    .step-list li { position: relative; min-height: 45px; padding: 10px 12px 10px 52px; border: 1px solid var(--line); border-radius: 12px; background: #fcfdfb; counter-increment: item; }
+    .step-list li::before { position: absolute; top: 9px; left: 12px; display: grid; width: 27px; height: 27px; place-items: center; border-radius: 9px; color: #244831; background: #e6f3df; font-size: 12px; font-weight: 850; content: counter(item); }
+    .callout { margin: 18px 0; padding: 15px 17px; border-left: 4px solid #74ad3b; border-radius: 0 13px 13px 0; color: #324a39; background: #f1f8e9; }
+    .callout.warn { border-color: #d2a02c; color: var(--amber-ink); background: #fff8e9; }
+    .callout.info { border-color: #5c93d3; color: #294b70; background: #eff6ff; }
+    figure { margin: 18px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 17px; background: #fbfcfa; }
+    figure img { display: block; width: 100%; max-height: 700px; object-fit: contain; border-radius: 11px; background: #f1f3f0; }
+    figcaption { margin: 9px 4px 2px; color: var(--muted); font-size: 12px; }
+    .screen-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 15px; align-items: start; margin-top: 18px; }
+    .screen-grid figure { margin: 0; }
+    .screen-grid .tall img { max-height: 560px; }
+    .codebox { overflow: hidden; margin: 18px 0; border: 1px solid #cfd9d1; border-radius: 16px; background: #101b14; box-shadow: 0 12px 26px rgb(16 27 20 / 10%); }
+    .codehead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 14px; border-bottom: 1px solid #304237; color: #b9cabe; background: #19271d; font-size: 12px; }
+    .codehead span:last-child { color: #b7f35a; font-weight: 750; }
+    pre { overflow: auto; margin: 0; padding: 18px; color: #ecf4ed; font-size: 13px; line-height: 1.65; tab-size: 2; }
+    .yaml-key { color: #9ad4ff; }
+    .yaml-value { color: #d5f79a; }
+    .yaml-comment { color: #82958a; }
+    .inline-code { padding: 2px 6px; border-radius: 6px; color: #224d32; background: #e9f2e8; }
+    .tiny-flow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 11px; margin-top: 17px; }
+    .tiny-flow article { position: relative; padding: 15px; border: 1px solid var(--line); border-radius: 14px; background: #fbfcfa; }
+    .tiny-flow article:not(:last-child)::after { position: absolute; top: 42%; right: -11px; z-index: 1; color: #5e8b64; font-size: 19px; font-weight: 800; content: "→"; }
+    .tiny-flow .step { display: block; color: #63846a; font-size: 10px; font-weight: 850; letter-spacing: .1em; }
+    .tiny-flow strong { display: block; margin: 3px 0; font-size: 13px; }
+    .tiny-flow p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+    table { width: 100%; margin: 16px 0; border-collapse: separate; border-spacing: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 13px; font-size: 13px; }
+    th, td { padding: 11px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: #45584a; background: #f0f5ef; font-size: 12px; }
+    tr:last-child td { border-bottom: 0; }
+    .state-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+    .state-card { padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: #fbfcfa; }
+    .state-card b { display: block; margin-bottom: 5px; font-size: 12px; }
+    .state-card span { color: var(--muted); font-size: 11px; line-height: 1.5; }
+    .state-card.green { border-color: #b7dfac; background: #f3faef; }
+    .state-card.blue { border-color: #bed8f4; background: #f1f7ff; }
+    .state-card.amber { border-color: #ecd99c; background: #fffaf0; }
+    .state-card.gray { border-color: #d4d9d5; background: #f7f8f7; }
+    .source-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px; padding-left: 20px; }
+    .source-list li { padding: 3px 0; }
+    .footer { margin-top: 28px; padding: 20px; color: var(--muted); text-align: center; font-size: 12px; }
+    @media (max-width: 900px) {
+      .topbar { align-items: flex-start; flex-direction: column; gap: 8px; padding: 10px 18px; }
+      .nav { width: 100%; }
+      .flow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .flow-card:nth-child(3)::after { display: none; }
+      .three-col { grid-template-columns: 1fr; }
+      .state-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      main { width: min(100% - 22px, 1160px); margin-top: 12px; }
+      .hero { border-radius: 22px; }
+      .section { margin-top: 14px; padding: 19px 15px; border-radius: 18px; }
+      .flow { grid-template-columns: 1fr 1fr; }
+      .flow-card { min-height: 125px; }
+      .flow-card:not(:last-child)::after { display: none; }
+      .two-col, .screen-grid, .tiny-flow, .source-list { grid-template-columns: 1fr; }
+      .tiny-flow article::after { display: none; }
+      table { display: block; width: 100%; max-width: 100%; overflow-x: auto; font-size: 11px; }
+      th, td { padding: 8px 7px; }
+      .state-grid { grid-template-columns: 1fr 1fr; }
+    }
+    @media print {
+      .topbar { position: static; }
+      .nav { display: none; }
+      body { background: white; }
+      main { width: 100%; margin: 0; }
+      .hero, .section { box-shadow: none; break-inside: avoid; }
+      a { color: inherit; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#top"><img src="assets/laundry-bun-logo.png" alt="Laundry Bun 兔子吉祥物"><span>Mini AI Platform · 技术图解</span></a>
+    <nav class="nav" aria-label="页面目录">
+      <a href="#mapping">任务映射</a>
+      <a href="#gpu">GPU 资源</a>
+      <a href="#pending">Pending 排查</a>
+      <a href="#status">状态同步</a>
+      <a href="#roles">职责边界</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <p class="eyebrow">MINI AI COMPUTING PLATFORM / KUBERNETES</p>
+      <h1>从一条模拟任务，<br>走到一张真实 GPU</h1>
+      <p class="hero-copy">模拟器负责教学和本地验收；真实集群里，平台提交 Kubernetes 工作负载，Scheduler 选择节点，kubelet 与 GPU device plugin 把设备交给容器。</p>
+      <div class="badges">
+        <span class="badge">Job：一次性任务</span>
+        <span class="badge">Deployment：常驻服务</span>
+        <span class="badge">GPU：扩展资源</span>
+        <span class="badge">无需真实 GPU 即可阅读</span>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="overview-title">
+      <div class="section-head">
+        <span class="number">MAP</span>
+        <div>
+          <h2 id="overview-title">先看整体：请求怎样变成运行中的容器</h2>
+          <p class="lede">表单或 YAML 都由平台 API 受理。真实集群的执行对象是 Job/Deployment 及其 Pod；模拟队列不会参与真实集群的节点选点。</p>
+        </div>
+      </div>
+      <div class="diagram-wrap" role="img" aria-label="用户提交经过平台 API 和数据库，再创建 Kubernetes 工作负载，控制器创建 Pod，Scheduler 绑定 GPU 节点，kubelet 和 device plugin 提供设备">
+        <div class="diagram-title"><span>真实集群提交路径</span><span>平台记录任务身份 · Kubernetes 管理执行</span></div>
+        <div class="flow">
+          <div class="flow-card"><span class="flow-icon">01</span><strong>用户 / Web</strong><span>名称、GPU 数<br>或 Job / Deployment YAML</span></div>
+          <div class="flow-card"><span class="flow-icon">02</span><strong>平台 API</strong><span>校验清单和权限<br>生成稳定任务 ID</span></div>
+          <div class="flow-card"><span class="flow-icon">03</span><strong>PostgreSQL</strong><span>保存 owner、任务 ID、<br>资源类型和 Kubernetes UID</span></div>
+          <div class="flow-card highlight"><span class="flow-icon">04</span><strong>Kubernetes API</strong><span>接收 Job 或 Deployment<br>对象写入请求</span></div>
+          <div class="flow-card"><span class="flow-icon">05</span><strong>控制器 + Scheduler</strong><span>控制器创建 Pod；<br>Scheduler 为每个 Pod 选点</span></div>
+          <div class="flow-card"><span class="flow-icon">06</span><strong>Node + GPU</strong><span>kubelet 与 device plugin<br>准备容器和设备</span></div>
+        </div>
+        <div class="db-note"><strong>平台数据库记账：</strong><span>用任务 UUID 标签关联 Kubernetes 对象；UID 用来识别是否还是同一个对象。数据库不会锁住真实 GPU，也不会替 Kubernetes Scheduler 再选一次节点。</span></div>
+      </div>
+    </section>
+
+    <section class="section" id="mapping">
+      <div class="section-head">
+        <span class="number">01</span>
+        <div>
+          <h2>如何把模拟任务转换为 Pod 或 Job？</h2>
+          <p class="lede">一次训练/推理通常用一个 Job 表示；持续提供服务用 Deployment 表示。控制器根据工作负载模板创建 Pod，平台不需要直接创建单独 Pod。</p>
+        </div>
+      </div>
+      <div class="two-col">
+        <article class="card">
+          <span class="tag">batch/v1 · Job</span>
+          <h3 style="margin-top:12px">跑完就结束</h3>
+          <p>适合一次性训练、批处理或离线推理。一个非并行 Job 默认创建一个 Pod；Pod 成功结束后，Job 到达目标完成数并设置 <code>Complete=True</code>。</p>
+          <p class="small"><b>平台表单：</b>生成一个单 Pod Job；表单申请的 GPU 数写在该 Pod 容器资源中。</p>
+        </article>
+        <article class="card">
+          <span class="tag blue">apps/v1 · Deployment</span>
+          <h3 style="margin-top:12px">持续运行并维护副本</h3>
+          <p>适合在线推理服务。Deployment controller 通过 ReplicaSet 维护期望副本；滚动升级、重建或扩缩容都可能替换 Pod。</p>
+          <p class="small"><b>平台展示：</b>以 <code>availableReplicas</code> 对照期望副本数。每个副本是独立 Pod，Kubernetes 默认逐个选点。</p>
+        </article>
+      </div>
+      <div class="callout info"><b>一个模拟任务要一台节点上的 N 张卡：</b>把 N 写进同一个 Pod 模板的容器资源请求，并让 Job 的 <code>parallelism: 1</code>。如果 Job 并行多个 Pod 或 Deployment 有多个 replicas，Kubernetes 默认可以把这些 Pod 分别放到不同节点；平台把副本 GPU 数合计展示，并不等于 Kubernetes 提供了 gang scheduling。</div>
+      <p>当前项目在真实集群模式下接受一个 <code>batch/v1 Job</code> 或 <code>apps/v1 Deployment</code> 清单。平台校验后写入配置的 namespace，覆盖稳定资源名和管理标签，并保存 Kubernetes 返回的 UID。若请求回包丢失，幂等重试可按稳定名称与任务标签读回对象。</p>
+      <div class="screen-grid">
+        <figure class="tall">
+          <img src="assets/walkthrough-zh/14-yaml-upload-job.png" alt="Web 控制台的 YAML 标签和已上传 GPU Job 清单">
+          <figcaption>Web 界面已经载入仓库的 Job YAML。这里截取的是模拟集群界面。</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/walkthrough-zh/15-job-yaml-simulated.png" alt="Job YAML 在模拟集群里被解析为模拟任务">
+          <figcaption>模拟提交的真实页面结果：任务列表显示任务名、GPU 数和 node-b。它没有创建 Kubernetes Job/Pod。</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="gpu">
+      <div class="section-head">
+        <span class="number">02</span>
+        <div>
+          <h2>GPU 资源怎样声明、选点和分配？</h2>
+          <p class="lede">管理员先让节点具备驱动、容器运行时和 GPU device plugin。插件向节点报告扩展资源，例如 <code>nvidia.com/gpu</code>；用户在容器资源限制中申请整数张卡。</p>
+        </div>
+      </div>
+      <div class="codebox">
+        <div class="codehead"><span>examples/kubernetes/gpu-job.yaml · 2 GPU Job</span><span>可保存为 .yaml 后上传</span></div>
+        <pre><code>apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpu-training-example
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: workload
+          image: nvidia/cuda:12.4.1-base-ubuntu22.04
+          command: ["nvidia-smi", "-L"]
+          resources:
+            requests:
+              nvidia.com/gpu: 2
+            limits:
+              nvidia.com/gpu: 2</code></pre>
+      </div>
+      <div class="three-col">
+        <article class="card"><span class="tag">A · 申请</span><h3 style="margin-top:10px">同一个容器声明 2</h3><p>GPU 是扩展资源，不写成 CPU 的小数。可只写 <code>limits</code>；如同时写 <code>requests</code>，两者必须相等。</p></article>
+        <article class="card"><span class="tag blue">B · 选点</span><h3 style="margin-top:10px">Scheduler 看每个节点</h3><p>Scheduler 比对 Pod 资源请求和每个候选节点的 Allocatable/现有 Pod 请求，再绑定一个可容纳完整 Pod 的节点。</p></article>
+        <article class="card"><span class="tag amber">C · 交付设备</span><h3 style="margin-top:10px">kubelet 调用插件</h3><p>节点 kubelet 根据设备插件的注册与分配接口，把具体设备交给容器。平台任务表里的 GPU 数不是设备分配结果。</p></article>
+      </div>
+      <div class="callout warn"><b>不能跨节点凑卡：</b>node-a 剩 1 卡、node-b 剩 1 卡时，合计虽有 2 卡，但单个请求 2 张 GPU 的 Pod 仍没有任何节点可放。除非另行部署 gang/拓扑调度机制，Kubernetes 不会把一个 Pod 拆到两台机器。</div>
+      <p class="small">GPU 扩展资源必须由目标集群实际提供。清单里写了 <code>nvidia.com/gpu: 2</code>，并不代表节点真的有两张可分配卡；以 Node 的 <code>status.allocatable</code> 和运行中的 Pod 请求为准。</p>
+    </section>
+
+    <section class="section" id="pending">
+      <div class="section-head">
+        <span class="number">03</span>
+        <div>
+          <h2>Pod 一直 Pending，先分清卡在哪一段</h2>
+          <p class="lede"><code>Pending</code> 不一定只表示“没有节点”。它涵盖 Pod 已被 API 接收但容器尚未准备好的阶段，其中既可能在等调度，也可能已经选中节点但镜像/卷仍未就绪。</p>
+        </div>
+      </div>
+      <ol class="step-list">
+        <li>先找到 Pod，确认 namespace、节点名、PodScheduled condition 和容器等待原因。</li>
+        <li>查看 Pod 事件。<code>FailedScheduling</code> 通常会直接说明无节点满足 GPU、CPU、内存、污点或选择器条件。</li>
+        <li>核对 GPU 节点 Allocatable、在用请求、device plugin、schedulerName，以及 Pod 的 nodeSelector/affinity/tolerations。</li>
+        <li>如果 Pod 已绑定节点但仍 Pending，继续检查镜像拉取、PVC/挂载、容器运行时与 kubelet/device plugin 事件。</li>
+      </ol>
+      <div class="codebox">
+        <div class="codehead"><span>逐层观察</span><span>只读排查命令</span></div>
+        <pre><code># 列出 Pod 和节点落点
+kubectl -n training get pods -o wide
+
+# 看 Pod 条件、容器 waiting reason 和 Events
+kubectl -n training describe pod &lt;pod-name&gt;
+
+# 读取最近的命名空间事件
+kubectl -n training get events --sort-by=.lastTimestamp
+
+# 在候选 GPU 节点查看 Capacity / Allocatable / 已分配资源
+kubectl describe node &lt;gpu-node&gt;
+
+# 查看集群中 GPU device plugin DaemonSet
+kubectl get daemonsets -A</code></pre>
+      </div>
+      <table>
+        <thead><tr><th>看到的证据</th><th>先查什么</th><th>常见下一步</th></tr></thead>
+        <tbody>
+          <tr><td><code>spec.nodeName</code> 为空，<code>PodScheduled=False</code>；事件有 <code>Insufficient nvidia.com/gpu</code></td><td>候选节点的 GPU Allocatable、已请求数、Pod 的 GPU limit</td><td>释放占用、增加 GPU 节点、修正 GPU resource 名称，确认 plugin 已注册</td></tr>
+          <tr><td><code>FailedScheduling</code> 提到 taint、selector 或 affinity</td><td>Pod 的 <code>nodeSelector</code>/<code>affinity</code> 与节点 labels；污点和 tolerations</td><td>修正约束；不要用 nodeName 绕开 Scheduler 做容量校验</td></tr>
+          <tr><td>配置了 <code>schedulerName</code>，但没有对应 scheduler 绑定 Pod</td><td><code>spec.schedulerName</code> 是否拼对；对应 scheduler 是否运行</td><td>改为集群存在的 scheduler 或 <code>default-scheduler</code></td></tr>
+          <tr><td>已填写节点名，但容器是 <code>ImagePullBackOff</code> / <code>FailedMount</code></td><td>镜像地址、拉取凭证、PVC/卷和 node 上的 kubelet Events</td><td>修复镜像或存储；这是 Pod 启动问题，不是 GPU 选点失败</td></tr>
+          <tr><td>Job/Deployment 对象没有如期创建 Pod</td><td><code>kubectl describe job</code> / <code>kubectl describe deployment</code> 的 controller condition 和 Events</td><td>检查 namespace ResourceQuota、RBAC、镜像策略和工作负载模板</td></tr>
+        </tbody>
+      </table>
+      <div class="callout"><b>两种 Pending 分支：</b>没有 nodeName 且 PodScheduled 为 False，优先查 Scheduler 的事件；已经有 nodeName 但 Pod phase 仍是 Pending，继续查 kubelet、镜像和卷状态。Pod 的 phase 是高层摘要，需结合 conditions、containerStatuses 和 Events。</div>
+    </section>
+
+    <section class="section" id="status">
+      <div class="section-head">
+        <span class="number">04</span>
+        <div>
+          <h2>平台怎样读到真实 Kubernetes 状态？</h2>
+          <p class="lede">平台持久化自己的 task UUID 与 Kubernetes 对象 UID；概览 API 再读对象状态，并把集群字段映射成平台任务状态。它不从模拟 GPU 槽位推算真实 GPU 使用量。</p>
+        </div>
+      </div>
+      <div class="tiny-flow">
+        <article><span class="step">PERSIST</span><strong>保存关联</strong><p>PostgreSQL 记 owner、task UUID、kind、manifest 和 Kubernetes UID。</p></article>
+        <article><span class="step">READ</span><strong>查询受管对象</strong><p>当前概览请求从 Kubernetes API 读取带平台管理标签的 Job 与 Deployment，并读取 Node Allocatable。</p></article>
+        <article><span class="step">MAP</span><strong>映射后返回 Web</strong><p>按 task UUID 标签关联，UID 必须匹配已保存记录；随后根据 Job/Deployment status 产生平台状态。</p></article>
+      </div>
+      <div class="state-grid">
+        <div class="state-card blue"><b>QUEUED</b><span>Job 没有 ready Pod，或 Deployment 可用副本还没达到期望数。</span></div>
+        <div class="state-card green"><b>RUNNING</b><span>Job 有 ready Pod，或 Deployment availableReplicas 达到 desired replicas。</span></div>
+        <div class="state-card"><b>COMPLETED / FAILED</b><span>Job 条件分别为 Complete=True / Failed=True。</span></div>
+        <div class="state-card gray"><b>CANCELED / UNKNOWN</b><span>取消请求记在平台；对象缺失或 UID 不一致时需要对账，不能猜测为成功完成。</span></div>
+      </div>
+      <div class="callout info"><b>当前刷新方式：</b>任务概览在 API 请求时查询 Kubernetes 对象；Web 可用 <code class="inline-code">WEB_REFRESH_INTERVAL_MS</code> 定时轮询，设为 0 时靠初次加载、手动刷新和操作后刷新。当前任务视图没有独立的持续 LIST/WATCH 对账器。Kubernetes 资源浏览页的 watch 功能是另一条资源查看路径。</div>
+      <p>取消会以保存的对象 UID 作为删除前置条件，请求 foreground deletion。API 接受删除后，Pod 进入 Terminating 到实际消失可能需要时间；要判断 GPU 是否真的释放，应继续看 Pod 是否退出和 Node/设备插件观察，而不能只看平台的取消按钮回包。</p>
+    </section>
+
+    <section class="section" id="roles">
+      <div class="section-head">
+        <span class="number">05</span>
+        <div>
+          <h2>模拟调度器和 Kubernetes Scheduler 各自负责什么？</h2>
+          <p class="lede">两个模式共用 Web/API 入口，但分配资源的权威来源不同。</p>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>环节</th><th>模拟集群</th><th>真实 Kubernetes 集群</th></tr></thead>
+        <tbody>
+          <tr><td>资源事实</td><td>PostgreSQL 里的节点、GPU 槽位与任务状态</td><td>Kubernetes Node/Pod 状态；GPU 扩展资源由节点插件报告</td></tr>
+          <tr><td>接收任务</td><td>平台 API 校验、入队并写事务</td><td>平台 API 校验清单、保存映射，再向 Kubernetes API 创建 Job/Deployment</td></tr>
+          <tr><td>排队与选点</td><td>平台算法（默认 Best Fit + backfill）在模拟库存上排队选 node</td><td>Kubernetes Scheduler 为 Pod 选择并绑定节点；平台不再做 GPU 选点</td></tr>
+          <tr><td>对象生命周期</td><td>人工完成/取消或模拟定时执行</td><td>Job/Deployment controller 维护 Pod；kubelet 启动容器</td></tr>
+          <tr><td>GPU 分配与释放</td><td>平台事务分配/释放模拟 GPU 槽位</td><td>Scheduler 做资源可放置判断；目标节点 kubelet 与 device plugin 分配设备并在 Pod 退出后回收</td></tr>
+          <tr><td>状态来源</td><td>平台数据库中的 QUEUED/RUNNING/终态</td><td>Kubernetes 对象 status + 平台保存的 UID/task 关联</td></tr>
+        </tbody>
+      </table>
+      <div class="callout warn"><b>关键边界：</b>真实集群里平台提交“请求”，不代表它先锁定 GPU 再告诉 Kubernetes 去执行。最终放置由 Kubernetes 调度链决定；平台读取真实状态并展示。模拟器的 4/2 卡验收只能证明平台自己的模拟调度逻辑。</div>
+    </section>
+
+    <section class="section" id="scope">
+      <div class="section-head">
+        <span class="number">REF</span>
+        <div>
+          <h2>仓库实现和进一步阅读</h2>
+          <p class="lede">以下链接对应本仓库实际实现和 Kubernetes 官方说明。</p>
+        </div>
+      </div>
+      <ul class="source-list">
+        <li><a href="../examples/kubernetes/gpu-job.yaml">仓库中的两卡 GPU Job YAML</a></li>
+        <li><a href="kubernetes.md">本项目 Kubernetes 接入设计</a></li>
+        <li><a href="../crates/application/src/jobs.rs">任务记录、状态视图和应用层用例</a></li>
+        <li><a href="../crates/kubernetes/src/lib.rs">Kubernetes API 客户端、清单解析和状态映射</a></li>
+        <li><a href="https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/">Kubernetes：Schedule GPUs</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/controllers/job/">Kubernetes：Jobs</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/controllers/deployment/">Kubernetes：Deployments</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/">Kubernetes：Pod Lifecycle</a></li>
+        <li><a href="https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/">Kubernetes：Debug Pods</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#requests-and-limits">Kubernetes：资源请求、限制和 Pending 排查</a></li>
+      </ul>
+      <p class="small">本页包含 Web 实测截图，但截图示例运行在模拟集群；没有向真实云上 Kubernetes 集群提交工作负载，也没有真实 GPU 设备验收。</p>
+    </section>
+    <footer class="footer">Mini AI Computing Platform · 可离线打开 · 简体中文</footer>
+  </main>
+</body>
+</html>

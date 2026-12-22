@@ -166,6 +166,7 @@ npm --prefix web run build
 
 - [Docker Compose 使用说明](deployment/docker/README.md)
 - [逐步操作与验收截图指南（中文）](docs/user-guide-zh.md)
+- [Kubernetes 图文说明（中文 HTML）](docs/kubernetes-guide-zh.html) · [页面预览截图](docs/assets/kubernetes-guide-zh-preview.png)
 - [Kubernetes 部署说明](deployment/kubernetes/README.md)
 - [GPU 调度策略](docs/scheduling-policies.md)
 - [并发策略与基准](docs/scheduler-concurrency.md)
@@ -323,6 +324,7 @@ npm --prefix web run build
 More details:
 
 - [Docker Compose guide](deployment/docker/README.md)
+- [Kubernetes visual guide (Chinese HTML)](docs/kubernetes-guide-zh.html) · [page preview](docs/assets/kubernetes-guide-zh-preview.png)
 - [Kubernetes deployment guide](deployment/kubernetes/README.md)
 - [GPU scheduling policies](docs/scheduling-policies.md)
 - [Concurrency strategies and benchmarks](docs/scheduler-concurrency.md)
