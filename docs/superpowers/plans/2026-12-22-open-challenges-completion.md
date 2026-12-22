@@ -84,7 +84,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Add priority to simulated submission/read DTOs, CLI submit flags, and Web form; preserve idempotency conflict semantics when priority differs for a reused key. For Kubernetes, add a discovered `PriorityClass` selector to Web/CLI and test that YAML `priorityClassName` survives render, submit, and readback.
 - [x] Implement effective-priority ordering and aged-backfill node reservation with checked integer/time arithmetic and deterministic tie-breaking; reject zero aging/maximum-wait settings at startup.
 - [x] Run focused scheduler, acceptance, concurrency, CLI, and Web tests; then rerun `cargo test --locked --workspace -- --test-threads=1`, `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `npm --prefix web run test -- --run`, and `npm --prefix web run build`.
-- [ ] Commit the M11 PR with queue-order examples and a starvation trace; do not merge before user approval.
+- [x] Commit and open the M11 PR with queue-order examples and a starvation trace; do not merge before user approval.
 
 ### Task 2: M12 — Heterogeneous GPU inventory, constraints, and scheduler comparison
 
