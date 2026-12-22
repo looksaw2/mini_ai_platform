@@ -997,6 +997,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             } else {
                 None
             };
+            let columns = select_resource_columns(&definition.columns, namespace.as_deref());
             if sort_by.is_some() && name.is_some() {
                 return Err("--sort-by 只支持资源列表查询，不能与 NAME 同用。".into());
             }
@@ -1025,12 +1026,12 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
                     let item = items.first().ok_or_else(|| {
                         format!("{}/{} was not found.", definition.resource, name)
                     })?;
-                    print_resource_with_columns(item, &output, &definition.columns)?;
+                    print_resource_with_columns(item, &output, &columns)?;
                 } else {
                     let item = client
                         .get_resource(&cluster, &definition, namespace.as_deref(), &name)
                         .await?;
-                    print_resource_with_columns(&item, &output, &definition.columns)?;
+                    print_resource_with_columns(&item, &output, &columns)?;
                 }
                 return Ok(());
             }
@@ -1054,7 +1055,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
                         field_selector.as_deref(),
                     )
                     .await?;
-                print_resources_with_columns(&snapshot.items, &output, &definition.columns)?;
+                print_resources_with_columns(&snapshot.items, &output, &columns)?;
                 let response = client
                     .watch_resources(
                         &cluster,
@@ -1069,7 +1070,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
                 let mut response = Some(response);
                 loop {
                     if let Some(current) = response.take() {
-                        cursor = watch_resource_stream(current, &output, &definition.columns)
+                        cursor = watch_resource_stream(current, &output, &columns)
                             .await?
                             .or(cursor);
                     }
@@ -1100,7 +1101,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
                 if let Some(path) = sort_by.as_deref() {
                     items = sort_resources(items, path)?;
                 }
-                print_resources_with_columns(&items, &output, &definition.columns)?;
+                print_resources_with_columns(&items, &output, &columns)?;
             }
             Ok(())
         }
@@ -2494,6 +2495,8 @@ struct ResourceColumnView {
     name: String,
     path: String,
     #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
     width: Option<u16>,
     #[serde(default)]
     align: Option<String>,
@@ -3429,6 +3432,26 @@ fn print_api_resources(resources: &[ApiResourceView]) {
 
 fn print_resources(items: &[serde_json::Value], output: &str) -> CliResult<()> {
     print_resources_with_columns(items, output, &[])
+}
+
+fn select_resource_columns(
+    columns: &[ResourceColumnView],
+    namespace: Option<&str>,
+) -> Vec<ResourceColumnView> {
+    let scoped = namespace.map(|namespace| {
+        columns
+            .iter()
+            .filter(|column| column.namespace.as_deref() == Some(namespace))
+            .collect::<Vec<_>>()
+    });
+    if let Some(scoped) = scoped.filter(|columns| !columns.is_empty()) {
+        return scoped.into_iter().cloned().collect();
+    }
+    columns
+        .iter()
+        .filter(|column| column.namespace.is_none())
+        .cloned()
+        .collect()
 }
 
 fn print_resources_with_columns(
@@ -4445,6 +4468,7 @@ mod tests {
             ResourceColumnView {
                 name: "NAME".into(),
                 path: ".metadata.name".into(),
+                namespace: None,
                 width: None,
                 align: None,
                 hidden: false,
@@ -4452,6 +4476,7 @@ mod tests {
             ResourceColumnView {
                 name: "NODE".into(),
                 path: ".spec.nodeName".into(),
+                namespace: None,
                 width: None,
                 align: None,
                 hidden: false,
@@ -4459,6 +4484,7 @@ mod tests {
             ResourceColumnView {
                 name: "IMAGE".into(),
                 path: ".spec.containers[0].image".into(),
+                namespace: None,
                 width: None,
                 align: None,
                 hidden: false,
@@ -4486,6 +4512,40 @@ mod tests {
         assert_eq!(output, "   GPU\n     2\n");
         assert!(!output.contains("TOKEN"));
         assert!(!output.contains("must-not-display"));
+    }
+
+    #[test]
+    fn selects_namespace_custom_columns_with_global_fallback() {
+        let columns: Vec<ResourceColumnView> = serde_json::from_value(serde_json::json!([
+            {"name": "NAME", "path": ".metadata.name"},
+            {"name": "OWNER", "path": ".metadata.labels.owner", "namespace": "training"},
+            {"name": "GPU", "path": ".metadata.labels.gpu", "namespace": "training"}
+        ]))
+        .unwrap();
+        let training = super::select_resource_columns(&columns, Some("training"));
+        assert_eq!(
+            training
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["OWNER", "GPU"]
+        );
+        let other = super::select_resource_columns(&columns, Some("inference"));
+        assert_eq!(
+            other
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["NAME"]
+        );
+        let all_namespaces = super::select_resource_columns(&columns, None);
+        assert_eq!(
+            all_namespaces
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["NAME"]
+        );
     }
 
     #[test]

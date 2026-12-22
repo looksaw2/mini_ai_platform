@@ -218,6 +218,28 @@ describe("KubernetesConsole", () => {
     expect(within(table).queryByRole("columnheader", { name: /OWNER/ })).toBeNull();
   });
 
+  it("uses namespace-specific custom columns for the selected namespace", async () => {
+    const configuredResources = resources.map((resource) => resource.kind === "ConfigMap"
+      ? {
+        ...resource,
+        columns: [
+          { name: "NAME", path: "metadata.name" },
+          { name: "OWNER", path: "data.owner", namespace: "training" },
+        ],
+      }
+      : resource) as unknown as ApiResource[];
+    vi.mocked(readKubeResources).mockResolvedValue(configuredResources);
+    render(<KubernetesConsole cluster="prod" defaultNamespace="training" />);
+    await screen.findByRole("row", { name: /trainer-7/ });
+    fireEvent.change(screen.getByRole("combobox", { name: "Kubernetes 资源" }), { target: { value: "core/v1/configmaps" } });
+    const table = await screen.findByRole("region", { name: "Kubernetes 资源表格" });
+    expect(within(table).getByRole("columnheader", { name: "OWNER" })).toBeTruthy();
+    expect(within(table).queryByRole("columnheader", { name: "NAME" })).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "命名空间" }), { target: { value: "default" } });
+    expect(await within(table).findByRole("columnheader", { name: "NAME" })).toBeTruthy();
+    expect(within(table).queryByRole("columnheader", { name: "OWNER" })).toBeNull();
+  });
+
   it("sorts the loaded resource table by a column in both directions", async () => {
     vi.mocked(readKubeResourceList).mockImplementation(async (_cluster, resource) => ({
       items: resource.resource === "namespaces" ? [{ metadata: { name: "training" } }]

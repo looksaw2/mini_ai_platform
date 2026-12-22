@@ -87,13 +87,13 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 
 ### K9s Custom Views 自定义列
 
-每个集群可在 `KUBE_CLUSTERS_JSON.<cluster>.resource_columns` 按 GVR 配置 `{name,path,width,align,hidden}` 列定义。平台 discovery 将定义同时返回给 Web 和 CLI；width 限制 1–128，align 支持 `left`、`center`、`right`，hidden 列不会渲染；缺少匹配定义时两端沿用默认列。字段路径支持对象字段和数字数组索引。namespace override 和运行时热加载仍未实现。
+每个集群可在 `KUBE_CLUSTERS_JSON.<cluster>.resource_columns` 按 GVR 配置 `{name,path,namespace,width,align,hidden}` 列定义。平台 discovery 将定义同时返回给 Web 和 CLI；选中 namespace 的专属列组优先于全局列组，未匹配时使用全局列组；没有全局列组时沿用默认列。width 限制 1–128，align 支持 `left`、`center`、`right`，hidden 列不会渲染；字段路径支持对象字段和数字数组索引。运行时热加载仍未实现。
 
 | 检查 | 实际结果 |
 |---|---|
-| `cargo test -p platform-kubernetes -p platform-http -p mini_ai_cli --lib` | 81 项通过，含 GVR/JSON 路径与列属性配置校验、重复列名拒绝、CLI 数组索引和格式渲染。 |
-| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 77 项 Web 单测通过，类型检查和生产构建通过。 |
-| kind `E2E_GREP='Kubernetes resource browser discovers' bash tests/ci/console-e2e.sh` | 1 项 Web e2e 和完整 CLI acceptance 通过；两端读取相同 `v1/configmaps` 列配置，浏览器核对 `OWNER` 宽度 `24ch`、右对齐且隐藏列不存在；CLI 显示 `NAME / OWNER` 和实际 `edited-by-cli` 值，省略 HIDDEN。临时 kind 集群和 schema 已清理。 |
+| `cargo test -p platform-kubernetes -p platform-http -p mini_ai_cli --lib` | 当前相关测试 84 项通过，含 namespace 列组优先级、全局 fallback、GVR/JSON 路径与列属性配置校验、重复列名拒绝、CLI 数组索引和格式渲染。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 78 项 Web 单测通过，类型检查和生产构建通过。 |
+| kind `E2E_GREP='Kubernetes resource browser discovers' bash tests/ci/console-e2e.sh` | 1 项 Web e2e 和完整 CLI acceptance 通过；两端读取相同 `v1/configmaps` 列配置，在 `console-jobs` 选择 namespace 专属列组，浏览器核对 `OWNER` 宽度 `24ch`、右对齐且隐藏列和全局列不存在；CLI 显示 `NAME / OWNER` 和实际 `edited-by-cli` 值，省略 HIDDEN/GLOBAL。临时 kind 集群和 schema 已清理。 |
 
 自定义列属性单测验证宽度与右对齐、隐藏列不出现在浏览器表格或 CLI 输出、JSON discovery 保留列属性；kind e2e 使用同一列配置核对 OWNER 样式以及隐藏列不存在。
 
@@ -109,4 +109,4 @@ Web 与 CLI 通过同一无状态 API 查询被资源引用的 Pod。支持 Secr
 | Web `npx tsc --noEmit`、`npm run build` | 类型检查和生产构建通过。 |
 | 隔离 kind `E2E_GREP='Kubernetes resource browser discovers'` | Web 1/1 通过；CLI acceptance 全套通过，实际创建挂载 ConfigMap 的 Pod 后，CLI `used-by` 返回该 Pod，浏览器也核对同一关联。临时集群和 schema 已清理。 |
 
-随后执行 `cargo test --workspace` 全套回归：174 项通过、1 项手工吞吐基准忽略；Web 77 项通过。kind 验收使用 `/tmp/mini-ai-e2e-tools/kubectl` v1.37.0，下载文件通过官方 SHA-256 校验；没有改动预先存在的 kind 集群或 PostgreSQL 容器。
+随后执行 `cargo test --workspace` 全套回归：177 项通过、1 项手工吞吐基准忽略；Web 78 项通过。kind 验收使用 `/tmp/mini-ai-e2e-tools/kubectl` v1.37.0，下载文件通过官方 SHA-256 校验；没有改动预先存在的 kind 集群或 PostgreSQL 容器。

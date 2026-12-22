@@ -1645,26 +1645,34 @@ fn valid_resource_columns(columns: &BTreeMap<String, Vec<ResourceColumn>>) -> bo
                 }
                 _ => false,
             };
-            if !valid_gvr
-                || definitions.is_empty()
-                || definitions.len() > 32
-                || definitions.iter().all(|column| column.hidden)
-            {
+            if !valid_gvr || definitions.is_empty() || definitions.len() > 32 {
                 return false;
             }
             let mut names = std::collections::BTreeSet::new();
+            let mut visible_by_namespace = BTreeMap::<Option<String>, bool>::new();
             definitions.iter().all(|column| {
-                !column.name.trim().is_empty()
+                let valid = !column.name.trim().is_empty()
                     && column.name.len() <= 64
                     && !column.name.chars().any(char::is_control)
-                    && names.insert(column.name.to_ascii_lowercase())
+                    && column.namespace.as_deref().is_none_or(valid_namespace)
+                    && names.insert((column.namespace.clone(), column.name.to_ascii_lowercase()))
                     && valid_resource_column_path(&column.path)
                     && column.width.is_none_or(|width| (1..=128).contains(&width))
                     && column
                         .align
                         .as_deref()
-                        .is_none_or(|align| matches!(align, "left" | "center" | "right"))
-            })
+                        .is_none_or(|align| matches!(align, "left" | "center" | "right"));
+                if valid && !column.hidden {
+                    visible_by_namespace.insert(column.namespace.clone(), true);
+                } else {
+                    visible_by_namespace
+                        .entry(column.namespace.clone())
+                        .or_insert(false);
+                }
+                valid
+            }) && visible_by_namespace
+                .values()
+                .all(|has_visible| *has_visible)
         })
 }
 
@@ -2734,6 +2742,7 @@ mod api_discovery_tests {
                     ResourceColumn {
                         name: "NODE".into(),
                         path: ".spec.nodeName".into(),
+                        namespace: None,
                         width: None,
                         align: None,
                         hidden: false,
@@ -2741,6 +2750,7 @@ mod api_discovery_tests {
                     ResourceColumn {
                         name: "IMAGE".into(),
                         path: ".spec.containers[0].image".into(),
+                        namespace: None,
                         width: None,
                         align: None,
                         hidden: false,
@@ -2752,6 +2762,7 @@ mod api_discovery_tests {
                 vec![ResourceColumn {
                     name: "READY".into(),
                     path: ".status.readyReplicas".into(),
+                    namespace: None,
                     width: None,
                     align: None,
                     hidden: false,
@@ -2765,6 +2776,7 @@ mod api_discovery_tests {
                 vec![ResourceColumn {
                     name: "NAME".into(),
                     path: ".metadata.name".into(),
+                    namespace: None,
                     width: None,
                     align: None,
                     hidden: false,
@@ -2775,6 +2787,7 @@ mod api_discovery_tests {
                 vec![ResourceColumn {
                     name: "BAD".into(),
                     path: ".metadata..name".into(),
+                    namespace: None,
                     width: None,
                     align: None,
                     hidden: false,
@@ -2786,6 +2799,7 @@ mod api_discovery_tests {
                     ResourceColumn {
                         name: "DUP".into(),
                         path: ".metadata.name".into(),
+                        namespace: None,
                         width: None,
                         align: None,
                         hidden: false,
@@ -2793,6 +2807,7 @@ mod api_discovery_tests {
                     ResourceColumn {
                         name: "dup".into(),
                         path: ".metadata.namespace".into(),
+                        namespace: None,
                         width: None,
                         align: None,
                         hidden: false,
@@ -2847,11 +2862,60 @@ mod api_discovery_tests {
     }
 
     #[test]
+    fn custom_columns_retain_namespace_overrides_through_resource_discovery() {
+        let configured = serde_json::json!({
+            "name": "OWNER",
+            "path": ".data.owner",
+            "namespace": "training"
+        });
+        let column: ResourceColumn = serde_json::from_value(configured.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(column).unwrap()["namespace"],
+            "training"
+        );
+    }
+
+    #[test]
+    fn validates_namespace_column_scopes_independently() {
+        let column = |name: &str, namespace: Option<&str>, hidden| ResourceColumn {
+            name: name.into(),
+            path: ".metadata.name".into(),
+            namespace: namespace.map(str::to_owned),
+            width: None,
+            align: None,
+            hidden,
+        };
+        assert!(valid_resource_columns(&BTreeMap::from([(
+            "v1/pods".into(),
+            vec![
+                column("NAME", None, false),
+                column("OWNER", Some("training"), false),
+                column("OWNER", Some("inference"), false),
+            ],
+        )])));
+        assert!(!valid_resource_columns(&BTreeMap::from([(
+            "v1/pods".into(),
+            vec![
+                column("OWNER", Some("training"), false),
+                column("owner", Some("training"), false),
+            ],
+        )])));
+        assert!(!valid_resource_columns(&BTreeMap::from([(
+            "v1/pods".into(),
+            vec![
+                column("NAME", None, false),
+                column("OWNER", Some("training"), true)
+            ],
+        )])));
+    }
+
+    #[test]
     fn custom_column_options_reject_invalid_width_alignment_and_all_hidden_views() {
         for column in [
             ResourceColumn {
                 name: "GPU".into(),
                 path: ".status.readyReplicas".into(),
+                namespace: None,
                 width: Some(0),
                 align: None,
                 hidden: false,
@@ -2859,6 +2923,7 @@ mod api_discovery_tests {
             ResourceColumn {
                 name: "GPU".into(),
                 path: ".status.readyReplicas".into(),
+                namespace: None,
                 width: Some(129),
                 align: Some("right".into()),
                 hidden: false,
@@ -2866,6 +2931,7 @@ mod api_discovery_tests {
             ResourceColumn {
                 name: "GPU".into(),
                 path: ".status.readyReplicas".into(),
+                namespace: None,
                 width: None,
                 align: Some("justify".into()),
                 hidden: false,
@@ -2873,6 +2939,7 @@ mod api_discovery_tests {
             ResourceColumn {
                 name: "GPU".into(),
                 path: ".status.readyReplicas".into(),
+                namespace: None,
                 width: None,
                 align: None,
                 hidden: true,

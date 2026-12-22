@@ -542,8 +542,14 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
     className="rounded text-left hover:text-ink focus-visible:outline-forest">
     {label}{sort?.path === path ? (sort.direction === "asc" ? " ↑" : " ↓") : ""}
   </button>;
-  const tableColumns: Array<{ title: string; path: string; width?: number; align?: "left" | "center" | "right" }> = active?.columns?.length
-    ? active.columns.filter((column) => !column.hidden).map((column) => ({
+  const namespaceColumns = active?.namespaced && namespace
+    ? active.columns?.filter((column) => column.namespace === namespace) ?? []
+    : [];
+  const configuredColumns = namespaceColumns.length > 0
+    ? namespaceColumns
+    : active?.columns?.filter((column) => column.namespace == null) ?? [];
+  const tableColumns: Array<{ title: string; path: string; width?: number; align?: "left" | "center" | "right" }> = configuredColumns.length
+    ? configuredColumns.filter((column) => !column.hidden).map((column) => ({
       title: column.name,
       path: column.path,
       width: column.width ?? undefined,

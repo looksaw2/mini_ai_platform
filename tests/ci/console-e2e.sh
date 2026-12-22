@@ -290,9 +290,10 @@ print(json.dumps({env["E2E_JOB_CLUSTER"]: {
     "job_command": ["/bin/sleep", "600"], "job_backoff_limit": int(env["E2E_JOB_BACKOFF_LIMIT"]),
     "resource_aliases": {"pp": "v1/pods", "dep": "apps/v1/deployments"},
     "resource_columns": {"v1/configmaps": [
-        {"name": "NAME", "path": ".metadata.name", "width": 30, "align": "left"},
-        {"name": "OWNER", "path": ".data.owner", "width": 24, "align": "right"},
-        {"name": "HIDDEN", "path": ".metadata.uid", "hidden": True}
+        {"name": "GLOBAL", "path": ".metadata.namespace"},
+        {"name": "NAME", "path": ".metadata.name", "namespace": env["E2E_JOB_NAMESPACE"], "width": 30, "align": "left"},
+        {"name": "OWNER", "path": ".data.owner", "namespace": env["E2E_JOB_NAMESPACE"], "width": 24, "align": "right"},
+        {"name": "HIDDEN", "path": ".metadata.uid", "namespace": env["E2E_JOB_NAMESPACE"], "hidden": True}
     ]},
     "node_locations": {
         f"{env['E2E_KIND_NAME']}-worker": {"label": "Seattle", "region": "us-west", "latitude": 47.61, "longitude": -122.33},
@@ -415,7 +416,11 @@ if grep -q 'HIDDEN' <<<"$custom_columns"; then
   printf 'CLI rendered a configured hidden column.\n' >&2
   exit 1
 fi
-printf 'CLI sorted filtered ConfigMaps and rendered configured NAME/OWNER columns.\n'
+if grep -q 'GLOBAL' <<<"$custom_columns"; then
+  printf 'CLI did not select the namespace-specific custom view.\n' >&2
+  exit 1
+fi
+printf 'CLI sorted filtered ConfigMaps and rendered namespace-specific NAME/OWNER columns.\n'
 grep -Fq "Name:       $resource_name" <<<"$description"
 grep -q '^Events:$' <<<"$description"
 events_output="$("$cli_binary" events --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --field-selector type=Warning)"
