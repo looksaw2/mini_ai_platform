@@ -1997,6 +1997,7 @@ fn parse_workload(
         .to_owned();
     Ok(LiveJob {
         uid,
+        generation: resource["metadata"]["generation"].as_i64().unwrap_or(0),
         status: workload_status(resource, kind),
         deleting: !resource["metadata"]["deletionTimestamp"].is_null(),
     })

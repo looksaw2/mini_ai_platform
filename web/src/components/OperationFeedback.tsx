@@ -7,7 +7,7 @@ export type Operation = "submit" | FinishAction;
 export type ApiErrorBody = { code: string; message: string; task: TaskView | null };
 export type OperationResult =
   | { kind: "accepted"; task: TaskView }
-  | { kind: "ended"; outcome: "applied" | "already_applied"; task: TaskView }
+  | { kind: "ended"; outcome: "applied" | "already_applied" | "replay_queued"; task: TaskView }
   | { kind: "rejected"; status: number; error?: ApiErrorBody }
   | { kind: "transport" };
 
@@ -23,6 +23,10 @@ function feedbackText(operation: Operation, result: OperationResult): string {
       if (result.task.status === "RUNNING") return "任务已受理并开始运行。";
       return `任务已受理，当前状态为${statusLabel[result.task.status]}。`;
     case "ended":
+      if (result.outcome === "replay_queued") return "已重新排入后台协调队列。";
+      if (operation === "cancel" && result.task.status === "CANCELING") {
+        return "已请求取消，等待 Kubernetes 确认资源删除。";
+      }
       if (result.outcome === "already_applied") return "此操作已执行，任务状态已确认。";
       return operation === "complete" ? "任务已完成。" : "任务已取消。";
     case "transport":
