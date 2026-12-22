@@ -290,8 +290,9 @@ print(json.dumps({env["E2E_JOB_CLUSTER"]: {
     "job_command": ["/bin/sleep", "600"], "job_backoff_limit": int(env["E2E_JOB_BACKOFF_LIMIT"]),
     "resource_aliases": {"pp": "v1/pods", "dep": "apps/v1/deployments"},
     "resource_columns": {"v1/configmaps": [
-        {"name": "NAME", "path": ".metadata.name"},
-        {"name": "OWNER", "path": ".data.owner"}
+        {"name": "NAME", "path": ".metadata.name", "width": 30, "align": "left"},
+        {"name": "OWNER", "path": ".data.owner", "width": 24, "align": "right"},
+        {"name": "HIDDEN", "path": ".metadata.uid", "hidden": True}
     ]},
     "node_locations": {
         f"{env['E2E_KIND_NAME']}-worker": {"label": "Seattle", "region": "us-west", "latitude": 47.61, "longitude": -122.33},
@@ -410,6 +411,10 @@ python3 -c 'import json,sys; names=[item["metadata"]["name"] for item in json.lo
 custom_columns="$("$cli_binary" get configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
 grep -q '^NAME[[:space:]]\+OWNER$' <<<"$custom_columns"
 grep -q "^$resource_name[[:space:]]\+edited-by-cli$" <<<"$custom_columns"
+if grep -q 'HIDDEN' <<<"$custom_columns"; then
+  printf 'CLI rendered a configured hidden column.\n' >&2
+  exit 1
+fi
 printf 'CLI sorted filtered ConfigMaps and rendered configured NAME/OWNER columns.\n'
 grep -Fq "Name:       $resource_name" <<<"$description"
 grep -q '^Events:$' <<<"$description"

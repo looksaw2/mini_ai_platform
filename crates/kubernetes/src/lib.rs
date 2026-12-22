@@ -1645,7 +1645,11 @@ fn valid_resource_columns(columns: &BTreeMap<String, Vec<ResourceColumn>>) -> bo
                 }
                 _ => false,
             };
-            if !valid_gvr || definitions.is_empty() || definitions.len() > 32 {
+            if !valid_gvr
+                || definitions.is_empty()
+                || definitions.len() > 32
+                || definitions.iter().all(|column| column.hidden)
+            {
                 return false;
             }
             let mut names = std::collections::BTreeSet::new();
@@ -1655,6 +1659,11 @@ fn valid_resource_columns(columns: &BTreeMap<String, Vec<ResourceColumn>>) -> bo
                     && !column.name.chars().any(char::is_control)
                     && names.insert(column.name.to_ascii_lowercase())
                     && valid_resource_column_path(&column.path)
+                    && column.width.is_none_or(|width| (1..=128).contains(&width))
+                    && column
+                        .align
+                        .as_deref()
+                        .is_none_or(|align| matches!(align, "left" | "center" | "right"))
             })
         })
 }
@@ -2725,10 +2734,16 @@ mod api_discovery_tests {
                     ResourceColumn {
                         name: "NODE".into(),
                         path: ".spec.nodeName".into(),
+                        width: None,
+                        align: None,
+                        hidden: false,
                     },
                     ResourceColumn {
                         name: "IMAGE".into(),
                         path: ".spec.containers[0].image".into(),
+                        width: None,
+                        align: None,
+                        hidden: false,
                     },
                 ],
             ),
@@ -2737,6 +2752,9 @@ mod api_discovery_tests {
                 vec![ResourceColumn {
                     name: "READY".into(),
                     path: ".status.readyReplicas".into(),
+                    width: None,
+                    align: None,
+                    hidden: false,
                 }],
             ),
         ]);
@@ -2747,6 +2765,9 @@ mod api_discovery_tests {
                 vec![ResourceColumn {
                     name: "NAME".into(),
                     path: ".metadata.name".into(),
+                    width: None,
+                    align: None,
+                    hidden: false,
                 }],
             ),
             (
@@ -2754,6 +2775,9 @@ mod api_discovery_tests {
                 vec![ResourceColumn {
                     name: "BAD".into(),
                     path: ".metadata..name".into(),
+                    width: None,
+                    align: None,
+                    hidden: false,
                 }],
             ),
             (
@@ -2762,10 +2786,16 @@ mod api_discovery_tests {
                     ResourceColumn {
                         name: "DUP".into(),
                         path: ".metadata.name".into(),
+                        width: None,
+                        align: None,
+                        hidden: false,
                     },
                     ResourceColumn {
                         name: "dup".into(),
                         path: ".metadata.namespace".into(),
+                        width: None,
+                        align: None,
+                        hidden: false,
                     },
                 ],
             ),
@@ -2801,6 +2831,58 @@ mod api_discovery_tests {
         apply_resource_columns(&mut resources, &configured);
         assert_eq!(resources[0].columns, configured["v1/pods"]);
         assert_eq!(resources[1].columns, configured["apps/v1/deployments"]);
+    }
+
+    #[test]
+    fn custom_column_options_round_trip_through_resource_discovery() {
+        let configured = serde_json::json!({
+            "name": "READY",
+            "path": ".status.readyReplicas",
+            "width": 8,
+            "align": "right",
+            "hidden": true
+        });
+        let column: ResourceColumn = serde_json::from_value(configured.clone()).unwrap();
+        assert_eq!(serde_json::to_value(column).unwrap(), configured);
+    }
+
+    #[test]
+    fn custom_column_options_reject_invalid_width_alignment_and_all_hidden_views() {
+        for column in [
+            ResourceColumn {
+                name: "GPU".into(),
+                path: ".status.readyReplicas".into(),
+                width: Some(0),
+                align: None,
+                hidden: false,
+            },
+            ResourceColumn {
+                name: "GPU".into(),
+                path: ".status.readyReplicas".into(),
+                width: Some(129),
+                align: Some("right".into()),
+                hidden: false,
+            },
+            ResourceColumn {
+                name: "GPU".into(),
+                path: ".status.readyReplicas".into(),
+                width: None,
+                align: Some("justify".into()),
+                hidden: false,
+            },
+            ResourceColumn {
+                name: "GPU".into(),
+                path: ".status.readyReplicas".into(),
+                width: None,
+                align: None,
+                hidden: true,
+            },
+        ] {
+            assert!(!valid_resource_columns(&BTreeMap::from([(
+                "v1/pods".into(),
+                vec![column]
+            )])));
+        }
     }
 
     #[test]

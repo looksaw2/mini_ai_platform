@@ -44,6 +44,9 @@ export interface ApiResource {
 export interface ResourceColumn {
   name: string;
   path: string;
+  width?: number | null;
+  align?: "left" | "center" | "right" | null;
+  hidden?: boolean;
 }
 
 export interface ResourcePage {

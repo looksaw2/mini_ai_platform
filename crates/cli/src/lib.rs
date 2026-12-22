@@ -2493,6 +2493,12 @@ struct ApiResourceView {
 struct ResourceColumnView {
     name: String,
     path: String,
+    #[serde(default)]
+    width: Option<u16>,
+    #[serde(default)]
+    align: Option<String>,
+    #[serde(default)]
+    hidden: bool,
 }
 
 #[derive(Deserialize)]
@@ -3463,26 +3469,103 @@ fn render_resource_table(items: &[serde_json::Value], columns: &[ResourceColumnV
         }
         return output;
     }
-    let mut output = String::new();
-    output.push_str(
-        &columns
-            .iter()
-            .map(|column| column.name.as_str())
-            .collect::<Vec<_>>()
-            .join("\t"),
-    );
-    output.push('\n');
-    for item in items {
+    let visible = columns
+        .iter()
+        .filter(|column| !column.hidden)
+        .collect::<Vec<_>>();
+    if visible.is_empty() {
+        return String::new();
+    }
+    if visible
+        .iter()
+        .all(|column| column.width.is_none() && column.align.is_none())
+    {
+        let mut output = String::new();
         output.push_str(
-            &columns
+            &visible
                 .iter()
-                .map(|column| json_column_value(item, &column.path))
+                .map(|column| column.name.as_str())
                 .collect::<Vec<_>>()
                 .join("\t"),
         );
         output.push('\n');
+        for item in items {
+            output.push_str(
+                &visible
+                    .iter()
+                    .map(|column| json_column_value(item, &column.path))
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            );
+            output.push('\n');
+        }
+        return output;
+    }
+    let rows = items
+        .iter()
+        .map(|item| {
+            visible
+                .iter()
+                .map(|column| json_column_value(item, &column.path))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let widths = visible
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            column.width.map_or_else(
+                || {
+                    rows.iter()
+                        .map(|row| row[index].chars().count())
+                        .chain(std::iter::once(column.name.chars().count()))
+                        .max()
+                        .unwrap_or(1)
+                },
+                usize::from,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut output = String::new();
+    for (index, column) in visible.iter().enumerate() {
+        if index > 0 {
+            output.push_str("  ");
+        }
+        output.push_str(&pad_column(
+            &column.name,
+            widths[index],
+            column.align.as_deref(),
+        ));
+    }
+    output.push('\n');
+    for row in rows {
+        for (index, (column, value)) in visible.iter().zip(row).enumerate() {
+            if index > 0 {
+                output.push_str("  ");
+            }
+            output.push_str(&pad_column(&value, widths[index], column.align.as_deref()));
+        }
+        output.push('\n');
     }
     output
+}
+
+fn pad_column(value: &str, width: usize, align: Option<&str>) -> String {
+    let value = value.chars().take(width).collect::<String>();
+    let padding = width.saturating_sub(value.chars().count());
+    match align.unwrap_or("left") {
+        "right" => format!("{}{}", " ".repeat(padding), value),
+        "center" => {
+            let left = padding / 2;
+            format!(
+                "{}{}{}",
+                " ".repeat(left),
+                value,
+                " ".repeat(padding - left)
+            )
+        }
+        _ => format!("{}{}", value, " ".repeat(padding)),
+    }
 }
 
 fn json_column_value(item: &serde_json::Value, path: &str) -> String {
@@ -4362,20 +4445,47 @@ mod tests {
             ResourceColumnView {
                 name: "NAME".into(),
                 path: ".metadata.name".into(),
+                width: None,
+                align: None,
+                hidden: false,
             },
             ResourceColumnView {
                 name: "NODE".into(),
                 path: ".spec.nodeName".into(),
+                width: None,
+                align: None,
+                hidden: false,
             },
             ResourceColumnView {
                 name: "IMAGE".into(),
                 path: ".spec.containers[0].image".into(),
+                width: None,
+                align: None,
+                hidden: false,
             },
         ];
         assert_eq!(
             render_resource_table(&items, &columns),
             "NAME\tNODE\tIMAGE\ntrainer\tworker-a\ttrainer:v2\n"
         );
+    }
+
+    #[test]
+    fn custom_resource_columns_apply_width_alignment_and_visibility() {
+        let items = vec![serde_json::json!({
+            "metadata": {"name": "trainer"},
+            "status": {"readyReplicas": 2},
+            "data": {"token": "must-not-display"}
+        })];
+        let columns: Vec<ResourceColumnView> = serde_json::from_value(serde_json::json!([
+            {"name": "GPU", "path": ".status.readyReplicas", "width": 6, "align": "right"},
+            {"name": "TOKEN", "path": ".data.token", "hidden": true}
+        ]))
+        .unwrap();
+        let output = render_resource_table(&items, &columns);
+        assert_eq!(output, "   GPU\n     2\n");
+        assert!(!output.contains("TOKEN"));
+        assert!(!output.contains("must-not-display"));
     }
 
     #[test]

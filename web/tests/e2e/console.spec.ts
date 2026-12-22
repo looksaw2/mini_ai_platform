@@ -236,7 +236,11 @@ test("Kubernetes resource browser discovers, applies and deletes a ConfigMap", a
   expect(pulseBody.warnings).toContain("Could not list Deployment resources; check deployments list RBAC access.");
   await expect(page.getByRole("region", { name: "集群状态总览" })).toContainText("Ready 3/3");
   await resource.selectOption("core/v1/configmaps");
-  await expect(page.getByRole("button", { name: "按OWNER排序" })).toBeVisible();
+  const ownerHeader = page.getByRole("columnheader", { name: "OWNER" });
+  await expect(ownerHeader.getByRole("button", { name: "按OWNER排序" })).toBeVisible();
+  expect(await ownerHeader.evaluate((element) => (element as HTMLElement).style.width)).toBe("24ch");
+  await expect(ownerHeader).toHaveCSS("text-align", "right");
+  await expect(page.getByRole("columnheader", { name: /HIDDEN/ })).toHaveCount(0);
   await page.getByRole("textbox", { name: "对象 YAML" }).fill(`apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ${name}\n  namespace: ${required("E2E_JOB_NAMESPACE")}\n  labels:\n    e2e-run: ${name}\ndata:\n  owner: browser-test\n`);
   const applied = page.waitForResponse((response) =>
     response.url().includes(`/resources/core/v1/configmaps`) && response.request().method() === "PUT");
@@ -270,9 +274,9 @@ test("Kubernetes resource browser discovers, applies and deletes a ConfigMap", a
   expect((await createdConsumer).status()).toBe(200);
   await expect.poll(() => kubectl("get", "pod", consumer, "--ignore-not-found")).not.toBe("");
   await resource.selectOption("core/v1/configmaps");
-  const usedByRow = page.getByRole("row").filter({ has: page.getByRole("rowheader", { name }) });
+  const usedByRow = page.getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) });
   await expect(usedByRow).toBeVisible();
-  await usedByRow.getByRole("button", { name }).click();
+  await usedByRow.getByRole("button", { name, exact: true }).click();
   const usedByResponse = page.waitForResponse((response) =>
     response.url().includes(`/resources/core/v1/configmaps/${name}/used-by`) && response.request().method() === "GET");
   await page.getByRole("button", { name: "查看使用者" }).click();

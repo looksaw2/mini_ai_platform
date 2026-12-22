@@ -542,8 +542,13 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
     className="rounded text-left hover:text-ink focus-visible:outline-forest">
     {label}{sort?.path === path ? (sort.direction === "asc" ? " ↑" : " ↓") : ""}
   </button>;
-  const tableColumns = active?.columns?.length
-    ? active.columns.map((column) => ({ title: column.name, path: column.path }))
+  const tableColumns: Array<{ title: string; path: string; width?: number; align?: "left" | "center" | "right" }> = active?.columns?.length
+    ? active.columns.filter((column) => !column.hidden).map((column) => ({
+      title: column.name,
+      path: column.path,
+      width: column.width ?? undefined,
+      align: column.align ?? "left",
+    }))
     : [
       { title: "名称", path: "metadata.name" },
       { title: "命名空间", path: "metadata.namespace" },
@@ -1209,7 +1214,7 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
               })} /></th>
             {tableColumns.map((column) => <th key={`${column.title}:${column.path}`}
               aria-sort={sort?.path === column.path ? (sort.direction === "asc" ? "ascending" : "descending") : "none"}
-              className="px-3 py-2.5">{sortButton(column.path, column.title)}</th>)}
+              className="px-3 py-2.5" style={{ width: column.width ? `${column.width}ch` : undefined, textAlign: column.align ?? "left" }}>{sortButton(column.path, column.title)}</th>)}
           </tr></thead>
           <tbody className="divide-y divide-line">
             {visibleItems.map((item, index) => {
@@ -1228,10 +1233,12 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
                 {tableColumns.map((column, columnIndex) => {
                   const value = resourceColumnValue(item, column.path);
                   return columnIndex === 0
-                    ? <th key={`${column.title}:${column.path}`} scope="row" className="px-3 py-2.5 font-medium">
+                    ? <th key={`${column.title}:${column.path}`} scope="row" className="px-3 py-2.5 font-medium"
+                      style={{ width: column.width ? `${column.width}ch` : undefined, textAlign: column.align ?? "left" }}>
                       <button type="button" className="rounded text-left text-forest underline-offset-2 hover:underline focus-visible:outline-forest" onClick={() => void openObject(item)}>{value}</button>
                     </th>
-                    : <td key={`${column.title}:${column.path}`} className="px-3 py-2.5 text-muted">{value}</td>;
+                    : <td key={`${column.title}:${column.path}`} className="px-3 py-2.5 text-muted"
+                      style={{ width: column.width ? `${column.width}ch` : undefined, textAlign: column.align ?? "left" }}>{value}</td>;
                 })}
               </tr>;
             })}

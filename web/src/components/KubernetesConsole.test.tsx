@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyKubeResource, deleteKubeResource, drainKubeNode, readKubePodLogs, readKubePulses, readKubeResource, readKubeResourceList, readKubeResources, readKubeUsedBy, readKubeXRay, reviewKubeAccess, reviewKubeRules, setKubeNodeScheduling, watchKubeResources } from "../api";
 import { KubernetesConsole } from "./KubernetesConsole";
+import type { ApiResource } from "../api-types";
 
 vi.mock("../api", () => ({
   readKubeResources: vi.fn(),
@@ -194,6 +195,27 @@ describe("KubernetesConsole", () => {
     fireEvent.click(within(row).getByRole("button", { name: "trainer-7" }));
     const detail = await screen.findByRole("region", { name: "trainer-7 详情" });
     expect(detail.textContent).toContain('"phase": "Running"');
+  });
+
+  it("applies configured custom column width, alignment and visibility", async () => {
+    const configuredResources = resources.map((resource) => resource.kind === "ConfigMap"
+      ? {
+        ...resource,
+        columns: [
+          { name: "NAME", path: "metadata.name", width: 24, align: "right", hidden: false },
+          { name: "OWNER", path: "data.owner", hidden: true },
+        ],
+      }
+      : resource) as unknown as ApiResource[];
+    vi.mocked(readKubeResources).mockResolvedValue(configuredResources);
+    render(<KubernetesConsole cluster="prod" defaultNamespace="training" />);
+    await screen.findByRole("row", { name: /trainer-7/ });
+    fireEvent.change(screen.getByRole("combobox", { name: "Kubernetes 资源" }), { target: { value: "core/v1/configmaps" } });
+    const table = await screen.findByRole("region", { name: "Kubernetes 资源表格" });
+    const nameHeader = within(table).getByRole("columnheader", { name: "NAME" });
+    expect(nameHeader.style.width).toBe("24ch");
+    expect(nameHeader.style.textAlign).toBe("right");
+    expect(within(table).queryByRole("columnheader", { name: /OWNER/ })).toBeNull();
   });
 
   it("sorts the loaded resource table by a column in both directions", async () => {
