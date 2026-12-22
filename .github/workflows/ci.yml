@@ -119,6 +119,12 @@ jobs:
           printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum -c
           chmod +x kind kubectl
           printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
+      - name: Build controller image and validate Kubernetes manifests
+        run: |
+          docker build --file deployment/docker/Dockerfile.controller --tag mini-ai-platform-controller:ci .
+          kubectl kustomize deployment/kubernetes > /dev/null
+      - name: Run GpuWorkload controller kind acceptance
+        run: bash tests/ci/controller-kind-acceptance.sh
       - name: Build CLI for acceptance
         run: cargo +stable build --locked --package mini_ai_cli --bin mini-ai
       - name: Run isolated Keycloak, kind and CLI acceptance

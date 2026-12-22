@@ -405,6 +405,9 @@ impl Workloads<'_> {
                 OutboxAction::Cancel => {
                     let record = &item.record;
                     if let Some(job) = self.backend.job(record.id, record.kind).await? {
+                        if job.status == JobStatus::Canceled {
+                            return Ok(OutboxOutcome::Canceled);
+                        }
                         if record
                             .job_uid
                             .as_deref()
@@ -420,7 +423,9 @@ impl Workloads<'_> {
                         self.backend
                             .delete(record.id, &job.uid, record.kind)
                             .await?;
-                        if self.backend.job(record.id, record.kind).await?.is_some() {
+                        if let Some(after) = self.backend.job(record.id, record.kind).await?
+                            && after.status != JobStatus::Canceled
+                        {
                             return Err(JobError::Unavailable);
                         }
                     }

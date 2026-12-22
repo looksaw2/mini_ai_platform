@@ -400,6 +400,7 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
                 job_command: Some(vec!["sh".into(), "-c".into(), "sleep 300".into()]),
                 job_args: None,
                 job_backoff_limit: 0,
+                gpu_workload_controller: false,
                 read_only: false,
                 node_locations: BTreeMap::new(),
                 resource_aliases: BTreeMap::new(),
@@ -561,6 +562,126 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
         })
         .await
         .expect("test workload cleanup must finish");
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated kind cluster with the GpuWorkload controller and a disposable PostgreSQL database"]
+async fn kind_controller_outbox_tracks_job_deployment_and_cancellation() {
+    let api_url = std::env::var("M14_KIND_API_URL").expect("M14_KIND_API_URL");
+    let token = std::env::var("M14_KIND_TOKEN").expect("M14_KIND_TOKEN");
+    let ca_pem = std::env::var("M14_KIND_CA_PEM").expect("M14_KIND_CA_PEM");
+    let backend = Arc::new(
+        Kubernetes::new(
+            KubernetesConfig {
+                api_url: Url::parse(&api_url).unwrap(),
+                namespace: "mini-ai-platform".into(),
+                gpu_resource: "example.test/mock-gpu".into(),
+                scheduler_name: None,
+                job_image: "busybox:1.37.0".into(),
+                job_command: Some(vec!["sh".into(), "-c".into(), "sleep 300".into()]),
+                job_args: None,
+                job_backoff_limit: 0,
+                gpu_workload_controller: true,
+                read_only: false,
+                node_locations: BTreeMap::new(),
+                resource_aliases: BTreeMap::new(),
+                resource_columns: BTreeMap::new(),
+                request_timeout: Duration::from_secs(10),
+            },
+            token,
+            Some(&ca_pem),
+        )
+        .unwrap(),
+    );
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().unwrap(), &schema).await.unwrap();
+        let jobs = PgJobs::new(pool.clone());
+        let workloads = Workloads {
+            store: &jobs,
+            backend: backend.as_ref(),
+            cluster: "kind-controller",
+            owner: "kind-test-user",
+        };
+        let job_yaml = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: m14-job\nspec:\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n      - name: worker\n        image: busybox:1.37.0\n        command: [\"sh\", \"-c\", \"sleep 300\"]\n        resources:\n          limits:\n            example.test/mock-gpu: 1\n";
+        let deployment_yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: m14-deployment\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: m14\n  template:\n    metadata:\n      labels:\n        app: m14\n    spec:\n      containers:\n      - name: worker\n        image: busybox:1.37.0\n        command: [\"sh\", \"-c\", \"sleep 300\"]\n        resources:\n          limits:\n            example.test/mock-gpu: 1\n";
+        let job_request_id = Uuid::new_v4();
+        let (job, job_created) = workloads
+            .submit_yaml(job_yaml, job_request_id)
+            .await
+            .unwrap();
+        let (replayed, replay_created) = workloads
+            .submit_yaml(job_yaml, job_request_id)
+            .await
+            .unwrap();
+        assert!(!replay_created);
+        assert_eq!(replayed.id, job.id);
+        let (deployment, deployment_created) = workloads
+            .submit_yaml(deployment_yaml, Uuid::new_v4())
+            .await
+            .unwrap();
+        assert!(job_created && deployment_created);
+        assert_eq!(job.status, JobStatus::Unconfirmed);
+        assert_eq!(deployment.status, JobStatus::Unconfirmed);
+
+        let worker = Workloads {
+            store: &jobs,
+            backend: backend.as_ref(),
+            cluster: "kind-controller",
+            owner: "",
+        };
+        let settings = OutboxSettings {
+            lease_ms: 30_000,
+            retry_base_ms: 10,
+            retry_max_ms: 100,
+            max_attempts: 5,
+        };
+        worker.reconcile_once(settings).await.unwrap();
+        worker.reconcile_once(settings).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let overview = workloads.overview().await.unwrap();
+                let job_status = overview.tasks.iter().find(|task| task.id == job.id).unwrap().status;
+                let deployment_status = overview
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == deployment.id)
+                    .unwrap()
+                    .status;
+                if matches!(job_status, JobStatus::Queued | JobStatus::Running)
+                    && matches!(deployment_status, JobStatus::Queued | JobStatus::Running)
+                {
+                    let observed = backend.jobs().await.unwrap();
+                    assert!(observed.contains_key(&job.id));
+                    assert!(observed.contains_key(&deployment.id));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("task reads must reflect controller-accepted Kubernetes workloads");
+
+        workloads.cancel(job.id).await.unwrap();
+        workloads.cancel(deployment.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Err(error) = worker.reconcile_once(settings).await {
+                    assert!(matches!(error, platform_application::jobs::JobError::Unavailable));
+                }
+                let records = jobs.list("kind-controller", "kind-test-user").await.unwrap();
+                if records.iter().all(|record| record.canceled) {
+                    assert_eq!(backend.job(job.id, WorkloadKind::Job).await.unwrap().unwrap().status, JobStatus::Canceled);
+                    assert_eq!(backend.job(deployment.id, WorkloadKind::Deployment).await.unwrap().unwrap().status, JobStatus::Canceled);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("Job and Deployment cancellation must settle through the outbox");
         pool.close().await;
     })
     .await;

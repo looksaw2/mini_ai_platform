@@ -125,11 +125,11 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 **Contract:** introduce namespaced `platform.mini-ai.io/v1alpha1 GpuWorkload`, with immutable task ID, target kind (`Job` or `Deployment`), validated workload template, and cancellation intent. Controller watches the configured namespace, reconciles by stable name, creates/patches a child workload with owner reference and task labels, and writes status conditions (`Accepted`, `Scheduled`, `Running`, `Succeeded`, `Failed`, `Canceling`, `Canceled`, `Unknown`). It never allocates GPU slots itself; Kubernetes Scheduler/device plugin do that. Controller configuration and cluster credentials come only from environment/Secrets.
 
-- [ ] Add failing fake-client reconcile tests for create, repeated reconcile, drift repair, invalid spec, Job completion/failure, Deployment availability, delete, UID replacement, and controller restart.
-- [ ] Add CRD schema validation and RBAC limited to the configured namespace and supported workload resources; enforce read-only policy through the existing platform API before CR creation/deletion.
-- [ ] Implement a level-based reconcile loop with bounded retries, watch resourceVersion recovery, resync, and idempotent server-side apply. Keep external side effects behind the M13 outbox contract.
-- [ ] Change real-cluster submit/cancel flows to create/update `GpuWorkload`; preserve simulated YAML execution paths without requiring a real cluster.
-- [ ] Add clean-kind acceptance that applies the CRD, runs two controller replicas, submits one Job and one Deployment, restarts a controller, and checks CR status, child UID, task API state, cancellation, and duplicate absence.
+- [x] Add failing fake-client reconcile tests for create, repeated reconcile, drift repair, invalid spec, Job completion/failure, Deployment availability, delete, UID replacement, and controller restart.
+- [x] Add CRD schema validation and RBAC limited to the configured namespace and supported workload resources; enforce read-only policy through the existing platform API before CR creation/deletion.
+- [x] Implement a level-based reconcile loop with bounded retries, watch resourceVersion recovery, resync, and idempotent server-side apply. Keep external side effects behind the M13 outbox contract.
+- [x] Change real-cluster submit/cancel flows to create/update `GpuWorkload`; preserve simulated YAML execution paths without requiring a real cluster.
+- [x] Add clean-kind acceptance that applies the CRD, runs two controller replicas, submits one Job and one Deployment, restarts a controller, and checks CR status, child UID, task API state, cancellation, and duplicate absence.
 - [ ] Build controller image and manifests in CI; commit M14 and await approval.
 
 ### Task 5: M15 — Node failure and workload recovery
