@@ -295,6 +295,7 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ path: string; direction: "asc" | "desc" } | null>(null);
+  const [wideView, setWideView] = useState(false);
   const [keyboardHelpOpen, setKeyboardHelpOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
@@ -548,18 +549,52 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
   const configuredColumns = namespaceColumns.length > 0
     ? namespaceColumns
     : active?.columns?.filter((column) => column.namespace == null) ?? [];
+  const defaultWideColumns: Array<{ title: string; path: string }> = active?.kind === "Pod"
+    ? [
+      { title: "节点", path: "spec.nodeName" },
+      { title: "Pod IP", path: "status.podIP" },
+      { title: "重启数", path: "status.containerStatuses[0].restartCount" },
+    ]
+    : active?.kind === "Service"
+      ? [
+        { title: "类型", path: "spec.type" },
+        { title: "Cluster IP", path: "spec.clusterIP" },
+        { title: "端口", path: "spec.ports[0].port" },
+      ]
+      : active && ["Deployment", "StatefulSet", "ReplicaSet", "DaemonSet"].includes(active.kind)
+        ? [
+          { title: "就绪副本", path: "status.readyReplicas" },
+          { title: "更新副本", path: "status.updatedReplicas" },
+          { title: "可用副本", path: "status.availableReplicas" },
+        ]
+        : active?.kind === "Node"
+          ? [
+            { title: "Kubelet", path: "status.nodeInfo.kubeletVersion" },
+            { title: "CPU", path: "status.capacity.cpu" },
+            { title: "内存", path: "status.capacity.memory" },
+          ]
+          : [
+            { title: "UID", path: "metadata.uid" },
+            { title: "标签", path: "metadata.labels" },
+          ];
   const tableColumns: Array<{ title: string; path: string; width?: number; align?: "left" | "center" | "right" }> = configuredColumns.length
-    ? configuredColumns.filter((column) => !column.hidden).map((column) => ({
+    ? [
+      ...configuredColumns.filter((column) => !column.hidden
+        && (!column.wide || wideView || column.always_visible)).map((column) => ({
       title: column.name,
       path: column.path,
       width: column.width ?? undefined,
       align: column.align ?? "left",
-    }))
+      })),
+      ...(wideView ? defaultWideColumns.filter((column) => !configuredColumns.some((configured) =>
+        configured.name === column.title || configured.path.replace(/^\./, "") === column.path)) : []),
+    ]
     : [
       { title: "名称", path: "metadata.name" },
       { title: "命名空间", path: "metadata.namespace" },
       { title: "状态", path: "status.phase" },
       { title: "创建时间", path: "metadata.creationTimestamp" },
+      ...(wideView ? defaultWideColumns : []),
     ];
   const nodeUnschedulable = selected?.spec !== null && typeof selected?.spec === "object"
     && (selected.spec as Record<string, unknown>).unschedulable === true;
@@ -1187,6 +1222,8 @@ export function KubernetesConsole({ cluster, defaultNamespace, refreshIntervalMs
           <input ref={searchInputRef} className={fieldClass} aria-label="当前列表搜索" value={search} placeholder="搜索当前页名称或状态"
             onChange={(event) => setSearch(event.target.value)} />
         </label>
+        <Button type="button" compact variant="outline" aria-pressed={wideView}
+          onClick={() => setWideView((value) => !value)}>宽表格</Button>
         {active?.verbs.includes("watch") && <label className="flex items-center gap-2 px-2 text-xs text-muted">
           <input type="checkbox" checked={watchEnabled} onChange={(event) => setWatchEnabled(event.target.checked)} />
           Kubernetes 实时 watch

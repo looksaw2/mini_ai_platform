@@ -2746,6 +2746,8 @@ mod api_discovery_tests {
                         width: None,
                         align: None,
                         hidden: false,
+                        wide: false,
+                        always_visible: false,
                     },
                     ResourceColumn {
                         name: "IMAGE".into(),
@@ -2754,6 +2756,8 @@ mod api_discovery_tests {
                         width: None,
                         align: None,
                         hidden: false,
+                        wide: false,
+                        always_visible: false,
                     },
                 ],
             ),
@@ -2766,6 +2770,8 @@ mod api_discovery_tests {
                     width: None,
                     align: None,
                     hidden: false,
+                    wide: false,
+                    always_visible: false,
                 }],
             ),
         ]);
@@ -2780,6 +2786,8 @@ mod api_discovery_tests {
                     width: None,
                     align: None,
                     hidden: false,
+                    wide: false,
+                    always_visible: false,
                 }],
             ),
             (
@@ -2791,6 +2799,8 @@ mod api_discovery_tests {
                     width: None,
                     align: None,
                     hidden: false,
+                    wide: false,
+                    always_visible: false,
                 }],
             ),
             (
@@ -2803,6 +2813,8 @@ mod api_discovery_tests {
                         width: None,
                         align: None,
                         hidden: false,
+                        wide: false,
+                        always_visible: false,
                     },
                     ResourceColumn {
                         name: "dup".into(),
@@ -2811,6 +2823,8 @@ mod api_discovery_tests {
                         width: None,
                         align: None,
                         hidden: false,
+                        wide: false,
+                        always_visible: false,
                     },
                 ],
             ),
@@ -2876,6 +2890,20 @@ mod api_discovery_tests {
     }
 
     #[test]
+    fn custom_columns_retain_wide_visibility_attributes_through_discovery() {
+        let column: ResourceColumn = serde_json::from_value(serde_json::json!({
+            "name": "GPU",
+            "path": ".metadata.labels.gpu",
+            "wide": true,
+            "always_visible": true
+        }))
+        .unwrap();
+        let rendered = serde_json::to_value(column).unwrap();
+        assert_eq!(rendered["wide"], true);
+        assert_eq!(rendered["always_visible"], true);
+    }
+
+    #[test]
     fn validates_namespace_column_scopes_independently() {
         let column = |name: &str, namespace: Option<&str>, hidden| ResourceColumn {
             name: name.into(),
@@ -2884,6 +2912,8 @@ mod api_discovery_tests {
             width: None,
             align: None,
             hidden,
+            wide: false,
+            always_visible: false,
         };
         assert!(valid_resource_columns(&BTreeMap::from([(
             "v1/pods".into(),
@@ -2919,6 +2949,8 @@ mod api_discovery_tests {
                 width: Some(0),
                 align: None,
                 hidden: false,
+                wide: false,
+                always_visible: false,
             },
             ResourceColumn {
                 name: "GPU".into(),
@@ -2927,6 +2959,8 @@ mod api_discovery_tests {
                 width: Some(129),
                 align: Some("right".into()),
                 hidden: false,
+                wide: false,
+                always_visible: false,
             },
             ResourceColumn {
                 name: "GPU".into(),
@@ -2935,6 +2969,8 @@ mod api_discovery_tests {
                 width: None,
                 align: Some("justify".into()),
                 hidden: false,
+                wide: false,
+                always_visible: false,
             },
             ResourceColumn {
                 name: "GPU".into(),
@@ -2943,6 +2979,8 @@ mod api_discovery_tests {
                 width: None,
                 align: None,
                 hidden: true,
+                wide: false,
+                always_visible: false,
             },
         ] {
             assert!(!valid_resource_columns(&BTreeMap::from([(

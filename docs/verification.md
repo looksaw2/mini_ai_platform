@@ -72,28 +72,28 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 
 ## K9s Web/CLI 核心版复验
 
-分支 `codex/k9s-web-cli-parity` 在本机隔离 PostgreSQL、Keycloak 26.8.3 和 kind v1.37.0 下复验：
+分支 `codex/k9s-web-cli-parity` 在本机隔离 PostgreSQL、Keycloak 26.8.3 和 kind v1.37.0 下复验。当前工作树增加宽表格后再次运行了全量 Rust/Web 回归与隔离 kind 验收：
 
 | 检查 | 实际结果 |
 |---|---|
-| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --workspace` | 174 项 Rust 单元与集成测试通过，1 项手工吞吐基准按设计忽略。 |
+| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --workspace` | 180 项 Rust 单元与集成测试通过，1 项手工吞吐基准按设计忽略。 |
 | `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all -- --check` | 通过。 |
-| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 77 项 Web 单测通过；类型检查和生产构建通过。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 81 项 Web 单测通过；类型检查和生产构建通过。 |
 | `bash tests/ci/console-e2e.sh` | 本轮隔离 kind 完整 Playwright 11/11 通过，浏览器实测资源返回、`/` 搜索、`r` 刷新、`?` 帮助及批量删除两个 ConfigMap；双容器 Pod 日志读回包含 `app` 和 `sidecar`，Web 资源选择器显示配置短名 `pp`。CLI 全套 acceptance 通过，实际用 `--sort-by .metadata.name` 排序筛选的 ConfigMap 结果；批量删除先拒绝确认并核实对象仍在，再用单个 `delete -y` 命令删除两个 ConfigMap；同时验证 `get pp`、`--all-containers` 日志及 `auth can-i --list`。 |
 
 新增 RBAC 查询通过 Kubernetes `SelfSubjectAccessReview` 检查服务端预配置的集群凭证；它不模拟 Web 登录用户的 Kubernetes 身份。Pod `--all-containers` 先读取 Pod spec 再逐容器查询日志；`resource_aliases` 由 API discovery 同时提供给 Web 与 CLI。资源排序、导航历史、默认键盘快捷键和多对象删除通过单测和真实 kind 浏览器/CLI 联测。完整 K9s 功能差异仍以 [功能矩阵](k9s-parity.md) 为准。
 
 本次继续扩展 XRay：Web 和 CLI 可请求 1–4 层关系深度，服务端以无状态 BFS 递归展开 owner、selector 命中资源和 Pod/Node 关系，最多返回 200 个关联对象，并在结果达到上限或 RBAC 阻止子查询时返回 warning。kind e2e 用真实 Deployment 资源验证 Web 选择深度 4 后显示 ReplicaSet、Pod、Node；CLI 同样输出完整 Deployment → ReplicaSet → Pod → Node 链路。资源浏览器 e2e 还使用随机 label 和 `metadata.name` field selector 并核对 Kubernetes API 只返回目标 ConfigMap。整个控制台脚本重新运行通过：11 项 Playwright 测试通过，随后 CLI 验收通过，脚本退出码为 0，并清理本轮创建的 kind 集群和数据库 schema。
 
-### K9s Custom Views 自定义列
+### K9s Custom Views 自定义列与宽表格
 
-每个集群可在 `KUBE_CLUSTERS_JSON.<cluster>.resource_columns` 按 GVR 配置 `{name,path,namespace,width,align,hidden}` 列定义。平台 discovery 将定义同时返回给 Web 和 CLI；选中 namespace 的专属列组优先于全局列组，未匹配时使用全局列组；没有全局列组时沿用默认列。width 限制 1–128，align 支持 `left`、`center`、`right`，hidden 列不会渲染；字段路径支持对象字段和数字数组索引。运行时热加载仍未实现。
+每个集群可在 `KUBE_CLUSTERS_JSON.<cluster>.resource_columns` 按 GVR 配置 `{name,path,namespace,width,align,hidden,wide,always_visible}` 列定义。平台 discovery 将定义同时返回给 Web 和 CLI；选中 namespace 的专属列组优先于全局列组，未匹配时使用全局列组；没有全局列组时沿用默认列。width 限制 1–128，align 支持 `left`、`center`、`right`，hidden 列不会渲染；`wide:true` 仅在宽表格中显示，`always_visible:true` 在窄表格中保留；字段路径支持对象字段和数字数组索引。Web 提供宽表格切换，CLI 支持 `get -o wide`；宽表格会添加资源类型对应的常见额外列。运行时热加载仍未实现。
 
 | 检查 | 实际结果 |
 |---|---|
-| `cargo test -p platform-kubernetes -p platform-http -p mini_ai_cli --lib` | 当前相关测试 84 项通过，含 namespace 列组优先级、全局 fallback、GVR/JSON 路径与列属性配置校验、重复列名拒绝、CLI 数组索引和格式渲染。 |
-| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 78 项 Web 单测通过，类型检查和生产构建通过。 |
-| kind `E2E_GREP='Kubernetes resource browser discovers' bash tests/ci/console-e2e.sh` | 1 项 Web e2e 和完整 CLI acceptance 通过；两端读取相同 `v1/configmaps` 列配置，在 `console-jobs` 选择 namespace 专属列组，浏览器核对 `OWNER` 宽度 `24ch`、右对齐且隐藏列和全局列不存在；CLI 显示 `NAME / OWNER` 和实际 `edited-by-cli` 值，省略 HIDDEN/GLOBAL。临时 kind 集群和 schema 已清理。 |
+| `cargo test -p platform-kubernetes -p platform-http -p mini_ai_cli --lib` | 当前相关测试 87 项通过，含 namespace 列组优先级、全局 fallback、GVR/JSON 路径与列属性配置校验、wide/always-visible 显示规则、默认宽表格列、重复列名拒绝、CLI 数组索引和格式渲染。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 81 项 Web 单测通过，类型检查和生产构建通过。 |
+| kind `E2E_GREP='Kubernetes resource browser discovers' bash tests/ci/console-e2e.sh` | 1 项 Web e2e 和完整 CLI acceptance 通过；两端读取相同 `v1/configmaps` 列配置，在 `console-jobs` 选择 namespace 专属列组，浏览器核对 `OWNER` 宽度 `24ch`、右对齐、窄表格隐藏 `WIDE`，切到宽表格后显示它且隐藏列和全局列不存在；CLI 默认表格省略 `WIDE`，`get -o wide` 显示 `NAME / OWNER / WIDE` 并省略 HIDDEN/GLOBAL。整个 CLI acceptance 通过，临时 kind 集群和 schema 已清理。 |
 
 自定义列属性单测验证宽度与右对齐、隐藏列不出现在浏览器表格或 CLI 输出、JSON discovery 保留列属性；kind e2e 使用同一列配置核对 OWNER 样式以及隐藏列不存在。
 

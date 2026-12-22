@@ -240,6 +240,39 @@ describe("KubernetesConsole", () => {
     expect(within(table).queryByRole("columnheader", { name: "OWNER" })).toBeNull();
   });
 
+  it("shows wide-only custom columns when the wide view is enabled", async () => {
+    const configuredResources = resources.map((resource) => resource.kind === "ConfigMap"
+      ? {
+        ...resource,
+        columns: [
+          { name: "NAME", path: "metadata.name" },
+          { name: "GPU", path: "data.gpu", wide: true },
+          { name: "PIN", path: "data.model", wide: true, always_visible: true },
+        ],
+      }
+      : resource) as unknown as ApiResource[];
+    vi.mocked(readKubeResources).mockResolvedValue(configuredResources);
+    render(<KubernetesConsole cluster="prod" defaultNamespace="training" />);
+    await screen.findByRole("row", { name: /trainer-7/ });
+    fireEvent.change(screen.getByRole("combobox", { name: "Kubernetes 资源" }), { target: { value: "core/v1/configmaps" } });
+    const table = await screen.findByRole("region", { name: "Kubernetes 资源表格" });
+    expect(within(table).queryByRole("columnheader", { name: "GPU" })).toBeNull();
+    expect(within(table).getByRole("columnheader", { name: "PIN" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "宽表格" }));
+    expect(within(table).getByRole("columnheader", { name: "GPU" })).toBeTruthy();
+  });
+
+  it("adds Kubernetes Pod wide columns to the default resource view", async () => {
+    render(<KubernetesConsole cluster="prod" defaultNamespace="training" />);
+    await screen.findByRole("row", { name: /trainer-7/ });
+    const table = screen.getByRole("region", { name: "Kubernetes 资源表格" });
+    expect(within(table).queryByRole("columnheader", { name: "节点" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "宽表格" }));
+    expect(within(table).getByRole("columnheader", { name: "节点" })).toBeTruthy();
+    expect(within(table).getByRole("columnheader", { name: "Pod IP" })).toBeTruthy();
+    expect(within(table).getByRole("columnheader", { name: "重启数" })).toBeTruthy();
+  });
+
   it("sorts the loaded resource table by a column in both directions", async () => {
     vi.mocked(readKubeResourceList).mockImplementation(async (_cluster, resource) => ({
       items: resource.resource === "namespaces" ? [{ metadata: { name: "training" } }]
@@ -348,6 +381,36 @@ describe("KubernetesConsole", () => {
     expect(deleteKubeResource).toHaveBeenCalledWith("prod", resources[1], "trainer-7", "training", "pod-uid-7");
     expect(deleteKubeResource).toHaveBeenCalledWith("prod", resources[1], "trainer-8", "training", "pod-uid-8");
     expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("2 个 Kubernetes 对象"));
+  });
+
+  it("keeps selections across loaded Kubernetes API pages", async () => {
+    const firstPod = { ...pod, metadata: { ...pod.metadata, uid: "pod-uid-page-1" } };
+    const secondPod = {
+      apiVersion: "v1", kind: "Pod",
+      metadata: { name: "trainer-8", namespace: "training", uid: "pod-uid-page-2" },
+      status: { phase: "Pending" },
+    };
+    vi.mocked(readKubeResourceList).mockImplementation(async (_cluster, resource, query) => {
+      if (resource.resource === "namespaces") return {
+        items: [{ metadata: { name: "training" } }], continue_token: null, resource_version: null,
+      };
+      if (resource.resource === "pods") return query?.continue_token ? {
+        items: [secondPod], continue_token: null, resource_version: "13",
+      } : { items: [firstPod], continue_token: "page-2", resource_version: "12" };
+      return { items: [], continue_token: null, resource_version: null };
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<KubernetesConsole cluster="prod" defaultNamespace="training" />);
+    await screen.findByRole("row", { name: /trainer-7/ });
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择 trainer-7" }));
+    fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+    await screen.findByRole("row", { name: /trainer-8 training Pending/ });
+    expect(screen.getByRole("button", { name: "删除已选择（1）" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择 trainer-8" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除已选择（2）" }));
+    await waitFor(() => expect(deleteKubeResource).toHaveBeenCalledTimes(2));
+    expect(deleteKubeResource).toHaveBeenCalledWith("prod", resources[1], "trainer-7", "training", "pod-uid-page-1");
+    expect(deleteKubeResource).toHaveBeenCalledWith("prod", resources[1], "trainer-8", "training", "pod-uid-page-2");
   });
 
   it("keeps failed bulk-delete objects selected for retry", async () => {

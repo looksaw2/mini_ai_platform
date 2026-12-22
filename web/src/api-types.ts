@@ -48,6 +48,8 @@ export interface ResourceColumn {
   width?: number | null;
   align?: "left" | "center" | "right" | null;
   hidden?: boolean;
+  wide?: boolean;
+  always_visible?: boolean;
 }
 
 export interface ResourcePage {

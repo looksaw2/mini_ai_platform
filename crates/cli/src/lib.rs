@@ -710,8 +710,8 @@ where
                 .get("--output")
                 .cloned()
                 .unwrap_or_else(|| "table".into());
-            if !matches!(output.as_str(), "table" | "json" | "yaml") {
-                return Err("--output 只支持 table、json 或 yaml。".into());
+            if !matches!(output.as_str(), "table" | "wide" | "json" | "yaml") {
+                return Err("--output 只支持 table、wide、json 或 yaml。".into());
             }
             if parsed.flags.contains("--watch") && parsed.positional.len() > 1 {
                 return Err("--watch 仅支持资源列表查询，不能与 NAME 同时使用。".into());
@@ -2211,7 +2211,7 @@ fn editable_manifest_value(object: &serde_json::Value) -> CliResult<serde_json::
 
 fn print_help() {
     println!(
-        "mini-ai commands:\n  mini-ai login\n  mini-ai logout\n  mini-ai api-resources --cluster ID\n  mini-ai get RESOURCE [NAME] --cluster ID [-n NAMESPACE | -A] [-l SELECTOR] [--field-selector SELECTOR] [--sort-by .FIELD.PATH] [-o table|json|yaml] [-w]\n  mini-ai describe RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai events --cluster ID [-n NAMESPACE | -A] [--field-selector SELECTOR]\nmini-ai top nodes|pods --cluster ID [-n NAMESPACE | -A] [--containers]\n  mini-ai logs POD_NAME --cluster ID [-n NAMESPACE] [--container NAME | --all-containers] [--previous] [--timestamps] [--tail LINES] [-f]\n  mini-ai exec POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty] -- COMMAND [ARG...]\n  mini-ai attach POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty]\n  mini-ai port-forward TARGET LOCAL_PORT:REMOTE_PORT --cluster ID [-n NAMESPACE] [--address 127.0.0.1]\n  TARGET: pod/NAME, service/NAME, deployment/NAME, statefulset/NAME, daemonset/NAME, replicaset/NAME\n  mini-ai scale RESOURCE NAME --cluster ID --replicas COUNT [-n NAMESPACE]\n  mini-ai restart RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai trigger cronjobs NAME --cluster ID [-n NAMESPACE]\n  mini-ai cordon NODE --cluster ID\n  mini-ai uncordon NODE --cluster ID\n  mini-ai drain NODE --cluster ID [--force] [--delete-emptydir-data]\n  mini-ai apply --cluster ID --file manifest.yaml [-n NAMESPACE]\n  mini-ai edit RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai copy RESOURCE SOURCE_NAME NEW_NAME --cluster ID [-n NAMESPACE]\n  mini-ai delete RESOURCE NAME [NAME...] --cluster ID [-n NAMESPACE] [-y]\n  mini-ai submit --cluster ID --file workload.yaml [--request-id UUID]\n  mini-ai status --cluster ID --task UUID\n\nEnvironment: MINI_AI_API_URL, OIDC_ISSUER_URL, OIDC_CLI_CLIENT_ID, MINI_AI_ACCESS_TOKEN (optional)"
+        "mini-ai commands:\n  mini-ai login\n  mini-ai logout\n  mini-ai api-resources --cluster ID\n  mini-ai get RESOURCE [NAME] --cluster ID [-n NAMESPACE | -A] [-l SELECTOR] [--field-selector SELECTOR] [--sort-by .FIELD.PATH] [-o table|wide|json|yaml] [-w]\n  mini-ai describe RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai events --cluster ID [-n NAMESPACE | -A] [--field-selector SELECTOR]\nmini-ai top nodes|pods --cluster ID [-n NAMESPACE | -A] [--containers]\n  mini-ai logs POD_NAME --cluster ID [-n NAMESPACE] [--container NAME | --all-containers] [--previous] [--timestamps] [--tail LINES] [-f]\n  mini-ai exec POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty] -- COMMAND [ARG...]\n  mini-ai attach POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty]\n  mini-ai port-forward TARGET LOCAL_PORT:REMOTE_PORT --cluster ID [-n NAMESPACE] [--address 127.0.0.1]\n  TARGET: pod/NAME, service/NAME, deployment/NAME, statefulset/NAME, daemonset/NAME, replicaset/NAME\n  mini-ai scale RESOURCE NAME --cluster ID --replicas COUNT [-n NAMESPACE]\n  mini-ai restart RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai trigger cronjobs NAME --cluster ID [-n NAMESPACE]\n  mini-ai cordon NODE --cluster ID\n  mini-ai uncordon NODE --cluster ID\n  mini-ai drain NODE --cluster ID [--force] [--delete-emptydir-data]\n  mini-ai apply --cluster ID --file manifest.yaml [-n NAMESPACE]\n  mini-ai edit RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai copy RESOURCE SOURCE_NAME NEW_NAME --cluster ID [-n NAMESPACE]\n  mini-ai delete RESOURCE NAME [NAME...] --cluster ID [-n NAMESPACE] [-y]\n  mini-ai submit --cluster ID --file workload.yaml [--request-id UUID]\n  mini-ai status --cluster ID --task UUID\n\nEnvironment: MINI_AI_API_URL, OIDC_ISSUER_URL, OIDC_CLI_CLIENT_ID, MINI_AI_ACCESS_TOKEN (optional)"
     );
     println!("  mini-ai xray RESOURCE NAME --cluster ID [-n NAMESPACE] [--depth 1..4]");
     println!("  mini-ai used-by RESOURCE NAME --cluster ID [-n NAMESPACE]");
@@ -2502,6 +2502,10 @@ struct ResourceColumnView {
     align: Option<String>,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
+    wide: bool,
+    #[serde(default)]
+    always_visible: bool,
 }
 
 #[derive(Deserialize)]
@@ -3462,42 +3466,43 @@ fn print_resources_with_columns(
     match output {
         "json" => println!("{}", serde_json::to_string_pretty(items)?),
         "yaml" => println!("{}", yaml_serde::to_string(items)?),
-        _ => print!("{}", render_resource_table(items, columns)),
+        _ => print!(
+            "{}",
+            render_resource_table(items, columns, output == "wide")
+        ),
     }
     Ok(())
 }
 
-fn render_resource_table(items: &[serde_json::Value], columns: &[ResourceColumnView]) -> String {
+fn render_resource_table(
+    items: &[serde_json::Value],
+    columns: &[ResourceColumnView],
+    wide: bool,
+) -> String {
+    let kind = items
+        .first()
+        .and_then(|item| item["kind"].as_str())
+        .unwrap_or("");
     if columns.is_empty() {
-        let mut output = String::from("NAME\tNAMESPACE\tSTATUS\tAGE\n");
-        for item in items {
-            let metadata = &item["metadata"];
-            let name = metadata["name"].as_str().unwrap_or("?");
-            let namespace = metadata["namespace"].as_str().unwrap_or("-");
-            let status = item["status"]["phase"]
-                .as_str()
-                .or_else(|| {
-                    item["status"]["conditions"]
-                        .as_array()
-                        .and_then(|conditions| {
-                            conditions
-                                .iter()
-                                .find(|condition| condition["status"] == "True")
-                                .and_then(|condition| condition["type"].as_str())
-                        })
-                })
-                .unwrap_or("-");
-            let age = metadata["creationTimestamp"].as_str().unwrap_or("-");
-            output.push_str(&format!("{name}\t{namespace}\t{status}\t{age}\n"));
-        }
-        return output;
+        return render_default_resource_table(items, wide, kind);
     }
-    let visible = columns
+    let mut visible = columns
         .iter()
-        .filter(|column| !column.hidden)
+        .filter(|column| !column.hidden && (!column.wide || wide || column.always_visible))
+        .cloned()
         .collect::<Vec<_>>();
+    if wide {
+        for column in default_wide_columns(kind) {
+            if !visible
+                .iter()
+                .any(|current| current.name == column.name || current.path == column.path)
+            {
+                visible.push(column);
+            }
+        }
+    }
     if visible.is_empty() {
-        return String::new();
+        return render_default_resource_table(items, wide, kind);
     }
     if visible
         .iter()
@@ -3571,6 +3576,88 @@ fn render_resource_table(items: &[serde_json::Value], columns: &[ResourceColumnV
         output.push('\n');
     }
     output
+}
+
+fn render_default_resource_table(items: &[serde_json::Value], wide: bool, kind: &str) -> String {
+    let extra = if wide {
+        default_wide_columns(kind)
+    } else {
+        Vec::new()
+    };
+    let mut headers = vec!["NAME", "NAMESPACE", "STATUS", "AGE"];
+    headers.extend(extra.iter().map(|column| column.name.as_str()));
+    let mut output = format!("{}\n", headers.join("\t"));
+    for item in items {
+        let metadata = &item["metadata"];
+        let name = metadata["name"].as_str().unwrap_or("?");
+        let namespace = metadata["namespace"].as_str().unwrap_or("-");
+        let status = item["status"]["phase"]
+            .as_str()
+            .or_else(|| {
+                item["status"]["conditions"]
+                    .as_array()
+                    .and_then(|conditions| {
+                        conditions
+                            .iter()
+                            .find(|condition| condition["status"] == "True")
+                            .and_then(|condition| condition["type"].as_str())
+                    })
+            })
+            .unwrap_or("-");
+        let age = metadata["creationTimestamp"].as_str().unwrap_or("-");
+        let mut values = vec![
+            name.to_owned(),
+            namespace.to_owned(),
+            status.to_owned(),
+            age.to_owned(),
+        ];
+        values.extend(
+            extra
+                .iter()
+                .map(|column| json_column_value(item, &column.path)),
+        );
+        output.push_str(&format!("{}\n", values.join("\t")));
+    }
+    output
+}
+
+fn default_wide_columns(kind: &str) -> Vec<ResourceColumnView> {
+    let definitions = match kind {
+        "Pod" => vec![
+            ("NODE", ".spec.nodeName"),
+            ("POD-IP", ".status.podIP"),
+            ("RESTARTS", ".status.containerStatuses[0].restartCount"),
+        ],
+        "Service" => vec![
+            ("TYPE", ".spec.type"),
+            ("CLUSTER-IP", ".spec.clusterIP"),
+            ("PORTS", ".spec.ports[0].port"),
+        ],
+        "Deployment" | "StatefulSet" | "ReplicaSet" | "DaemonSet" => vec![
+            ("READY", ".status.readyReplicas"),
+            ("UP-TO-DATE", ".status.updatedReplicas"),
+            ("AVAILABLE", ".status.availableReplicas"),
+        ],
+        "Node" => vec![
+            ("VERSION", ".status.nodeInfo.kubeletVersion"),
+            ("CPU", ".status.capacity.cpu"),
+            ("MEMORY", ".status.capacity.memory"),
+        ],
+        _ => vec![("UID", ".metadata.uid"), ("LABELS", ".metadata.labels")],
+    };
+    definitions
+        .into_iter()
+        .map(|(name, path)| ResourceColumnView {
+            name: name.into(),
+            path: path.into(),
+            namespace: None,
+            width: None,
+            align: None,
+            hidden: false,
+            wide: true,
+            always_visible: false,
+        })
+        .collect()
 }
 
 fn pad_column(value: &str, width: usize, align: Option<&str>) -> String {
@@ -3845,58 +3932,7 @@ async fn watch_resource_stream(
             if event["type"] == "BOOKMARK" {
                 continue;
             }
-            match output {
-                "json" => println!("{}", serde_json::to_string(&event)?),
-                "yaml" => print!("{}", yaml_serde::to_string(&event)?),
-                _ => {
-                    if !header {
-                        if columns.is_empty() {
-                            println!("TYPE\tNAME\tNAMESPACE\tSTATUS");
-                        } else {
-                            println!(
-                                "TYPE\t{}",
-                                columns
-                                    .iter()
-                                    .map(|column| column.name.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("\t")
-                            );
-                        }
-                        header = true;
-                    }
-                    let object = &event["object"];
-                    if columns.is_empty() {
-                        let status = object["status"]["phase"]
-                            .as_str()
-                            .or_else(|| {
-                                object["status"]["conditions"].as_array().and_then(|items| {
-                                    items
-                                        .iter()
-                                        .find(|condition| condition["status"] == "True")
-                                        .and_then(|condition| condition["type"].as_str())
-                                })
-                            })
-                            .unwrap_or("-");
-                        println!(
-                            "{}\t{}\t{}\t{}",
-                            event["type"].as_str().unwrap_or("EVENT"),
-                            object["metadata"]["name"].as_str().unwrap_or("?"),
-                            object["metadata"]["namespace"].as_str().unwrap_or("-"),
-                            status,
-                        );
-                    } else {
-                        println!(
-                            "{}\t{}",
-                            event["type"].as_str().unwrap_or("EVENT"),
-                            columns
-                                .iter()
-                                .map(|column| json_column_value(object, &column.path))
-                                .collect::<Vec<_>>()
-                                .join("\t")
-                        );
-                    }
-                }
-            }
+            print_watch_event(&event, output, columns, &mut header)?;
         }
     }
     if !pending.iter().all(u8::is_ascii_whitespace) {
@@ -3911,29 +3947,41 @@ async fn watch_resource_stream(
         if let Some(version) = event["object"]["metadata"]["resourceVersion"].as_str() {
             cursor = Some(version.to_owned());
         }
-        match output {
-            "json" => println!("{}", serde_json::to_string(&event)?),
-            "yaml" => print!("{}", yaml_serde::to_string(&event)?),
-            _ if columns.is_empty() => println!(
-                "{}\t{}\t{}\t-",
-                event["type"].as_str().unwrap_or("EVENT"),
-                event["object"]["metadata"]["name"].as_str().unwrap_or("?"),
-                event["object"]["metadata"]["namespace"]
-                    .as_str()
-                    .unwrap_or("-")
-            ),
-            _ => println!(
-                "{}\t{}",
-                event["type"].as_str().unwrap_or("EVENT"),
-                columns
-                    .iter()
-                    .map(|column| json_column_value(&event["object"], &column.path))
-                    .collect::<Vec<_>>()
-                    .join("\t")
-            ),
+        if event["type"] != "BOOKMARK" {
+            print_watch_event(&event, output, columns, &mut header)?;
         }
     }
     Ok(cursor)
+}
+
+fn print_watch_event(
+    event: &serde_json::Value,
+    output: &str,
+    columns: &[ResourceColumnView],
+    header: &mut bool,
+) -> CliResult<()> {
+    match output {
+        "json" => println!("{}", serde_json::to_string(event)?),
+        "yaml" => print!("{}", yaml_serde::to_string(event)?),
+        _ => {
+            let rendered = render_resource_table(
+                std::slice::from_ref(&event["object"]),
+                columns,
+                output == "wide",
+            );
+            let mut lines = rendered.lines();
+            if let Some(columns) = lines.next()
+                && !*header
+            {
+                println!("TYPE\t{columns}");
+                *header = true;
+            }
+            if let Some(values) = lines.next() {
+                println!("{}\t{values}", event["type"].as_str().unwrap_or("EVENT"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn print_resource(item: &serde_json::Value, output: &str) -> CliResult<()> {
@@ -3947,7 +3995,7 @@ fn print_resource_with_columns(
 ) -> CliResult<()> {
     match output {
         "json" | "yaml" => println!("{}", render_resource(item, output)?),
-        _ => print_resources_with_columns(std::slice::from_ref(item), "table", columns)?,
+        _ => print_resources_with_columns(std::slice::from_ref(item), output, columns)?,
     }
     Ok(())
 }
@@ -4438,6 +4486,10 @@ mod tests {
             Command::Get { sort_by: Some(path), .. } if path == ".metadata.name"
         ));
         assert!(matches!(
+            parse_args(["get", "pods", "--cluster", "prod", "-o", "wide"]).unwrap(),
+            Command::Get { output, .. } if output == "wide"
+        ));
+        assert!(matches!(
             parse_args(["get", "pods", "--cluster", "prod", "-w"]).unwrap(),
             Command::Get { watch: true, .. }
         ));
@@ -4472,6 +4524,8 @@ mod tests {
                 width: None,
                 align: None,
                 hidden: false,
+                wide: false,
+                always_visible: false,
             },
             ResourceColumnView {
                 name: "NODE".into(),
@@ -4480,6 +4534,8 @@ mod tests {
                 width: None,
                 align: None,
                 hidden: false,
+                wide: false,
+                always_visible: false,
             },
             ResourceColumnView {
                 name: "IMAGE".into(),
@@ -4488,10 +4544,12 @@ mod tests {
                 width: None,
                 align: None,
                 hidden: false,
+                wide: false,
+                always_visible: false,
             },
         ];
         assert_eq!(
-            render_resource_table(&items, &columns),
+            render_resource_table(&items, &columns, false),
             "NAME\tNODE\tIMAGE\ntrainer\tworker-a\ttrainer:v2\n"
         );
     }
@@ -4508,10 +4566,49 @@ mod tests {
             {"name": "TOKEN", "path": ".data.token", "hidden": true}
         ]))
         .unwrap();
-        let output = render_resource_table(&items, &columns);
+        let output = render_resource_table(&items, &columns, false);
         assert_eq!(output, "   GPU\n     2\n");
         assert!(!output.contains("TOKEN"));
         assert!(!output.contains("must-not-display"));
+    }
+
+    #[test]
+    fn custom_resource_columns_support_wide_only_and_always_visible_columns() {
+        let items = vec![serde_json::json!({
+            "metadata": {"name": "trainer", "labels": {"gpu": "4"}}
+        })];
+        let columns: Vec<ResourceColumnView> = serde_json::from_value(serde_json::json!([
+            {"name": "NAME", "path": ".metadata.name"},
+            {"name": "GPU", "path": ".metadata.labels.gpu", "wide": true},
+            {"name": "PIN", "path": ".metadata.name", "wide": true, "always_visible": true}
+        ]))
+        .unwrap();
+        assert_eq!(
+            render_resource_table(&items, &columns, false),
+            "NAME\tPIN\ntrainer\ttrainer\n"
+        );
+        assert_eq!(
+            render_resource_table(&items, &columns, true),
+            "NAME\tGPU\tPIN\tUID\tLABELS\ntrainer\t4\ttrainer\t-\t{\"gpu\":\"4\"}\n"
+        );
+    }
+
+    #[test]
+    fn default_wide_table_adds_pod_node_ip_and_restart_columns() {
+        let items = vec![serde_json::json!({
+            "kind": "Pod",
+            "metadata": {"name": "trainer", "namespace": "training"},
+            "spec": {"nodeName": "gpu-a"},
+            "status": {
+                "phase": "Running",
+                "podIP": "10.0.0.7",
+                "containerStatuses": [{"restartCount": 2}]
+            }
+        })];
+        assert_eq!(
+            render_resource_table(&items, &[], true),
+            "NAME\tNAMESPACE\tSTATUS\tAGE\tNODE\tPOD-IP\tRESTARTS\ntrainer\ttraining\tRunning\t-\tgpu-a\t10.0.0.7\t2\n"
+        );
     }
 
     #[test]

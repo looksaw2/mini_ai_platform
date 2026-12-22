@@ -242,6 +242,9 @@ test("Kubernetes resource browser discovers, applies and deletes a ConfigMap", a
   await expect(ownerHeader).toHaveCSS("text-align", "right");
   await expect(page.getByRole("columnheader", { name: /HIDDEN/ })).toHaveCount(0);
   await expect(page.getByRole("columnheader", { name: "GLOBAL" })).toHaveCount(0);
+  await expect(page.getByRole("columnheader", { name: "WIDE" })).toHaveCount(0);
+  await page.getByRole("button", { name: "宽表格" }).click();
+  await expect(page.getByRole("columnheader", { name: "WIDE" })).toBeVisible();
   await page.getByRole("textbox", { name: "对象 YAML" }).fill(`apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ${name}\n  namespace: ${required("E2E_JOB_NAMESPACE")}\n  labels:\n    e2e-run: ${name}\ndata:\n  owner: browser-test\n`);
   const applied = page.waitForResponse((response) =>
     response.url().includes(`/resources/core/v1/configmaps`) && response.request().method() === "PUT");

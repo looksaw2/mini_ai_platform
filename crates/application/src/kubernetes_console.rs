@@ -74,6 +74,14 @@ pub struct ResourceColumn {
     pub align: Option<String>,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wide: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub always_visible: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

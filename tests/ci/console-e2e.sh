@@ -293,6 +293,7 @@ print(json.dumps({env["E2E_JOB_CLUSTER"]: {
         {"name": "GLOBAL", "path": ".metadata.namespace"},
         {"name": "NAME", "path": ".metadata.name", "namespace": env["E2E_JOB_NAMESPACE"], "width": 30, "align": "left"},
         {"name": "OWNER", "path": ".data.owner", "namespace": env["E2E_JOB_NAMESPACE"], "width": 24, "align": "right"},
+        {"name": "WIDE", "path": ".metadata.namespace", "namespace": env["E2E_JOB_NAMESPACE"], "wide": True},
         {"name": "HIDDEN", "path": ".metadata.uid", "namespace": env["E2E_JOB_NAMESPACE"], "hidden": True}
     ]},
     "node_locations": {
@@ -418,6 +419,13 @@ if grep -q 'HIDDEN' <<<"$custom_columns"; then
 fi
 if grep -q 'GLOBAL' <<<"$custom_columns"; then
   printf 'CLI did not select the namespace-specific custom view.\n' >&2
+  exit 1
+fi
+wide_columns="$("$cli_binary" get configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -o wide)"
+grep -q '^NAME[[:space:]]\+OWNER[[:space:]]\+WIDE' <<<"$wide_columns"
+grep -q "$E2E_JOB_NAMESPACE" <<<"$wide_columns"
+if grep -q 'GLOBAL' <<<"$wide_columns"; then
+  printf 'CLI wide view leaked the global custom view.\n' >&2
   exit 1
 fi
 printf 'CLI sorted filtered ConfigMaps and rendered namespace-specific NAME/OWNER columns.\n'
