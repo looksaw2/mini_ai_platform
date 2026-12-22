@@ -38,6 +38,20 @@ it("submits a bounded simulated task priority", () => {
   expect(submit).toHaveBeenCalledExactlyOnceWith({ name: "train", gpu_count: 1, priority: 12 });
 });
 
+it("includes the node failure retry policy only when selected for a simulated task", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);
+  fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "retry-me" } });
+  fireEvent.click(screen.getByLabelText("节点故障后重试一次"));
+  fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({
+    name: "retry-me",
+    gpu_count: 1,
+    priority: 0,
+    retry_on_node_failure: true,
+  });
+});
+
 it("submits hard accelerator model, memory, and node label constraints", () => {
   const submit = vi.fn();
   render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);

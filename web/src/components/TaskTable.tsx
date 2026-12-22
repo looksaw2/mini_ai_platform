@@ -64,6 +64,9 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnl
                   {[task.model, task.resource_name, task.min_memory_mib ? `${Math.round(task.min_memory_mib / 1024)} GiB/卡` : undefined,
                     ...Object.entries(task.required_labels ?? {}).map(([key, value]) => `${key}=${value}`)].filter(Boolean).join(" · ")}
                 </span>}
+                {(task.attempt_count !== undefined || task.retry_on_node_failure || task.failure_reason) && <span className="mt-1 block font-normal text-xs text-muted">
+                  尝试 {task.attempt_count ?? (task.retry_on_node_failure ? 1 : 0)} 次{task.retry_on_node_failure ? " · 节点故障可重试" : ""}{task.failure_reason ? " · 上次失败：节点不可用" : ""}
+                </span>}
               </th>
               <td className={cell}><span className="rounded-full bg-canvas px-2 py-1 text-xs text-muted">{task.kind ?? "模拟任务"}</span></td>
               <td className={`${cell} tabular-nums`}>{task.gpu_count}</td>

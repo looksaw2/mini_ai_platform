@@ -133,6 +133,7 @@ pub struct ValidatedSubmit {
     pub gpu_count: u16,
     pub priority: i16,
     pub accelerator: AcceleratorRequest,
+    pub retry_on_node_failure: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -205,6 +206,7 @@ pub fn validate_submit_with_accelerator(
         gpu_count: checked.gpu_count as u16,
         priority: priority as i16,
         accelerator,
+        retry_on_node_failure: false,
     })
 }
 
@@ -275,6 +277,7 @@ mod submit_tests {
                 gpu_count: 4,
                 priority: 0,
                 accelerator: AcceleratorRequest::default(),
+                retry_on_node_failure: false,
             })
         );
     }
@@ -356,6 +359,12 @@ pub enum TaskStatus {
     Running,
     Completed,
     Canceled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureReason {
+    NodeUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,7 +390,9 @@ pub fn decide_end(status: TaskStatus, action: FinishAction) -> EndDecision {
         (TaskStatus::Completed, FinishAction::Complete)
         | (TaskStatus::Canceled, FinishAction::Cancel) => EndDecision::AlreadyApplied,
         (TaskStatus::Completed, FinishAction::Cancel)
-        | (TaskStatus::Canceled, FinishAction::Complete) => EndDecision::Conflict,
+        | (TaskStatus::Canceled, FinishAction::Complete)
+        | (TaskStatus::Failed, FinishAction::Complete)
+        | (TaskStatus::Failed, FinishAction::Cancel) => EndDecision::Conflict,
     }
 }
 
@@ -414,12 +425,14 @@ mod lifecycle_tests {
 fn finished_task_decision_matrix() {
     use EndDecision::{AlreadyApplied, Conflict};
     use FinishAction::{Cancel, Complete};
-    use TaskStatus::{Canceled, Completed};
+    use TaskStatus::{Canceled, Completed, Failed};
     for (status, action, expected) in [
         (Completed, Complete, AlreadyApplied),
         (Completed, Cancel, Conflict),
         (Canceled, Complete, Conflict),
         (Canceled, Cancel, AlreadyApplied),
+        (Failed, Complete, Conflict),
+        (Failed, Cancel, Conflict),
     ] {
         assert_eq!(
             decide_end(status, action),
@@ -439,6 +452,9 @@ pub struct Task {
     pub queue_seq: i64,
     pub status: TaskStatus,
     pub assigned_node_id: Option<NodeId>,
+    pub retry_on_node_failure: bool,
+    pub attempt_count: u16,
+    pub failure_reason: Option<FailureReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,9 +474,8 @@ pub enum InvariantError {
 impl Task {
     pub fn validate_assignment(&self) -> Result<(), InvariantError> {
         match (self.status, self.assigned_node_id.as_ref()) {
-            (TaskStatus::Running | TaskStatus::Completed, None) | (TaskStatus::Queued, Some(_)) => {
-                Err(InvariantError::InvalidTaskNode)
-            }
+            (TaskStatus::Running | TaskStatus::Completed | TaskStatus::Failed, None)
+            | (TaskStatus::Queued, Some(_)) => Err(InvariantError::InvalidTaskNode),
             _ => Ok(()),
         }
     }
@@ -496,6 +511,9 @@ mod allocation_tests {
             queue_seq: 1,
             status,
             assigned_node_id,
+            retry_on_node_failure: false,
+            attempt_count: 0,
+            failure_reason: None,
         }
     }
 

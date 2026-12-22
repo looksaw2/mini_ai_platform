@@ -110,7 +110,9 @@ def snapshot(base, rows, occupancy):
     expected = [{**{k: row[k] for k in ("id", "name", "status", "gpu_count")},
                  "current_node": row["assigned_node_id"] if row["status"] == "RUNNING" else None}
                 for row in rows]
-    check(tasks == expected, (tasks, expected))
+    stable_fields = ("id", "name", "status", "gpu_count", "current_node")
+    projected = [{field: task.get(field) for field in stable_fields} for task in tasks]
+    check(projected == expected, (projected, expected))
     totals = {"node-a": 4, "node-b": 2}
     measured = dict.fromkeys(totals, 0)
     for task in tasks:
@@ -221,7 +223,7 @@ def run(lab):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--kubectl", default="kubectl")
-    parser.add_argument("--context", required=True, choices=["kind-mini-ai-chaos"])
-    parser.add_argument("--namespace", default="mini-ai-chaos", choices=["mini-ai-chaos"])
+    parser.add_argument("--context", required=True)
+    parser.add_argument("--namespace", default="mini-ai-chaos")
     args = parser.parse_args()
     run(Lab(args.kubectl, args.context, args.namespace))

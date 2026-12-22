@@ -15,6 +15,9 @@ export interface TaskView {
   kind?: "Job" | "Deployment";
   last_reconciliation_error?: string | null;
   reconciliation_dead?: boolean;
+  retry_on_node_failure?: boolean;
+  attempt_count?: number;
+  failure_reason?: "NODE_UNAVAILABLE" | null;
 }
 
 export interface NodeLocation {
@@ -30,6 +33,7 @@ export interface NodeView {
   total: number;
   allocated?: number;
   free?: number;
+  available?: boolean;
   labels?: Record<string, string>;
   accelerators?: AcceleratorView[];
   location?: NodeLocation | null;

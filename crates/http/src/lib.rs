@@ -56,6 +56,10 @@ fn simulated_routes(
             put(inventory::put).delete(inventory::remove),
         )
         .route("/nodes", put(inventory::put_manifest))
+        .route(
+            "/nodes/{name}/availability",
+            put(inventory::set_availability),
+        )
         .layer(axum::Extension(tasks::SimulationResource(resource)))
         .with_state(store)
 }

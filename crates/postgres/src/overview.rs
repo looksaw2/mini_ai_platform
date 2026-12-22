@@ -11,6 +11,7 @@ use crate::{database_error, mutations::TaskRow};
 #[derive(Deserialize)]
 struct NodeUsage {
     id: String,
+    active: bool,
     capacity: u16,
     allocated: i64,
     labels: BTreeMap<String, String>,
@@ -39,6 +40,7 @@ impl TryFrom<NodeUsage> for NodeCapacity {
         let allocated = u16::try_from(row.allocated).map_err(|_| StoreError::Invariant)?;
         Ok(Self {
             id: row.id.parse().map_err(|_| StoreError::Invariant)?,
+            available: row.active,
             total: row.capacity,
             allocated,
             free: row
@@ -77,7 +79,7 @@ pub(crate) async fn snapshot(pool: &PgPool) -> Result<Snapshot, StoreError> {
                     FROM tasks WHERE status = 'RUNNING'
                     GROUP BY assigned_node_id
                  ), node_usage AS (
-                    SELECT nodes.id, nodes.capacity, coalesce(usage_by_node.allocated, 0) AS allocated,
+                    SELECT nodes.id, nodes.active, nodes.capacity, coalesce(usage_by_node.allocated, 0) AS allocated,
                            nodes.labels,
                            coalesce((
                              SELECT jsonb_agg(to_jsonb(pool) ORDER BY pool.resource_name, pool.model, pool.memory_mib)
@@ -94,7 +96,7 @@ pub(crate) async fn snapshot(pool: &PgPool) -> Result<Snapshot, StoreError> {
                            nodes.location_label, nodes.location_region, nodes.location_zone,
                            nodes.latitude_microdegrees, nodes.longitude_microdegrees
                     FROM nodes LEFT JOIN usage_by_node ON usage_by_node.assigned_node_id = nodes.id
-                    WHERE nodes.active
+                    WHERE NOT nodes.removed
                  )
                  SELECT
                     (SELECT coalesce(jsonb_agg(to_jsonb(tasks) ORDER BY queue_seq), '[]'::jsonb)

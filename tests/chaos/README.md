@@ -47,6 +47,19 @@ kind delete cluster --name mini-ai-chaos --kubeconfig "$KUBECONFIG"
 
 本轮覆盖已受理任务在 Pod 杀死和数据库网络断连后的保留，以及恢复后的分配。这次断连窗口内发送的是只读请求。写入已提交但回包丢失的重试见下节。使用的是网络分区，PostgreSQL Pod 未被删除。当前实验未使用物理 GPU，也未覆盖数据库持久卷丢失。
 
+## 节点故障恢复验收
+
+`tests/ci/node-failure-kind-acceptance.sh` 使用临时 kind 集群，为两个 worker 声明 4 和 2 个模拟 GPU 资源。它先把一个长运行 Job 调度到 node-a，停止对应的 Docker worker 容器，确认 Kubernetes 将节点标记为 NotReady，并等待 Job 在 node-b 创建替代 Pod。验收检查 Job UID 未变、旧 Pod UID 已消失、替代 Pod 运行在另一个节点，且任一时刻最多只有一个运行中的 GPU Pod；最后重新启动 worker 并确认节点恢复 Ready。
+
+```sh
+CI_KIND_NODE_IMAGE=kindest/node:v1.37.0 \
+CI_JOB_IMAGE=busybox:1.37.0 \
+KUBECTL=/tmp/mini-ai-e2e-tools/kubectl \
+bash tests/ci/node-failure-kind-acceptance.sh
+```
+
+该 kind 验收验证 Kubernetes Job/Pod 的节点故障恢复。模拟集群的任务 attempt、事务性 GPU 释放、队列恢复和并发竞争由 `crates/server/tests/transactions.rs` 与 `http_tasks.rs` 的真实 PostgreSQL 验收覆盖；两个测试层分别检查平台模拟状态和 Kubernetes 原生 workload 状态。
+
 ## 已提交但回包丢失后的重试
 
 本组在同一个 kind 集群创建单独的 `mini-ai-retry` 命名空间、数据库和两副本 API。先提交验收脚本，再部署夹具。本组只会清理专用数据库的任务表。原 `mini-ai-chaos` 验收数据不参与重试。

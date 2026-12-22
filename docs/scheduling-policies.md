@@ -25,12 +25,17 @@ cargo run --locked -p mini_ai_platform
 | `SCHEDULER_RECONCILE_INTERVAL_MS` | `100` | 正整数毫秒。控制锁竞争后的队列重试及到期检查。全局锁配合手动完成时只需启动和写入时调度。 |
 | `SIM_EXECUTION_MODE` | `manual` | `manual` 手动完成或取消。 `timed` 还会自动完成到期任务。模拟 Job 和 Deployment 都遵循这一约定。 |
 | `SIM_TASK_DURATION_MS` | `60000` | 正整数毫秒，进入 RUNNING 时才设置截止时间。实际完成还取决于轮询和事务耗时。 |
+| `SIM_NODE_FAILURE_RETRY_COUNT` | `1` | `0` 到 `10`。模拟节点故障时，最多为显式启用 `retry_on_node_failure` 的任务重新安排这么多次；超过预算后任务转为 `FAILED`。 |
 | `SIM_GPU_RESOURCE` | `auto` | 兼容模式汇总名称含 gpu 的资源，不区分大小写。指定完整扩展资源名如 `vendor.test/accel` 时仅统计该键。两种 YAML 示例随所选集群更新。 |
 | `WEB_REFRESH_INTERVAL_MS` | `0` | 0 保留初次加载、手动刷新和操作后刷新。1 到 2147483647 表示每次读取结束后等待的毫秒数。切换集群会取消旧定时器，写入期间暂停轮询。 |
 
 未设置的值采用默认策略。非法枚举、空策略字符串、非法时长或超出浏览器定时器范围的刷新间隔会使 API 启动失败，并指出变量名。使用 [Compose](../deployment/docker/README.md) 或 [Kubernetes](../deployment/kubernetes/configmap.yaml) 时也由 API 读取这些变量。浏览器通过集群目录获得刷新间隔和 GPU 资源名，页面重新加载即可取新值，无需重新打包 Web。
 
 ## 一致性与取舍
+
+管理员可在 Web 的“管理模拟节点”区域下线或恢复一个模拟节点。下线操作会在一个 PostgreSQL 事务中停止新分配、释放受影响任务的卡并按重试策略重新排队或标记失败，然后立即调度队列。恢复节点时会重新加入调度并尝试启动队首任务。提交任务时默认不重试；Web 表单可勾选“节点故障后自动重试”，CLI 表单可传 `--retry-on-node-failure`。尝试次数只在一次新分配成功进入运行时增加。
+
+真实 Kubernetes 节点不能通过模拟节点编辑器改容量或状态。Job 和 Deployment 由 Kubernetes 控制器恢复；平台通过已观察到的 workload 和 Pod 状态更新任务，不根据单次节点心跳缺失就释放 Kubernetes GPU 资源。相关可复现实测记录见 [M15 节点故障验收](../tests/chaos/node-failure-results.md)。
 
 - 多个副本必须使用一致的配置。变更政策时先暂停写入并停止旧副本，统一配置后启动新副本。不要让两套不同的调度器同时处理一个 schema。启动会重新扫描等待任务，已运行任务不因策略变更而迁移或抢占。
 - 有效优先级按 `priority + floor(wait_ms / SCHEDULER_PRIORITY_AGING_INTERVAL_MS)` 计算。例：priority `-5` 的任务等了 6 分钟，在默认 1 分钟 aging 下有效优先级为 `1`，会排在刚提交、priority 为 `0` 的任务之前；同分仍按 `queue_seq`。

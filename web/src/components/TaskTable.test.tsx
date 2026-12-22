@@ -32,3 +32,17 @@ it("updates a promoted task in place", () => {
   expect(within(screen.getAllByRole("row")[2]).getByText("node-b")).toBeTruthy();
   expect(screen.getAllByRole("row")).toHaveLength(5);
 });
+
+it("shows retry attempts and a readable node failure reason", () => {
+  render(<TaskTable tasks={[{
+    id: "retry",
+    name: "retrying",
+    gpu_count: 1,
+    status: "RUNNING",
+    current_node: "node-b",
+    retry_on_node_failure: true,
+    attempt_count: 2,
+    failure_reason: "NODE_UNAVAILABLE",
+  }]} busy={false} onAction={vi.fn()} />);
+  expect(screen.getByText("尝试 2 次 · 节点故障可重试 · 上次失败：节点不可用")).toBeTruthy();
+});

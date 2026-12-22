@@ -97,6 +97,12 @@ impl AppConfig {
             )?),
         };
         let duration_ms = number("SIM_TASK_DURATION_MS", 60_000)?;
+        let node_failure_retry_count = bounded_numeric_setting(
+            read("SIM_NODE_FAILURE_RETRY_COUNT"),
+            "SIM_NODE_FAILURE_RETRY_COUNT",
+            1,
+            10,
+        )? as u8;
         let task_duration_ms = match read("SIM_EXECUTION_MODE").as_deref() {
             None | Some("manual") => None,
             Some("timed") => Some(duration_ms),
@@ -165,6 +171,7 @@ impl AppConfig {
                 concurrency: scheduler_concurrency_strategy,
                 policy,
                 task_duration_ms,
+                node_failure_retry_count,
             },
             simulation_resource,
             refresh_interval_ms,
@@ -229,6 +236,25 @@ fn numeric_setting(
             .ok_or(ConfigError {
                 variable: name,
                 reason: "expected a positive integer",
+            }),
+    }
+}
+
+fn bounded_numeric_setting(
+    value: Option<String>,
+    variable: &'static str,
+    default: u32,
+    maximum: u32,
+) -> Result<u32, ConfigError> {
+    match value {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|parsed| *parsed <= maximum)
+            .ok_or(ConfigError {
+                variable,
+                reason: "expected an integer within the supported range",
             }),
     }
 }
@@ -425,5 +451,32 @@ mod tests {
             load("12000", "0").err().unwrap().to_string(),
             "SCHEDULER_MAX_BACKFILL_WAIT_MS: expected a positive integer"
         );
+    }
+
+    #[test]
+    fn node_failure_retry_budget_is_environment_configured_and_bounded() {
+        let load = |retry_count: Option<&str>| {
+            AppConfig::load(|name| match name {
+                "DATABASE_URL" => Some("postgres://user@db.example:5432/demo".into()),
+                "DB_SCHEMA" => Some("example".into()),
+                "BIND_ADDR" => Some("127.0.0.1:0".into()),
+                "SIM_NODE_FAILURE_RETRY_COUNT" => retry_count.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert_eq!(load(None).unwrap().scheduler.node_failure_retry_count, 1);
+        assert_eq!(
+            load(Some("0")).unwrap().scheduler.node_failure_retry_count,
+            0
+        );
+        assert_eq!(
+            load(Some("10")).unwrap().scheduler.node_failure_retry_count,
+            10
+        );
+        assert_eq!(
+            load(Some("11")).err().unwrap().to_string(),
+            "SIM_NODE_FAILURE_RETRY_COUNT: expected an integer within the supported range"
+        );
+        assert!(load(Some("once")).is_err());
     }
 }

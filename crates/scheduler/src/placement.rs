@@ -95,6 +95,7 @@ mod tests {
 
     fn generic_node(name: &str, total: u16, allocated: u16, free: u16) -> NodeCapacity {
         NodeCapacity {
+            available: true,
             id: name.parse().unwrap(),
             total,
             allocated,
@@ -149,6 +150,7 @@ mod tests {
     fn node(name: &str, zone: &str, pools: Vec<AcceleratorCapacity>) -> NodeCapacity {
         let total = pools.iter().map(|pool| pool.total).sum();
         NodeCapacity {
+            available: true,
             id: name.parse().unwrap(),
             total,
             allocated: 0,
@@ -258,6 +260,7 @@ mod scoring_tests {
 
     fn empty_a() -> NodeCapacity {
         NodeCapacity {
+            available: true,
             id: "node-a".parse().unwrap(),
             total: 4,
             allocated: 0,
@@ -276,6 +279,7 @@ mod scoring_tests {
     }
     fn empty_b() -> NodeCapacity {
         NodeCapacity {
+            available: true,
             id: "node-b".parse().unwrap(),
             total: 2,
             allocated: 0,
@@ -300,6 +304,7 @@ mod scoring_tests {
             Some("node-b".parse().unwrap())
         );
         let occupied_b = NodeCapacity {
+            available: true,
             allocated: 2,
             free: 0,
             accelerators: vec![AcceleratorCapacity {
@@ -321,6 +326,7 @@ mod scoring_tests {
     #[test]
     fn best_fit_tie_by_node_name() {
         let partial_a = NodeCapacity {
+            available: true,
             allocated: 2,
             free: 2,
             accelerators: vec![AcceleratorCapacity {
