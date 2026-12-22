@@ -43,8 +43,10 @@ spec:
             limits:
               nvidia.com/gpu: 1`;
 
-export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesCluster = false, onSelectKubernetes, onSubmit }: {
+export function SubmitForm({ busy, readOnly = false, gpuResource = "nvidia.com/gpu", workloadMode = "simulation", hasKubernetesCluster = false, onSelectKubernetes, onSubmit }: {
   busy: boolean;
+  readOnly?: boolean;
+  gpuResource?: string;
   workloadMode?: "simulation" | "kubernetes";
   hasKubernetesCluster?: boolean;
   onSelectKubernetes?: () => void;
@@ -59,6 +61,7 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
   const [mode, setMode] = useState<"form" | "yaml">("form");
   const [error, setError] = useState("");
   const yamlFileInput = useRef<HTMLInputElement>(null);
+  const disabled = busy || readOnly;
 
   async function loadYamlFile(file?: File) {
     if (!file) return;
@@ -90,7 +93,7 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (disabled) return;
     if (mode === "yaml") {
       if (!yaml.trim()) {
         setError("请粘贴 Job 或 Deployment YAML。");
@@ -116,6 +119,7 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
 
   return (
     <form className="space-y-3" onSubmit={submit} noValidate>
+      {readOnly && <p role="status" className="rounded-lg border border-line bg-canvas px-3 py-2 text-xs text-muted">此集群由服务端配置为只读，任务写入已停用。</p>}
       {workloadMode === "simulation" && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#b8c7ff] bg-[#f4f6ff] p-3.5">
           <div className="min-w-0">
@@ -123,7 +127,7 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
             <p className="mt-1 text-xs leading-5 text-[#53618d]">Mock 按 GPU 请求模拟调度；真实集群会创建 Kubernetes 对象。</p>
           </div>
           {hasKubernetesCluster ? (
-            <Button type="button" variant="outline" compact onClick={() => onSelectKubernetes?.()} disabled={busy}>
+            <Button type="button" variant="outline" compact onClick={() => onSelectKubernetes?.()} disabled={disabled}>
               切到真实集群 <ArrowRight aria-hidden="true" className="size-3.5" />
             </Button>
           ) : (
@@ -135,7 +139,7 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
           {([["form", "表单"], ["yaml", "YAML"]] as const).map(([value, label]) => (
             <button key={value} type="button" role="tab" aria-selected={mode === value}
               className={`min-h-9 rounded-lg px-3 text-sm font-medium motion-safe:transition-colors ${mode === value ? "bg-white text-ink shadow-xs" : "text-muted hover:text-ink"}`}
-              onClick={() => { setMode(value); setError(""); }} disabled={busy}>{label}</button>
+              onClick={() => { setMode(value); setError(""); }} disabled={disabled}>{label}</button>
           ))}
       </div>
       {mode === "yaml" ? (
@@ -146,13 +150,13 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
               <p className="mt-0.5 text-xs text-muted">单份 Job 或 Deployment 清单，最大 128 KiB</p>
             </div>
             <input ref={yamlFileInput} className="sr-only" type="file" accept=".yaml,.yml,application/yaml,text/yaml"
-              aria-label="选择 YAML 文件" disabled={busy}
+              aria-label="选择 YAML 文件" disabled={disabled}
               onChange={(event) => {
                 const file = event.currentTarget.files?.[0];
                 event.currentTarget.value = "";
                 void loadYamlFile(file);
               }} />
-            <Button type="button" variant="outline" compact onClick={() => yamlFileInput.current?.click()} disabled={busy}>
+            <Button type="button" variant="outline" compact onClick={() => yamlFileInput.current?.click()} disabled={disabled}>
               选择 YAML 文件
             </Button>
           </div>
@@ -160,11 +164,11 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-muted">快速填入示例</span>
             <div className="flex gap-1.5">
-              <Button type="button" variant="ghost" compact disabled={busy} onClick={() => {
-                setYaml(exampleJob); setYamlFileName(""); setError("");
+              <Button type="button" variant="ghost" compact disabled={disabled} onClick={() => {
+                setYaml(exampleJob.replace("nvidia.com/gpu", () => gpuResource)); setYamlFileName(""); setError("");
               }}>Job 示例</Button>
-              <Button type="button" variant="ghost" compact disabled={busy} onClick={() => {
-                setYaml(exampleDeployment); setYamlFileName(""); setError("");
+              <Button type="button" variant="ghost" compact disabled={disabled} onClick={() => {
+                setYaml(exampleDeployment.replace("nvidia.com/gpu", () => gpuResource)); setYamlFileName(""); setError("");
               }}>Deployment 示例</Button>
             </div>
           </div>
@@ -172,7 +176,7 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
             Kubernetes YAML
             <textarea id={nameId + "-yaml"} className={`${fieldClass} min-h-72 resize-y font-mono text-xs leading-5`}
               spellCheck={false} autoCapitalize="off" autoCorrect="off" value={yaml}
-              onChange={(event) => { setYaml(event.target.value); setYamlFileName(""); }} disabled={busy}
+              onChange={(event) => { setYaml(event.target.value); setYamlFileName(""); }} disabled={disabled}
               placeholder="选择 .yaml/.yml 文件，或粘贴一个 batch/v1 Job / apps/v1 Deployment 清单。" />
           </label>
         </div>
@@ -189,7 +193,7 @@ export function SubmitForm({ busy, workloadMode = "simulation", hasKubernetesClu
       </label>
         </>
       )}
-      <Button type="submit" disabled={busy} className="w-full">{mode === "yaml" ? "提交 YAML" : "提交任务"} <ArrowRight aria-hidden="true" className="size-4" /></Button>
+      <Button type="submit" disabled={disabled} className="w-full">{mode === "yaml" ? "提交 YAML" : "提交任务"} <ArrowRight aria-hidden="true" className="size-4" /></Button>
       {error && <Notice>{error}</Notice>}
     </form>
   );

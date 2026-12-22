@@ -24,3 +24,8 @@ it("disables both end actions while a write is in progress", () => {
   render(<TaskActions task={task} busy onAction={vi.fn()} />);
   expect(screen.getAllByRole<HTMLButtonElement>("button").map((button) => button.disabled)).toEqual([true, true]);
 });
+
+it("disables task cancellation for a read-only cluster", () => {
+  render(<TaskActions task={task} busy={false} readOnly onAction={vi.fn()} />);
+  expect((screen.getByRole("button", { name: "取消 重复名称" }) as HTMLButtonElement).disabled).toBe(true);
+});

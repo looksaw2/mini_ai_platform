@@ -15,6 +15,10 @@ struct Scenario {
 impl Scenario {
     async fn start(url: &str, schema: &str) -> Self {
         let api = ApiProcess::launch(url, schema).await;
+        Self::from_api(api)
+    }
+
+    fn from_api(api: ApiProcess) -> Self {
         assert!(api.child.id().is_some(), "fixture API process is running");
         Self {
             api,
@@ -267,6 +271,313 @@ async fn t11_best_fit() {
         task_at(&s.verify(0, 2).await, &b, "RUNNING", Some("node-b"));
         let a = s.submit("保留整节点", 4).await;
         task_at(&s.verify(4, 2).await, &a, "RUNNING", Some("node-a"));
+    })
+    .await;
+}
+
+async fn configured(url: &str, schema: &str, settings: &[(&str, &str)]) -> Scenario {
+    Scenario::from_api(ApiProcess::launch_configured(url, schema, settings).await)
+}
+
+async fn assert_slots(pool: &sqlx::PgPool) {
+    let mismatches: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks t WHERE
+         (SELECT count(*) FROM simulated_gpus g WHERE g.task_id = t.id)
+             <> CASE WHEN t.status = 'RUNNING' THEN t.gpu_count ELSE 0 END
+         OR EXISTS (SELECT FROM simulated_gpus g WHERE g.task_id = t.id
+                    AND g.node_id IS DISTINCT FROM t.assigned_node_id)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mismatches, 0,
+        "each running task must own its exact slots on one node"
+    );
+}
+
+#[tokio::test]
+async fn placement_comparison_in_every_lock_mode() {
+    for lock in ["global", "node", "gpu"] {
+        for (algorithm, nodes, last, used) in [
+            (
+                "best_fit",
+                ["node-b", "node-b", "node-a", "node-a"],
+                "RUNNING",
+                [4, 2],
+            ),
+            ("first_fit", ["node-a"; 4], "RUNNING", [4, 2]),
+            (
+                "worst_fit",
+                ["node-a", "node-a", "node-a", "node-b"],
+                "QUEUED",
+                [3, 1],
+            ),
+        ] {
+            with_database(move |url, schema| async move {
+                let s = configured(
+                    &url,
+                    &schema,
+                    &[
+                        ("SCHEDULER_CONCURRENCY_STRATEGY", lock),
+                        ("SCHEDULER_PLACEMENT_STRATEGY", algorithm),
+                    ],
+                )
+                .await;
+                for node in nodes {
+                    assert_eq!(
+                        s.submit("one", 1).await["current_node"],
+                        node,
+                        "{lock}/{algorithm}"
+                    );
+                }
+                assert_eq!(
+                    s.submit("pair", 2).await["status"],
+                    last,
+                    "{lock}/{algorithm}"
+                );
+                s.verify(used[0], used[1]).await;
+                let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
+                    .await
+                    .unwrap();
+                assert_slots(&pool).await;
+                println!(
+                    "{lock}/{algorithm} [1,1,1,1,2] allocated={}/6 last={last}",
+                    used[0] + used[1]
+                );
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_policy_controls_head_blocking_and_resource_order() {
+    for lock in ["global", "node", "gpu"] {
+        for (policy, first, second, after_release) in [
+            ("strict_fifo", 1, 2, 0),
+            ("backfill", 1, 2, 1),
+            ("largest_first", 1, 2, 2),
+            ("smallest_first", 2, 1, 1),
+        ] {
+            with_database(move |url, schema| async move {
+                let s = configured(
+                    &url,
+                    &schema,
+                    &[
+                        ("SCHEDULER_CONCURRENCY_STRATEGY", lock),
+                        ("SCHEDULER_QUEUE_POLICY", policy),
+                        ("SCHEDULER_RECONCILE_INTERVAL_MS", "20"),
+                    ],
+                )
+                .await;
+                let a = s.submit("A", 4).await;
+                let b = s.submit("B", 2).await;
+                let head = s.submit("head", 4).await;
+                let x = s.submit("x", first).await;
+                let y = s.submit("y", second).await;
+                assert_eq!(s.end(id(&b), "cancel").await.0, StatusCode::OK);
+                let view = s.verify(4, after_release).await;
+                task_at(&view, &head, "QUEUED", None);
+                for (task, size) in [(&x, first), (&y, second)] {
+                    if size == after_release {
+                        task_at(&view, task, "RUNNING", Some("node-b"));
+                    } else {
+                        task_at(&view, task, "QUEUED", None);
+                    }
+                }
+                if policy == "strict_fifo" {
+                    assert_eq!(s.submit("late", 1).await["status"], "QUEUED");
+                    let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
+                        .await
+                        .unwrap();
+                    assert_slots(&pool).await;
+                    s.verify(4, 0).await;
+                }
+                assert_eq!(s.end(id(&a), "complete").await.0, StatusCode::OK);
+                let view = s.snapshot().await;
+                if policy == "smallest_first" {
+                    task_at(&view, &x, "RUNNING", Some("node-a"));
+                    task_at(&view, &head, "QUEUED", None);
+                } else {
+                    task_at(&view, &head, "RUNNING", Some("node-a"));
+                }
+                assert_eq!(
+                    s.end(id(&a), "complete").await.1["outcome"],
+                    "already_applied"
+                );
+                assert_eq!(s.snapshot().await, view);
+                let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
+                    .await
+                    .unwrap();
+                assert_slots(&pool).await;
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ties_and_device_order_are_injected_for_keyed_submissions() {
+    for lock in ["global", "node", "gpu"] {
+        with_database(move |url, schema| async move {
+            let s = configured(&url, &schema, &[
+                ("SCHEDULER_CONCURRENCY_STRATEGY", lock),
+                ("SCHEDULER_TIE_BREAK", "name_desc"),
+                ("SCHEDULER_GPU_ORDER", "highest_first"),
+            ]).await;
+            let b = s.submit("B", 2).await;
+            s.submit("half A", 2).await;
+            s.end(id(&b),"complete").await;
+            for expected in [201,200] {
+                let response=s.client.post(format!("{}/tasks",s.api.base_url))
+                    .header("Idempotency-Key","retry")
+                    .json(&json!({"name":"tie","gpu_count":1})).send().await.unwrap();
+                assert_eq!(response.status().as_u16(),expected);
+                assert_eq!(response.json::<Value>().await.unwrap()["task"]["current_node"],"node-b");
+            }
+            let pool = platform_postgres::connect(url.parse().unwrap(), &schema).await.unwrap();
+            let slots:Vec<(String,i16)> = sqlx::query_as("SELECT node_id,gpu_index FROM simulated_gpus WHERE task_id IS NOT NULL ORDER BY 1,2")
+                .fetch_all(&pool).await.unwrap();
+            assert_eq!(slots,[("node-a".into(),2),("node-a".into(),3),("node-b".into(),1)]);
+            use platform_application::simulation::SimulationStore;
+            use platform_postgres::{PgStore, SchedulerConcurrencyStrategy, SchedulerSettings};
+            use platform_scheduler::{GpuOrder, SchedulingPolicy};
+            let store=PgStore::with_settings(pool.clone(),SchedulerSettings{
+                concurrency:SchedulerConcurrencyStrategy::parse(lock).unwrap(),
+                policy:SchedulingPolicy{gpu_order:GpuOrder::HighestFirst,..Default::default()},
+                task_duration_ms:None,
+            });
+            store.change_node(&"node-a".parse().unwrap(), Some(3), None).await.unwrap();
+            let resized:Vec<i16> = sqlx::query_scalar("SELECT gpu_index FROM simulated_gpus WHERE node_id='node-a' AND task_id IS NOT NULL ORDER BY 1")
+                .fetch_all(&pool).await.unwrap();
+            assert_eq!(resized,[1,2]);
+            assert_slots(&pool).await;
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn timed_executor_recovers_after_restart_and_only_times_running_tasks() {
+    use std::time::Duration;
+    for lock in ["global", "node", "gpu"] {
+        with_database(move |url, schema| async move {
+            let settings = [
+                ("SCHEDULER_CONCURRENCY_STRATEGY", lock),
+                ("SIM_EXECUTION_MODE", "timed"),
+                ("SIM_TASK_DURATION_MS", "1000"),
+                ("SCHEDULER_RECONCILE_INTERVAL_MS", "25"),
+            ];
+            let mut s = configured(&url, &schema, &settings).await;
+            let first = s.submit("timer", 4).await;
+            let canceled = s.submit("canceled", 2).await;
+            let next = s.submit("next", 4).await;
+            assert_eq!(next["status"], "QUEUED");
+            assert_eq!(s.end(id(&canceled), "cancel").await.0, StatusCode::OK);
+            s.api.child.kill().await.unwrap();
+            let pool = platform_postgres::connect(url.parse().unwrap(), &schema)
+                .await
+                .unwrap();
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM tasks WHERE auto_complete_at IS NOT NULL")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1);
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+            let (one, two) = tokio::join!(
+                configured(&url, &schema, &settings),
+                configured(&url, &schema, &settings)
+            );
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let view = one.snapshot().await;
+                    if view["tasks"][0]["status"] == "COMPLETED" {
+                        task_at(&view, &canceled, "CANCELED", None);
+                        task_at(&view, &next, "RUNNING", Some("node-a"));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("restart must release and backfill overdue tasks");
+            assert_eq!(
+                two.end(id(&first), "complete").await.1["outcome"],
+                "already_applied"
+            );
+            assert_slots(&pool).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while two.snapshot().await["tasks"][2]["status"] != "COMPLETED" {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("promoted task receives its own deadline");
+            two.verify(0, 0).await;
+            assert_slots(&pool).await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn restart_rechecks_existing_queue_when_switching_policy() {
+    with_database(|url, schema| async move {
+        let mut s = configured(
+            &url,
+            &schema,
+            &[
+                ("SCHEDULER_CONCURRENCY_STRATEGY", "global"),
+                ("SCHEDULER_QUEUE_POLICY", "strict_fifo"),
+            ],
+        )
+        .await;
+        let a = s.submit("running", 4).await;
+        let head = s.submit("blocked", 4).await;
+        let b = s.submit("fits", 1).await;
+        assert_eq!(b["status"], "QUEUED");
+        s.api.child.kill().await.unwrap();
+        let s = Scenario::start(&url, &schema).await;
+        let view = s.verify(4, 1).await;
+        task_at(&view, &a, "RUNNING", Some("node-a"));
+        task_at(&view, &head, "QUEUED", None);
+        task_at(&view, &b, "RUNNING", Some("node-b"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn simulated_manifest_can_require_an_exact_accelerator_resource() {
+    with_database(|url, schema| async move {
+        let s = configured(&url, &schema, &[("SIM_GPU_RESOURCE", "vendor.test/accel")]).await;
+        for invalid in ["-1", "1.5", "false", "null"] {
+            let yaml = include_str!("../../../examples/kubernetes/gpu-job.yaml")
+                .replace("nvidia.com/gpu", "vendor.test/accel")
+                .replace("parallelism: 1", &format!("parallelism: {invalid}"));
+            let reply = s
+                .client
+                .post(format!("{}/tasks", s.api.base_url))
+                .json(&json!({"manifest_yaml":yaml}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status().as_u16(), 422);
+        }
+        for (resource, status) in [("nvidia.com/gpu", 422), ("vendor.test/accel", 201)] {
+            let yaml = include_str!("../../../examples/kubernetes/gpu-job.yaml")
+                .replace("nvidia.com/gpu", resource);
+            let reply = s
+                .client
+                .post(format!("{}/clusters/simulation/tasks", s.api.base_url))
+                .json(&json!({"manifest_yaml":yaml}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status().as_u16(), status);
+        }
+        let view = s.verify(0, 2).await;
+        assert_eq!(view["tasks"].as_array().unwrap().len(), 1);
     })
     .await;
 }

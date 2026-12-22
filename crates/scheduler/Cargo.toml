@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 platform-domain.workspace = true
+serde.workspace = true

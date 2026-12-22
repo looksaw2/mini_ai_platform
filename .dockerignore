@@ -1,0 +1,12 @@
+.git
+.github
+target
+web/node_modules
+web/dist
+web/.vite-cache
+web/playwright-report
+web/test-results
+.env
+.env.*
+**/.env
+**/.env.*

@@ -5,7 +5,9 @@ use std::{
     time::Duration,
 };
 
-use platform_application::{jobs::JobBackend, simulation::SimulationStore};
+use platform_application::{
+    jobs::JobBackend, kubernetes_console::KubernetesConsoleBackend, simulation::SimulationStore,
+};
 use platform_domain::{
     cluster::{NodeId, NodeLocation},
     task::MAX_GPU_COUNT,
@@ -14,7 +16,8 @@ use platform_http::{Authentication, Cluster, ClusterKind, RouterConfig};
 use platform_kubernetes::{Kubernetes, KubernetesConfig};
 use platform_oidc::{OidcConfig, OidcProvider, endpoint};
 use platform_postgres::{
-    PgJobs, PgSessions, PgStore, PoolSettings, connect_with_settings, valid_schema_name,
+    PgJobs, PgSessions, PgStore, SchedulerConcurrencyStrategy, connect_with_settings,
+    valid_schema_name,
 };
 use serde::Deserialize;
 use sqlx::{PgPool, postgres::PgConnectOptions};
@@ -83,15 +86,23 @@ struct RealCluster {
     api_url: Url,
     namespace: String,
     gpu_resource: String,
+    scheduler_name: Option<String>,
     job_image: String,
     job_command: Option<Vec<String>>,
     job_args: Option<Vec<String>>,
     request_timeout_seconds: Option<u32>,
     #[serde(default)]
     job_backoff_limit: i32,
+    #[serde(default)]
+    read_only: bool,
     token_env: String,
     ca_pem_env: Option<String>,
     node_locations: Option<BTreeMap<String, LocationDefinition>>,
+    #[serde(default)]
+    resource_aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    resource_columns:
+        BTreeMap<String, Vec<platform_application::kubernetes_console::ResourceColumn>>,
 }
 
 fn cluster_definitions<T: serde::de::DeserializeOwned>(
@@ -155,12 +166,16 @@ fn simulations() -> Result<BTreeMap<String, Simulation>, &'static str> {
 }
 
 type Backends = BTreeMap<String, Arc<dyn JobBackend>>;
+type ConsoleBackends = BTreeMap<String, Arc<dyn KubernetesConsoleBackend>>;
 
-fn kubernetes() -> Result<(Vec<Cluster>, Backends), &'static str> {
+fn kubernetes(
+    refresh_interval_ms: u32,
+) -> Result<(Vec<Cluster>, Backends, ConsoleBackends), &'static str> {
     let mut catalog = Vec::new();
     let mut backends = Backends::new();
+    let mut console_backends = ConsoleBackends::new();
     if env::var_os("KUBE_CLUSTERS_JSON").is_none() {
-        return Ok((catalog, backends));
+        return Ok((catalog, backends, console_backends));
     }
     let entries =
         cluster_definitions::<RealCluster>("KUBE_CLUSTERS_JSON", "invalid KUBE_CLUSTERS_JSON")?;
@@ -197,30 +212,40 @@ fn kubernetes() -> Result<(Vec<Cluster>, Backends), &'static str> {
                     .collect::<Result<BTreeMap<_, _>, _>>()
             })
             .transpose()?;
+        let default_namespace = entry.namespace.clone();
         let config = KubernetesConfig {
             api_url: entry.api_url,
             namespace: entry.namespace,
-            gpu_resource: entry.gpu_resource,
+            gpu_resource: entry.gpu_resource.clone(),
+            scheduler_name: entry.scheduler_name,
             job_image: entry.job_image,
             job_command: entry.job_command,
             job_args: entry.job_args,
             job_backoff_limit: entry.job_backoff_limit,
+            read_only: entry.read_only,
             node_locations: node_locations.unwrap_or_default(),
+            resource_aliases: entry.resource_aliases,
+            resource_columns: entry.resource_columns,
             request_timeout: Duration::from_secs(u64::from(
                 entry.request_timeout_seconds.unwrap_or(default_timeout),
             )),
         };
-        let backend = Kubernetes::new(config, token, ca.as_deref())?;
+        let backend = Arc::new(Kubernetes::new(config, token, ca.as_deref())?);
         catalog.push(Cluster {
             id: id.clone(),
             label: entry.label,
             kind: ClusterKind::Kubernetes,
             provider: entry.provider,
             region: entry.region,
+            default_namespace: Some(default_namespace),
+            read_only: entry.read_only,
+            refresh_interval_ms,
+            gpu_resource: Some(entry.gpu_resource),
         });
-        backends.insert(id, Arc::new(backend));
+        backends.insert(id.clone(), backend.clone() as Arc<dyn JobBackend>);
+        console_backends.insert(id, backend as Arc<dyn KubernetesConsoleBackend>);
     }
-    Ok((catalog, backends))
+    Ok((catalog, backends, console_backends))
 }
 
 fn authentication(pool: &PgPool) -> Result<Option<Authentication>, &'static str> {
@@ -283,15 +308,18 @@ fn optional_env(name: &'static str) -> Result<Option<String>, &'static str> {
 pub async fn router(
     pool: PgPool,
     database: PgConnectOptions,
-    default_schema: &str,
-    settings: PoolSettings,
+    config: &crate::config::AppConfig,
 ) -> Result<axum::Router, &'static str> {
     let auth = authentication(&pool)?;
-    let (real_catalog, kubernetes) = kubernetes()?;
+    let (real_catalog, kubernetes, kubernetes_console) = kubernetes(config.refresh_interval_ms)?;
     if auth.is_none() && !kubernetes.is_empty() {
         return Err("KUBE_CLUSTERS_JSON requires OIDC configuration");
     }
     let definitions = simulations()?;
+    let reconcile_interval = Duration::from_millis(u64::from(positive_env(
+        "SCHEDULER_RECONCILE_INTERVAL_MS",
+        100,
+    )?));
     if kubernetes.keys().any(|id| definitions.contains_key(id)) {
         return Err("duplicate cluster ID in SIM_CLUSTERS_JSON and KUBE_CLUSTERS_JSON");
     }
@@ -313,14 +341,14 @@ pub async fn router(
     let mut simulations = BTreeMap::<String, Arc<dyn SimulationStore>>::new();
     let mut catalog = Vec::new();
     for (id, definition) in definitions {
-        let simulation_pool = if definition.schema == default_schema {
+        let simulation_pool = if definition.schema == config.db_schema {
             pool.clone()
         } else {
-            connect_with_settings(database.clone(), &definition.schema, settings)
+            connect_with_settings(database.clone(), &definition.schema, config.pool)
                 .await
                 .map_err(|_| "SIM_CLUSTERS_JSON: could not open or migrate configured schema")?
         };
-        let store = PgStore::new(simulation_pool);
+        let store = PgStore::with_settings(simulation_pool, config.scheduler);
         let node_locations = definition
             .node_locations
             .as_ref()
@@ -338,12 +366,34 @@ pub async fn router(
             .transpose()?;
         store.bind_simulation(&id, definition.initial_nodes.as_ref(), node_locations.as_ref()).await
             .map_err(|_| "SIM_CLUSTERS_JSON: schema is bound to another cluster or its inventory could not be initialized")?;
+        // A policy change may unblock tasks even if the next request is a read.
+        store
+            .reconcile_pending()
+            .await
+            .map_err(|_| "SIM_CLUSTERS_JSON: initial scheduling failed")?;
+        if config.scheduler.concurrency != SchedulerConcurrencyStrategy::Global
+            || config.scheduler.task_duration_ms.is_some()
+        {
+            let reconciler = store.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(reconcile_interval).await;
+                    if let Err(error) = reconciler.reconcile_pending().await {
+                        eprintln!("scheduler queue reconciliation failed: {error:?}");
+                    }
+                }
+            });
+        }
         catalog.push(Cluster {
             id: id.clone(),
             label: definition.label,
             kind: ClusterKind::Simulation,
             provider: definition.provider,
             region: definition.region,
+            default_namespace: None,
+            read_only: false,
+            refresh_interval_ms: config.refresh_interval_ms,
+            gpu_resource: config.simulation_resource.clone(),
         });
         simulations.insert(id, Arc::new(store));
     }
@@ -356,7 +406,9 @@ pub async fn router(
         jobs: Arc::new(PgJobs::new(pool)),
         simulations,
         kubernetes,
+        kubernetes_console,
         catalog,
         legacy_cluster,
+        simulation_resource: config.simulation_resource.clone(),
     }))
 }

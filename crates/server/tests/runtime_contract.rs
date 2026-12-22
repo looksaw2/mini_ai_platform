@@ -388,7 +388,7 @@ async fn migration_preserves_simulated_nodes_with_existing_tasks() {
         old.close().await.unwrap();
 
         let pool = store_for_probe(&url, &schema).await;
-        let store = platform_postgres::PgStore::new(pool);
+        let store = platform_postgres::PgStore::new(pool.clone());
         let snapshot = store.snapshot().await.unwrap();
         assert_eq!(snapshot.nodes.len(), 2);
         assert_eq!(
@@ -396,6 +396,51 @@ async fn migration_preserves_simulated_nodes_with_existing_tasks() {
             (4, 3)
         );
         assert_eq!(snapshot.tasks[0].id.as_uuid(), task);
+        let allocated_slots: Vec<(String, i16)> = sqlx::query_as(
+            "SELECT node_id, gpu_index FROM simulated_gpus
+             WHERE task_id = $1 ORDER BY node_id, gpu_index",
+        )
+        .bind(task)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            allocated_slots,
+            [
+                ("node-a".into(), 0),
+                ("node-a".into(), 1),
+                ("node-a".into(), 2)
+            ]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_policy_environment_prevents_startup() {
+    with_database(|url, schema| async move {
+        for (key, value) in [
+            ("SCHEDULER_PLACEMENT_STRATEGY", "roundish"),
+            ("SCHEDULER_QUEUE_POLICY", ""),
+            ("SCHEDULER_TIE_BREAK", "random"),
+            ("SCHEDULER_GPU_ORDER", "random"),
+            ("SIM_EXECUTION_MODE", "fast"),
+            ("SIM_TASK_DURATION_MS", "0"),
+            ("WEB_REFRESH_INTERVAL_MS", "-1"),
+            ("WEB_REFRESH_INTERVAL_MS", "2147483648"),
+            ("SIM_GPU_RESOURCE", "bad key"),
+        ] {
+            let output = timeout(
+                Duration::from_secs(2),
+                application(&url, &schema).env(key, value).output(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("server accepted {key}={value}"))
+            .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(key));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("LISTENING"));
+        }
     })
     .await;
 }

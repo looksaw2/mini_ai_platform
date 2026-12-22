@@ -1,4 +1,4 @@
-use super::placement::best_fit;
+use crate::{QueuePolicy, SchedulingPolicy};
 use platform_domain::{
     cluster::{NodeCapacity, NodeId},
     task::TaskId,
@@ -18,28 +18,54 @@ pub struct Placement {
 }
 
 pub fn plan_queue(queue: &[QueuedTask], nodes: &[NodeCapacity]) -> Vec<Placement> {
-    let mut order: Vec<_> = queue.iter().collect();
-    order.sort_by_key(|task| task.queue_seq);
-    let mut capacity = nodes.to_vec();
-    let mut placements = Vec::new();
+    SchedulingPolicy::default().plan_queue(queue, nodes)
+}
 
-    for task in order {
-        let Some(node_id) = best_fit(&capacity, task.gpu_count) else {
-            continue;
-        };
-        let node = capacity
-            .iter_mut()
-            .find(|node| node.id == node_id)
-            .expect("Best Fit selects from the same capacity view");
-        node.allocated += task.gpu_count;
-        node.free = node.total - node.allocated;
-        placements.push(Placement {
-            task_id: task.id,
-            node_id,
+impl QueuePolicy {
+    pub fn sort(self, queue: &mut [QueuedTask]) {
+        queue.sort_unstable_by_key(|task| {
+            let priority = match self {
+                Self::StrictFifo | Self::Backfill => 0,
+                Self::SmallestFirst => task.gpu_count,
+                Self::LargestFirst => u16::MAX - task.gpu_count,
+            };
+            (priority, task.queue_seq)
         });
     }
+}
 
-    placements
+impl SchedulingPolicy {
+    pub fn plan_queue(self, queue: &[QueuedTask], nodes: &[NodeCapacity]) -> Vec<Placement> {
+        let mut order = queue.to_vec();
+        self.queue.sort(&mut order);
+        let mut capacity = nodes.to_vec();
+        let mut placements = Vec::new();
+
+        for task in order {
+            let Some(node_id) = self
+                .candidates(&capacity, task.gpu_count)
+                .into_iter()
+                .next()
+            else {
+                if self.queue == QueuePolicy::StrictFifo {
+                    break;
+                }
+                continue;
+            };
+            let node = capacity
+                .iter_mut()
+                .find(|node| node.id == node_id)
+                .expect("candidates come from the same capacity view");
+            node.allocated += task.gpu_count;
+            node.free = node.total - node.allocated;
+            placements.push(Placement {
+                task_id: task.id,
+                node_id,
+            });
+        }
+
+        placements
+    }
 }
 
 #[cfg(test)]
@@ -70,6 +96,52 @@ mod tests {
             id: TaskId::new(),
             queue_seq,
             gpu_count,
+        }
+    }
+
+    #[test]
+    fn every_policy_preserves_equal_size_arrival_order_and_single_node_limits() {
+        use crate::{GpuOrder::*, PlacementStrategy::*, QueuePolicy::*, TieBreak::*};
+        let first = item(1, 2);
+        let second = item(2, 2);
+        let third = item(3, 2);
+        let fragmented = item(4, 3);
+        let partial_a = NodeCapacity {
+            allocated: 2,
+            free: 2,
+            ..full_a()
+        };
+        for placement in [BestFit, FirstFit, WorstFit] {
+            for queue in [Backfill, StrictFifo, SmallestFirst, LargestFirst] {
+                for tie_break in [NameAsc, NameDesc] {
+                    for gpu_order in [LowestFirst, HighestFirst] {
+                        let policy = SchedulingPolicy {
+                            placement,
+                            queue,
+                            tie_break,
+                            gpu_order,
+                        };
+                        let plan = policy.plan_queue(
+                            &[third, fragmented, second, first],
+                            &[empty_b(), partial_a.clone()],
+                        );
+                        assert_eq!(
+                            plan.iter().map(|p| p.task_id).collect::<Vec<_>>(),
+                            [first.id, second.id],
+                            "{policy:?}"
+                        );
+                        assert_ne!(plan[0].node_id, plan[1].node_id);
+                        assert_eq!(
+                            plan[0].node_id.as_str(),
+                            if tie_break == NameAsc {
+                                "node-a"
+                            } else {
+                                "node-b"
+                            }
+                        );
+                    }
+                }
+            }
         }
     }
 

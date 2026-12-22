@@ -338,6 +338,14 @@ async fn simulated_inventory_names_and_limits_come_from_the_database() {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO simulated_gpus (node_id, gpu_index)
+             SELECT 'gpu-worker-west', gpu_index::SMALLINT
+             FROM generate_series(0, 7) AS gpu(gpu_index)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let (url, server) = serve(pool).await;
         let response = reqwest::Client::new()
             .post(&url)

@@ -12,7 +12,7 @@ export default defineConfig(({ command, isPreview }) => {
     host,
     port,
     strictPort: true,
-    proxy: { "/api": { target: apiTarget.href, changeOrigin: true } },
+    proxy: { "/api": { target: apiTarget.href, changeOrigin: true, ws: true } },
   };
   return isPreview ? { ...base, preview: listener } : { ...base, server: listener };
 });

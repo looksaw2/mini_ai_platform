@@ -1,0 +1,109 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mini-ai-platform-api
+  namespace: mini-ai-platform
+  labels:
+    app.kubernetes.io/name: mini-ai-platform-api
+    app.kubernetes.io/part-of: mini-ai-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mini-ai-platform-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mini-ai-platform-api
+        app.kubernetes.io/part-of: mini-ai-platform
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: mini-ai-platform-api:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: mini-ai-platform
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: mini-ai-platform-secrets
+                  key: DATABASE_URL
+            - name: MINI_AI_DISABLE_DOTENV
+              value: "1"
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: mini-ai-platform-secrets
+                  key: OIDC_CLIENT_SECRET
+                  optional: true
+            - name: RESEARCH_K8S_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: mini-ai-platform-secrets
+                  key: RESEARCH_K8S_TOKEN
+                  optional: true
+            - name: RESEARCH_K8S_CA
+              valueFrom:
+                secretKeyRef:
+                  name: mini-ai-platform-secrets
+                  key: RESEARCH_K8S_CA
+                  optional: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: mini-ai-platform
+  labels:
+    app.kubernetes.io/part-of: mini-ai-platform
+spec:
+  selector:
+    app.kubernetes.io/name: mini-ai-platform-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

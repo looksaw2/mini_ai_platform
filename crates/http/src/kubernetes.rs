@@ -187,6 +187,11 @@ pub(super) async fn submit(
     Json(input): Json<Submission>,
 ) -> Result<(StatusCode, Json<Submitted>), ApiError> {
     let Extension(user) = identity.ok_or_else(login_required)?;
+    let read_only = state
+        .kubernetes_console
+        .get(&id)
+        .is_some_and(|backend| backend.is_read_only());
+    super::kubernetes_console::ensure_writable(read_only)?;
     let workloads = workloads(&state, &id, &user)?;
     let (task, created) = match (input.manifest_yaml, input.name, input.gpu_count) {
         (Some(yaml), None, None) => workloads.submit_yaml(&yaml, input.request_id).await?,
@@ -221,6 +226,11 @@ pub(super) async fn cancel(
     Path((cluster, id)): Path<(String, Uuid)>,
 ) -> Result<Json<Ended>, ApiError> {
     let Extension(user) = identity.ok_or_else(login_required)?;
+    let read_only = state
+        .kubernetes_console
+        .get(&cluster)
+        .is_some_and(|backend| backend.is_read_only());
+    super::kubernetes_console::ensure_writable(read_only)?;
     let (task, applied) = workloads(&state, &cluster, &user)?.cancel(id).await?;
     let outcome = if applied {
         "applied"

@@ -1,8 +1,21 @@
 # 交付候选复验
 
-首次干净副本发现两套 Web 验收争用 Vite 项目锁。修复后重新从 Git 检出，按下表全量复验。复验源码与文档基线 `7583a91bc3b2e0880ae99927928ee8c2a3ddc41d`。本文件单独记录证据，最新本地交付 ref 为 `codex/docs/handoff`。
+首次干净副本发现两套 Web 验收争用 Vite 项目锁。修复后重新从 Git 检出，按下表全量复验。复验源码与文档基线 `7583a91bc3b2e0880ae99927928ee8c2a3ddc41d`。该历史交付 ref 为 `codex/docs/handoff`。当前候选见[交付清单](handoff.md)。
 
-## 环境
+## 调度策略与发布版浏览器联测
+
+实现基线为 `b110211`，浏览器验收随后改为调用所选集群的接口。默认 Compose 没有启用旧版无集群前缀的路由。原测试读取 `/api/v1/overview` 得到 404，而 `/api/v1/clusters/simulation/overview` 返回 200。现在页面请求和独立核对请求都使用带集群 ID 的接口。
+
+从干净检出按 [Compose 说明](../deployment/docker/README.md) 构建 API 和 Web 镜像。两套独立项目使用各自的临时凭据、数据库卷与随机本地端口。Chromium 通过 Nginx 访问发布版页面，结束后用 psql 检查 `tasks` 和 `simulated_gpus`。
+
+| 场景 | 页面与接口 | 数据库读回 |
+|---|---|---|
+| 默认模拟集群 | 4、2、1 卡排队补位，另一个标签页重复完成和取消，过期操作返回 409 | 4 卡和 1 卡已完成，2 卡已取消。node-a、node-b 分别占用 0/4、0/2。 |
+| 自定义集群 `qa-sim` | First Fit、严格 FIFO、150 ms 刷新、Deployment 使用 `vendor.test/accel` | 首个 2 卡任务已完成，后续 4、1、1 卡运行。两台节点分别占用 4/4 和 2/2。 |
+
+[策略对比](scheduling-policies.md) 记录双 API 吞吐和碎片测试。独立的 Keycloak 与 kind 夹具通过六个浏览器场景，覆盖普通账号、管理员节点操作、模拟清单以及真实 Job 和 Deployment 的创建、重放与取消。CLI 重试同一请求只创建一个 Job。kind 节点使用 4 和 2 单位模拟扩展资源。
+
+## 历史基线环境
 
 Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3.14.10，PyYAML 6.0.5。使用 Playwright 自带 Chromium。专用 PostgreSQL 测试库与开发环境隔离，每个用例创建及清理独立 schema。测试由 `TEST_DATABASE_URL` 与 `TEST_BIND_ADDR` 注入；程序启动的配置和浏览器测试地址均由夹具传递。
 
@@ -44,7 +57,7 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 
 ## M10 用户追加范围复验
 
-本节记录独立分支 `codex/implement/m10-console-clusters` 的实现提交 `0cdc8a212727a654d5779ed8e269bbee4956afc3`；该分支已推送并提交为[草稿 PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)，仍需用户逐 PR 人工审批。M10 以 M2–M7 已在 main 为前置，不改变 M0–M9 编号。
+本节记录独立分支 `codex/implement/m10-console-clusters` 的实现提交 `0cdc8a212727a654d5779ed8e269bbee4956afc3`；该分支已通过 [PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1) 合入 `main`，合并提交为 `0f447a7`。M10 以 M2–M7 已在 main 为前置，不改变 M0–M9 编号。
 
 | 检查 | 实际结果 |
 |---|---|
@@ -56,3 +69,44 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 | `bash tests/ci/console-e2e.sh` | 隔离 PostgreSQL、Keycloak 26.8.3、kind v1.37.0、kubectl 和 BusyBox 下，6 项 Playwright 浏览器测试通过；CLI YAML 提交、同请求重放、状态查询和仅创建一个 Job 的验收通过。 |
 
 端到端验收以实际 API 和 PostgreSQL 记录核对同一请求重试未产生重复任务；kind 里的 GPU 是模拟 extended resource，用于验证 Kubernetes 工作流，不代表已连真实 GPU 或生产云集群。该限制已写入 PR 描述。PR 合并和最终交付仍待用户审批。
+
+## K9s Web/CLI 核心版复验
+
+分支 `codex/k9s-web-cli-parity` 在本机隔离 PostgreSQL、Keycloak 26.8.3 和 kind v1.37.0 下复验。当前工作树增加宽表格后再次运行了全量 Rust/Web 回归与隔离 kind 验收：
+
+| 检查 | 实际结果 |
+|---|---|
+| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --workspace` | 180 项 Rust 单元与集成测试通过，1 项手工吞吐基准按设计忽略。 |
+| `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all -- --check` | 通过。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 81 项 Web 单测通过；类型检查和生产构建通过。 |
+| `bash tests/ci/console-e2e.sh` | 本轮隔离 kind 完整 Playwright 11/11 通过，浏览器实测资源返回、`/` 搜索、`r` 刷新、`?` 帮助及批量删除两个 ConfigMap；双容器 Pod 日志读回包含 `app` 和 `sidecar`，Web 资源选择器显示配置短名 `pp`。CLI 全套 acceptance 通过，实际用 `--sort-by .metadata.name` 排序筛选的 ConfigMap 结果；批量删除先拒绝确认并核实对象仍在，再用单个 `delete -y` 命令删除两个 ConfigMap；同时验证 `get pp`、`--all-containers` 日志及 `auth can-i --list`。 |
+
+新增 RBAC 查询通过 Kubernetes `SelfSubjectAccessReview` 检查服务端预配置的集群凭证；它不模拟 Web 登录用户的 Kubernetes 身份。Pod `--all-containers` 先读取 Pod spec 再逐容器查询日志；`resource_aliases` 由 API discovery 同时提供给 Web 与 CLI。资源排序、导航历史、默认键盘快捷键和多对象删除通过单测和真实 kind 浏览器/CLI 联测。完整 K9s 功能差异仍以 [功能矩阵](k9s-parity.md) 为准。
+
+本次继续扩展 XRay：Web 和 CLI 可请求 1–4 层关系深度，服务端以无状态 BFS 递归展开 owner、selector 命中资源和 Pod/Node 关系，最多返回 200 个关联对象，并在结果达到上限或 RBAC 阻止子查询时返回 warning。kind e2e 用真实 Deployment 资源验证 Web 选择深度 4 后显示 ReplicaSet、Pod、Node；CLI 同样输出完整 Deployment → ReplicaSet → Pod → Node 链路。资源浏览器 e2e 还使用随机 label 和 `metadata.name` field selector 并核对 Kubernetes API 只返回目标 ConfigMap。整个控制台脚本重新运行通过：11 项 Playwright 测试通过，随后 CLI 验收通过，脚本退出码为 0，并清理本轮创建的 kind 集群和数据库 schema。
+
+### K9s Custom Views 自定义列与宽表格
+
+每个集群可在 `KUBE_CLUSTERS_JSON.<cluster>.resource_columns` 按 GVR 配置 `{name,path,namespace,width,align,hidden,wide,always_visible}` 列定义。平台 discovery 将定义同时返回给 Web 和 CLI；选中 namespace 的专属列组优先于全局列组，未匹配时使用全局列组；没有全局列组时沿用默认列。width 限制 1–128，align 支持 `left`、`center`、`right`，hidden 列不会渲染；`wide:true` 仅在宽表格中显示，`always_visible:true` 在窄表格中保留；字段路径支持对象字段和数字数组索引。Web 提供宽表格切换，CLI 支持 `get -o wide`；宽表格会添加资源类型对应的常见额外列。运行时热加载仍未实现。
+
+| 检查 | 实际结果 |
+|---|---|
+| `cargo test -p platform-kubernetes -p platform-http -p mini_ai_cli --lib` | 当前相关测试 87 项通过，含 namespace 列组优先级、全局 fallback、GVR/JSON 路径与列属性配置校验、wide/always-visible 显示规则、默认宽表格列、重复列名拒绝、CLI 数组索引和格式渲染。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 81 项 Web 单测通过，类型检查和生产构建通过。 |
+| kind `E2E_GREP='Kubernetes resource browser discovers' bash tests/ci/console-e2e.sh` | 1 项 Web e2e 和完整 CLI acceptance 通过；两端读取相同 `v1/configmaps` 列配置，在 `console-jobs` 选择 namespace 专属列组，浏览器核对 `OWNER` 宽度 `24ch`、右对齐、窄表格隐藏 `WIDE`，切到宽表格后显示它且隐藏列和全局列不存在；CLI 默认表格省略 `WIDE`，`get -o wide` 显示 `NAME / OWNER / WIDE` 并省略 HIDDEN/GLOBAL。整个 CLI acceptance 通过，临时 kind 集群和 schema 已清理。 |
+
+自定义列属性单测验证宽度与右对齐、隐藏列不出现在浏览器表格或 CLI 输出、JSON discovery 保留列属性；kind e2e 使用同一列配置核对 OWNER 样式以及隐藏列不存在。
+
+### K9s UsedBy 资源反查
+
+Web 与 CLI 通过同一无状态 API 查询被资源引用的 Pod。支持 Secret 的普通/投射 volume、容器 env/envFrom 和 imagePullSecrets；ConfigMap 的 volume/projected/env/envFrom；PVC volume claim；ServiceAccount（含省略时默认的 `default`）。查询限定在资源 namespace，最多扫描 200 个 Pod，结果携带关系节点，分页截断及 RBAC 不足会返回 warning。CLI 命令为 `mini-ai used-by RESOURCE NAME --cluster ID [-n NAMESPACE]`。
+
+| 检查 | 实际结果 |
+|---|---|
+| `cargo test -p platform-http -p mini_ai_cli --lib` | 57 项通过；HTTP 单测覆盖 Secret、ConfigMap、PVC、ServiceAccount 的引用路径及默认 ServiceAccount，CLI 单测覆盖命令解析。 |
+| Web `npm test -- --run` | 77 项通过，新增 ConfigMap 使用 Pod 的按钮、结果渲染与 API 参数测试。 |
+| `cargo fmt --all -- --check`、`cargo clippy -p platform-http -p mini_ai_cli -p mini_ai_platform --all-targets -- -D warnings` | 通过。 |
+| Web `npx tsc --noEmit`、`npm run build` | 类型检查和生产构建通过。 |
+| 隔离 kind `E2E_GREP='Kubernetes resource browser discovers'` | Web 1/1 通过；CLI acceptance 全套通过，实际创建挂载 ConfigMap 的 Pod 后，CLI `used-by` 返回该 Pod，浏览器也核对同一关联。临时集群和 schema 已清理。 |
+
+随后执行 `cargo test --workspace` 全套回归：177 项通过、1 项手工吞吐基准忽略；Web 78 项通过。kind 验收使用 `/tmp/mini-ai-e2e-tools/kubectl` v1.37.0，下载文件通过官方 SHA-256 校验；没有改动预先存在的 kind 集群或 PostgreSQL 容器。

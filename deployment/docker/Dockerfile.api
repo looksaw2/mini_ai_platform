@@ -1,0 +1,21 @@
+FROM rust:1.100-bookworm AS build
+
+WORKDIR /workspace
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY migrations ./migrations
+RUN cargo build --locked --release --package mini_ai_platform --bin mini_ai_platform
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin mini-ai
+
+COPY --from=build --chown=10001:10001 /workspace/target/release/mini_ai_platform /usr/local/bin/mini_ai_platform
+
+ENV BIND_ADDR=0.0.0.0:8080 \
+    MINI_AI_DISABLE_DOTENV=1
+EXPOSE 8080
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/mini_ai_platform"]

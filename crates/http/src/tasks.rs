@@ -62,7 +62,11 @@ pub(super) struct SubmittedTask {
     task: TaskView,
 }
 
+#[derive(Clone)]
+pub(super) struct SimulationResource(pub Option<String>);
+
 pub(super) async fn submit(
+    axum::Extension(SimulationResource(resource)): axum::Extension<SimulationResource>,
     State(store): State<Arc<dyn SimulationStore>>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
@@ -73,7 +77,7 @@ pub(super) async fn submit(
     let request = value
         .as_ref()
         .ok_or(StoreError::InvalidSubmissionJson)
-        .and_then(parse_submission);
+        .and_then(|value| parse_submission(value, resource.as_deref()));
     let (status, task) = if let Some(key) = key {
         // Formatting and object field order do not change the parsed request.
         let canonical = value.map(|mut value| {
@@ -112,14 +116,14 @@ fn submission_key(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
         })
 }
 
-fn parse_submission(value: &Value) -> Result<ValidatedSubmit, StoreError> {
+fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSubmit, StoreError> {
     let object = value.as_object().ok_or(StoreError::InvalidSubmissionJson)?;
     if let Some(manifest) = object.get("manifest_yaml") {
         if object.contains_key("name") || object.contains_key("gpu_count") {
             return Err(StoreError::InvalidSubmissionJson);
         }
         let manifest = manifest.as_str().ok_or(StoreError::InvalidManifest)?;
-        let (name, count) = parse_simulation_manifest(manifest)?;
+        let (name, count) = parse_simulation_manifest(manifest, resource)?;
         return validate_submit(&name, count, MAX_GPU_COUNT).map_err(StoreError::InvalidSubmission);
     }
     // Missing or wrongly typed fields use the domain's invalid empty/zero inputs.
@@ -135,7 +139,10 @@ fn parse_submission(value: &Value) -> Result<ValidatedSubmit, StoreError> {
     validate_submit(name, count, MAX_GPU_COUNT).map_err(StoreError::InvalidSubmission)
 }
 
-fn parse_simulation_manifest(yaml: &str) -> Result<(String, i64), StoreError> {
+fn parse_simulation_manifest(
+    yaml: &str,
+    configured_resource: Option<&str>,
+) -> Result<(String, i64), StoreError> {
     if yaml.trim().is_empty() || yaml.len() > 128 * 1024 {
         return Err(StoreError::InvalidManifest);
     }
@@ -167,7 +174,10 @@ fn parse_simulation_manifest(yaml: &str) -> Result<(String, i64), StoreError> {
             .into_iter()
             .flat_map(|items| items.keys())
             .chain(limits.into_iter().flat_map(|items| items.keys()))
-            .filter(|key| key.to_ascii_lowercase().contains("gpu"))
+            .filter(|key| match configured_resource {
+                None => key.to_ascii_lowercase().contains("gpu"),
+                Some(resource) => key.as_str() == resource,
+            })
         {
             resources.insert(key.clone());
         }
@@ -190,7 +200,10 @@ fn parse_simulation_manifest(yaml: &str) -> Result<(String, i64), StoreError> {
     if gpu_per_pod == 0 {
         return Err(StoreError::InvalidManifest);
     }
-    let replicas = spec[replicas_key].as_u64().unwrap_or(1);
+    let replicas = match spec.get(replicas_key) {
+        None => 1,
+        Some(value) => value.as_u64().ok_or(StoreError::InvalidManifest)?,
+    };
     let total = gpu_per_pod
         .checked_mul(replicas)
         .filter(|count| *count > 0 && *count <= i64::MAX as u64)

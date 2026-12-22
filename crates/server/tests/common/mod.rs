@@ -46,6 +46,15 @@ where
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO simulated_gpus (node_id, gpu_index)
+             SELECT nodes.id, slots.gpu_index::SMALLINT
+             FROM nodes
+             CROSS JOIN LATERAL generate_series(0, nodes.capacity::INTEGER - 1) AS slots(gpu_index)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         pool.close().await;
         test(url, schema).await;
     })
@@ -72,13 +81,19 @@ pub fn simulation_router(pool: PgPool) -> axum::Router {
         jobs: Arc::new(PgJobs::new(pool)),
         simulations,
         kubernetes: BTreeMap::new(),
+        kubernetes_console: BTreeMap::new(),
         catalog: vec![Cluster {
             id: id.clone(),
             label: "测试模拟集群".to_owned(),
             kind: ClusterKind::Simulation,
+            refresh_interval_ms: 0,
+            gpu_resource: None,
             provider: None,
             region: None,
+            default_namespace: None,
+            read_only: false,
         }],
         legacy_cluster: Some(id),
+        simulation_resource: None,
     })
 }

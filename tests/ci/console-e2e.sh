@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'result=$?; printf "console-e2e failed near line %s (exit %s)\\n" "$LINENO" "$result" >&2' ERR
 cd "$(dirname "$0")/../.."
 : "${TEST_DATABASE_URL:?Set a disposable PostgreSQL test database}"
 : "${CI_KIND_NODE_IMAGE:?Set the kind node image}"
@@ -25,6 +26,7 @@ kind_started=false
 keycloak_started=false
 api_pid=
 web_pid=
+forward_pid=
 
 psql_fixture() {
   docker run --rm -i --network host --env TEST_DATABASE_URL "$CI_POSTGRES_CLIENT_IMAGE" \
@@ -35,6 +37,7 @@ cleanup() {
   local result=$?
   trap - EXIT
   [[ -z "$web_pid" ]] || kill "$web_pid" 2>/dev/null || true
+  [[ -z "$forward_pid" ]] || kill "$forward_pid" 2>/dev/null || true
   [[ -z "$api_pid" ]] || kill "$api_pid" 2>/dev/null || true
   if (( result != 0 )); then
     for log in "$lab/api.log" "$lab/web.log"; do
@@ -60,7 +63,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 export E2E_KUBECONFIG="$kubeconfig" E2E_JOB_NAMESPACE=console-jobs E2E_JOB_CLUSTER=kind-console E2E_KIND_NAME="$name"
-export E2E_GPU_RESOURCE=example.test/mock-gpu E2E_JOB_BACKOFF_LIMIT=1
+export E2E_GPU_RESOURCE=example.test/mock-gpu E2E_JOB_BACKOFF_LIMIT=1 E2E_SCHEDULER_NAME=default-scheduler
 k=("$E2E_KUBECTL" --kubeconfig "$kubeconfig")
 cat > "$lab/kind.yaml" <<'YAML'
 kind: Cluster
@@ -103,10 +106,34 @@ metadata:
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["get", "list", "create", "delete"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
   - apiGroups: ["apps"]
-    resources: ["deployments"]
-    verbs: ["get", "list", "create", "delete"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "configmaps", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec", "pods/attach", "pods/portforward"]
+    verbs: ["get", "create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -128,8 +155,14 @@ metadata:
   name: console-test-nodes
 rules:
   - apiGroups: [""]
-    resources: ["nodes"]
-    verbs: ["list"]
+    resources: ["nodes", "namespaces"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -252,8 +285,17 @@ import os
 env = os.environ
 print(json.dumps({env["E2E_JOB_CLUSTER"]: {
     "label": "CI kind", "api_url": env["CI_CLUSTER_API_URL"], "namespace": env["E2E_JOB_NAMESPACE"],
+    "scheduler_name": env["E2E_SCHEDULER_NAME"],
     "gpu_resource": env["E2E_GPU_RESOURCE"], "job_image": env["CI_JOB_IMAGE"],
     "job_command": ["/bin/sleep", "600"], "job_backoff_limit": int(env["E2E_JOB_BACKOFF_LIMIT"]),
+    "resource_aliases": {"pp": "v1/pods", "dep": "apps/v1/deployments"},
+    "resource_columns": {"v1/configmaps": [
+        {"name": "GLOBAL", "path": ".metadata.namespace"},
+        {"name": "NAME", "path": ".metadata.name", "namespace": env["E2E_JOB_NAMESPACE"], "width": 30, "align": "left"},
+        {"name": "OWNER", "path": ".data.owner", "namespace": env["E2E_JOB_NAMESPACE"], "width": 24, "align": "right"},
+        {"name": "WIDE", "path": ".metadata.namespace", "namespace": env["E2E_JOB_NAMESPACE"], "wide": True},
+        {"name": "HIDDEN", "path": ".metadata.uid", "namespace": env["E2E_JOB_NAMESPACE"], "hidden": True}
+    ]},
     "node_locations": {
         f"{env['E2E_KIND_NAME']}-worker": {"label": "Seattle", "region": "us-west", "latitude": 47.61, "longitude": -122.33},
         f"{env['E2E_KIND_NAME']}-worker2": {"label": "Singapore", "region": "ap-southeast", "latitude": 1.35, "longitude": 103.82}
@@ -289,13 +331,541 @@ if [[ -n "${E2E_GREP:-}" ]]; then playwright_args+=(--grep "$E2E_GREP"); fi
 
 cli_binary="$(realpath "${CARGO_TARGET_DIR:-target}/debug/mini-ai")"
 test -x "$cli_binary"
-export MINI_AI_API_URL="$APP_PUBLIC_URL" OIDC_CLI_CLIENT_ID="$E2E_CLI_CLIENT_ID"
+export MINI_AI_API_URL="$API_TARGET" OIDC_CLI_CLIENT_ID="$E2E_CLI_CLIENT_ID"
 MINI_AI_ACCESS_TOKEN="$(curl -fsS --max-time 5 -X POST "$OIDC_ISSUER_URL/protocol/openid-connect/token" \
   --data-urlencode grant_type=password --data-urlencode "client_id=$E2E_CLI_CLIENT_ID" \
   --data-urlencode 'scope=openid profile' \
   --data-urlencode "username=$E2E_ADMIN_USERNAME" --data-urlencode "password=$E2E_ADMIN_PASSWORD" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
 export MINI_AI_ACCESS_TOKEN
+resource_name="cli-k9s-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+cli_resources="$($cli_binary api-resources --context "$E2E_JOB_CLUSTER")"
+grep -q 'configmaps' <<<"$cli_resources"
+grep -Eq '^pods[[:space:]].*pp' <<<"$cli_resources"
+"$cli_binary" get pp --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -o json >/dev/null
+pulse_output="$($cli_binary pulses --context "$E2E_JOB_CLUSTER" 2>"$lab/cli-pulses.err")"
+grep -Fq 'Nodes: Ready 3/3' <<<"$pulse_output"
+grep -Fq 'Could not list Deployment resources; check deployments list RBAC access.' "$lab/cli-pulses.err"
+printf 'CLI Pulses reported live Node state and explained denied workload list access.\n'
+can_list_pods="$($cli_binary auth can-i list pods --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -q '^yes$' <<<"$can_list_pods"
+cannot_get_secrets="$($cli_binary auth can-i get secrets --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -q '^no$' <<<"$cannot_get_secrets"
+printf 'CLI RBAC review confirmed allowed Pod list and not-allowed Secret get.\n'
+access_rules="$($cli_binary auth can-i --list --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -Fq 'resources=jobs' <<<"$access_rules"
+grep -Fq 'resources=configmaps' <<<"$access_rules"
+printf 'CLI RBAC rules listed namespaced Job and ConfigMap permissions.\n'
+cat > "$lab/cli-configmap.yaml" <<YAML
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: $resource_name
+  namespace: $E2E_JOB_NAMESPACE
+  labels:
+    mini-ai-sort-suite: $resource_name
+data:
+  owner: cli-test
+YAML
+"$cli_binary" apply --context "$E2E_JOB_CLUSTER" --file "$lab/cli-configmap.yaml" -n "$E2E_JOB_NAMESPACE" >/dev/null
+used_by_pod="cli-config-reader-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $used_by_pod
+spec:
+  restartPolicy: Never
+  containers:
+    - name: reader
+      image: $CI_JOB_IMAGE
+      command: ["/bin/sleep", "600"]
+      volumeMounts:
+        - name: model-config
+          mountPath: /etc/model
+  volumes:
+    - name: model-config
+      configMap:
+        name: $resource_name
+YAML
+used_by_output="$($cli_binary used-by configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -Fq "ConfigMap/$resource_name" <<<"$used_by_output"
+grep -Fq "used-by → Pod/$used_by_pod" <<<"$used_by_output"
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" delete pod "$used_by_pod" --ignore-not-found --wait=false >/dev/null
+printf 'CLI UsedBy found a live Pod mounting the selected ConfigMap.\n'
+editor="$lab/mini-ai-edit"
+cat > "$editor" <<'SH'
+#!/bin/sh
+sed -i 's/owner: cli-test/owner: edited-by-cli/' "$1"
+SH
+chmod +x "$editor"
+VISUAL="$editor" EDITOR="$editor" "$cli_binary" edit configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" \
+  -n "$E2E_JOB_NAMESPACE" >/dev/null
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get configmap "$resource_name" -o jsonpath='{.data.owner}')" == "edited-by-cli" ]]
+copy_name="${resource_name}-copy"
+"$cli_binary" copy configmaps "$resource_name" "$copy_name" --context "$E2E_JOB_CLUSTER" \
+  -n "$E2E_JOB_NAMESPACE" >/dev/null
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get configmap "$copy_name" -o jsonpath='{.data.owner}')" == "edited-by-cli" ]]
+description="$("$cli_binary" describe configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+sorted_configmaps="$("$cli_binary" get configmaps --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" \
+  -l "mini-ai-sort-suite=$resource_name" --sort-by .metadata.name -o json)"
+python3 -c 'import json,sys; names=[item["metadata"]["name"] for item in json.load(sys.stdin)]; assert names == sorted(names), names' <<<"$sorted_configmaps"
+custom_columns="$("$cli_binary" get configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -q '^NAME[[:space:]]\+OWNER$' <<<"$custom_columns"
+grep -q "^$resource_name[[:space:]]\+edited-by-cli$" <<<"$custom_columns"
+if grep -q 'HIDDEN' <<<"$custom_columns"; then
+  printf 'CLI rendered a configured hidden column.\n' >&2
+  exit 1
+fi
+if grep -q 'GLOBAL' <<<"$custom_columns"; then
+  printf 'CLI did not select the namespace-specific custom view.\n' >&2
+  exit 1
+fi
+wide_columns="$("$cli_binary" get configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -o wide)"
+grep -q '^NAME[[:space:]]\+OWNER[[:space:]]\+WIDE' <<<"$wide_columns"
+grep -q "$E2E_JOB_NAMESPACE" <<<"$wide_columns"
+if grep -q 'GLOBAL' <<<"$wide_columns"; then
+  printf 'CLI wide view leaked the global custom view.\n' >&2
+  exit 1
+fi
+printf 'CLI sorted filtered ConfigMaps and rendered namespace-specific NAME/OWNER columns.\n'
+grep -Fq "Name:       $resource_name" <<<"$description"
+grep -q '^Events:$' <<<"$description"
+events_output="$("$cli_binary" events --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --field-selector type=Warning)"
+grep -q '^NAME' <<<"$events_output"
+remote_pod="cli-remote-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+forward_pod="cli-forward-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+forward_service="cli-forward-service-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+forward_deployment="cli-forward-deployment-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" run "$forward_pod" --labels "app=$forward_pod" --image "$CI_JOB_IMAGE" --restart=Never --command -- \
+  /bin/sh -ec 'mkdir -p /www; printf "mini-ai-port-forward-ok\n" >/www/index.html; exec httpd -f -p 8080 -h /www' >/dev/null
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" wait --for=condition=Ready "pod/$forward_pod" --timeout=30s >/dev/null
+forward_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+"$cli_binary" port-forward "pod/$forward_pod" "$forward_port:8080" --context "$E2E_JOB_CLUSTER" \
+  -n "$E2E_JOB_NAMESPACE" >"$lab/cli-port-forward.log" 2>&1 &
+forward_pid=$!
+for _ in {1..100}; do
+  if ! kill -0 "$forward_pid" 2>/dev/null; then
+    cat "$lab/cli-port-forward.log" >&2
+    printf 'CLI port-forward exited before opening the local port.\n' >&2
+    exit 1
+  fi
+  if curl -fsS --max-time 1 "http://127.0.0.1:$forward_port/" >"$lab/forward-response" 2>/dev/null; then break; fi
+  sleep .1
+done
+if ! grep -Fq 'mini-ai-port-forward-ok' "$lab/forward-response"; then
+  cat "$lab/cli-port-forward.log" >&2
+  printf 'CLI port-forward did not relay HTTP traffic from loopback to the Pod.\n' >&2
+  exit 1
+fi
+kill -INT "$forward_pid"
+if wait "$forward_pid"; then
+  forward_status=0
+else
+  forward_status=$?
+fi
+if [[ "$forward_status" != "0" ]]; then
+  cat "$lab/cli-port-forward.log" >&2
+  printf 'CLI port-forward did not stop cleanly (status=%s).\n' "$forward_status" >&2
+  exit 1
+fi
+forward_pid=
+printf 'CLI Pod port-forward relayed HTTP over loopback and stopped cleanly.\n'
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" expose pod "$forward_pod" --name "$forward_service" --port=80 --target-port=8080 >/dev/null
+service_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+"$cli_binary" port-forward "service/$forward_service" "$service_port:80" --context "$E2E_JOB_CLUSTER" \
+  -n "$E2E_JOB_NAMESPACE" >"$lab/cli-service-port-forward.log" 2>&1 &
+forward_pid=$!
+for _ in {1..100}; do
+  if ! kill -0 "$forward_pid" 2>/dev/null; then
+    cat "$lab/cli-service-port-forward.log" >&2
+    printf 'CLI Service port-forward exited before opening the local port.\n' >&2
+    exit 1
+  fi
+  if curl -fsS --max-time 1 "http://127.0.0.1:$service_port/" >"$lab/service-forward-response" 2>/dev/null; then break; fi
+  sleep .1
+done
+if ! grep -Fq 'mini-ai-port-forward-ok' "$lab/service-forward-response"; then
+  cat "$lab/cli-service-port-forward.log" >&2
+  printf 'CLI Service port-forward did not resolve its selected Pod and relay HTTP traffic.\n' >&2
+  exit 1
+fi
+kill -INT "$forward_pid"
+if wait "$forward_pid"; then
+  service_forward_status=0
+else
+  service_forward_status=$?
+fi
+if [[ "$service_forward_status" != "0" ]]; then
+  cat "$lab/cli-service-port-forward.log" >&2
+  printf 'CLI Service port-forward did not stop cleanly (status=%s).\n' "$service_forward_status" >&2
+  exit 1
+fi
+forward_pid=
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" delete service "$forward_service" --ignore-not-found --wait=false >/dev/null
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" delete pod "$forward_pod" --ignore-not-found --wait=false >/dev/null
+printf 'CLI Service port-forward resolved a Ready Pod and relayed HTTP over loopback.\n'
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $forward_deployment
+  namespace: $E2E_JOB_NAMESPACE
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: $forward_deployment
+  template:
+    metadata:
+      labels:
+        app: $forward_deployment
+    spec:
+      containers:
+        - name: web
+          image: $CI_JOB_IMAGE
+          command: ["/bin/sh", "-ec"]
+          args: ["mkdir -p /www; printf 'mini-ai-port-forward-workload-ok\\n' >/www/index.html; exec httpd -f -p 8080 -h /www"]
+          ports:
+            - name: http
+              containerPort: 8080
+YAML
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" wait --for=condition=Available "deployment/$forward_deployment" --timeout=30s >/dev/null
+xray_output="$($cli_binary xray deployments "$forward_deployment" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --depth 4)"
+grep -Fq "Deployment/$forward_deployment" <<<"$xray_output"
+grep -Fq 'selects → ReplicaSet/' <<<"$xray_output"
+grep -Fq 'Pod/' <<<"$xray_output"
+grep -Fq 'Node/' <<<"$xray_output"
+printf 'CLI XRay resolved Deployment, ReplicaSet, Pod and Node through the live API.\n'
+workload_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+"$cli_binary" port-forward "deployment/$forward_deployment" "$workload_port:8080" --context "$E2E_JOB_CLUSTER" \
+  -n "$E2E_JOB_NAMESPACE" >"$lab/cli-workload-port-forward.log" 2>&1 &
+forward_pid=$!
+for _ in {1..100}; do
+  if ! kill -0 "$forward_pid" 2>/dev/null; then
+    cat "$lab/cli-workload-port-forward.log" >&2
+    printf 'CLI workload port-forward exited before opening the local port.\n' >&2
+    exit 1
+  fi
+  if curl -fsS --max-time 1 "http://127.0.0.1:$workload_port/" >"$lab/workload-forward-response" 2>/dev/null; then break; fi
+  sleep .1
+done
+if ! grep -Fq 'mini-ai-port-forward-workload-ok' "$lab/workload-forward-response"; then
+  cat "$lab/cli-workload-port-forward.log" >&2
+  printf 'CLI Deployment port-forward did not resolve its Ready Pod and relay HTTP traffic.\n' >&2
+  exit 1
+fi
+kill -INT "$forward_pid"
+if wait "$forward_pid"; then
+  workload_forward_status=0
+else
+  workload_forward_status=$?
+fi
+if [[ "$workload_forward_status" != "0" ]]; then
+  cat "$lab/cli-workload-port-forward.log" >&2
+  printf 'CLI Deployment port-forward did not stop cleanly (status=%s).\n' "$workload_forward_status" >&2
+  exit 1
+fi
+forward_pid=
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" delete deployment "$forward_deployment" --ignore-not-found --wait=false >/dev/null
+printf 'CLI Deployment port-forward resolved a Ready Pod and relayed HTTP over loopback.\n'
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" run "$remote_pod" --image "$CI_JOB_IMAGE" --restart=Never --command -- /bin/sh -c 'sleep 2; echo mini-ai-attach-ok; sleep 600' >/dev/null
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" wait --for=condition=Ready "pod/$remote_pod" --timeout=30s >/dev/null
+if remote_output="$("$cli_binary" exec "$remote_pod" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -c "$remote_pod" --stdin -- /bin/sh -c 'printf mini-ai-exec-ok; exit 7' 2>&1)"; then
+  remote_status=0
+else
+  remote_status=$?
+fi
+if [[ "$remote_status" != "7" ]] || ! grep -Fq 'mini-ai-exec-ok' <<<"$remote_output"; then
+  printf 'CLI exec did not preserve output and exit status (status=%s):\n%s\n' "$remote_status" "$remote_output" >&2
+  exit 1
+fi
+stdin_output="$(printf 'mini-ai-stdin-ok\n' | "$cli_binary" exec "$remote_pod" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -c "$remote_pod" --stdin -- /bin/sh -c 'IFS= read -r input; printf "received:%s" "$input"')"
+grep -Fq 'received:mini-ai-stdin-ok' <<<"$stdin_output"
+attach_log="$lab/cli-attach.log"
+"$cli_binary" attach "$remote_pod" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -c "$remote_pod" >"$attach_log" 2>&1 &
+attach_pid=$!
+for _ in {1..80}; do
+  if grep -Fq 'mini-ai-attach-ok' "$attach_log"; then break; fi
+  if ! kill -0 "$attach_pid" 2>/dev/null; then break; fi
+  sleep .1
+done
+if ! grep -Fq 'mini-ai-attach-ok' "$attach_log"; then
+  kill -TERM "$attach_pid" 2>/dev/null || true
+  wait "$attach_pid" 2>/dev/null || true
+  cat "$attach_log" >&2
+  printf 'CLI attach did not receive the container output.\n' >&2
+  exit 1
+fi
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" delete pod "$remote_pod" --ignore-not-found --wait=false >/dev/null
+if wait "$attach_pid"; then
+  attach_status=0
+else
+  attach_status=$?
+fi
+if [[ "$attach_status" != "0" ]]; then
+  cat "$attach_log" >&2
+  printf 'CLI attach did not close cleanly after deleting its Pod (status=%s).\n' "$attach_status" >&2
+  exit 1
+fi
+resource_json="$("$cli_binary" get configmaps "$resource_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -o json)"
+python3 -c 'import json,sys; assert json.load(sys.stdin)["data"]["owner"] == "edited-by-cli"' <<<"$resource_json"
+watch_name="cli-watch-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+watch_output="$lab/cli-watch.log"
+"$cli_binary" get configmaps --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -w >"$watch_output" 2>&1 &
+watch_pid=$!
+for _ in {1..50}; do
+  if ! kill -0 "$watch_pid" 2>/dev/null; then
+    cat "$watch_output" >&2
+    printf 'CLI native watch exited before the resource change.\n' >&2
+    exit 1
+  fi
+  sleep .1
+done
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" create configmap "$watch_name" --from-literal=source=cli-watch >/dev/null
+for _ in {1..100}; do
+  if grep -Fq "$watch_name" "$watch_output"; then break; fi
+  sleep .1
+done
+if ! grep -Fq "$watch_name" "$watch_output"; then
+  kill -TERM "$watch_pid" 2>/dev/null || true
+  wait "$watch_pid" 2>/dev/null || true
+  cat "$watch_output" >&2
+  printf 'CLI native watch did not receive the ConfigMap event.\n' >&2
+  exit 1
+fi
+kill -TERM "$watch_pid" 2>/dev/null || true
+wait "$watch_pid" 2>/dev/null || true
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" delete configmap "$watch_name" --ignore-not-found --wait=false >/dev/null
+declined_delete="$(printf 'n\n' | "$cli_binary" delete configmaps "$resource_name" "$copy_name" \
+  --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -Fq '2 object(s)' <<<"$declined_delete"
+grep -Fq 'Delete canceled.' <<<"$declined_delete"
+[[ -n "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get configmap "$resource_name" --ignore-not-found)" ]]
+"$cli_binary" delete configmaps "$resource_name" "$copy_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -y >/dev/null
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get configmap "$resource_name" --ignore-not-found)" == "" ]]
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get configmap "$copy_name" --ignore-not-found)" == "" ]]
+scale_name="cli-scale-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+cat > "$lab/cli-scale-deployment.yaml" <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $scale_name
+  namespace: $E2E_JOB_NAMESPACE
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: $scale_name
+  template:
+    metadata:
+      labels:
+        app: $scale_name
+    spec:
+      containers:
+        - name: app
+          image: $CI_JOB_IMAGE
+          command: ["/bin/sleep", "600"]
+YAML
+"$cli_binary" apply --context "$E2E_JOB_CLUSTER" --file "$lab/cli-scale-deployment.yaml" -n "$E2E_JOB_NAMESPACE" >/dev/null
+"$cli_binary" scale deployments "$scale_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --replicas 2 >/dev/null
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get deployment "$scale_name" -o jsonpath='{.spec.replicas}')" == "2" ]]
+"$cli_binary" restart deployments "$scale_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" >/dev/null
+[[ -n "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get deployment "$scale_name" -o 'jsonpath={.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}')" ]]
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" rollout status "deployment/$scale_name" --timeout=60s >/dev/null
+rollout_history="$("$cli_binary" rollout history deployments "$scale_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+grep -Fq 'REVISION' <<<"$rollout_history"
+grep -Fq 'cli-scale-' <<<"$rollout_history"
+revision_one="$("$cli_binary" rollout history deployments "$scale_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --revision 1)"
+grep -Fq "$CI_JOB_IMAGE" <<<"$revision_one"
+"$cli_binary" rollout undo deployments "$scale_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --to-revision 1 >/dev/null
+[[ -z "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get deployment "$scale_name" -o 'jsonpath={.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}')" ]]
+stateful_name="cli-stateful-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+cat > "$lab/cli-statefulset.yaml" <<YAML
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: $stateful_name
+  namespace: $E2E_JOB_NAMESPACE
+spec:
+  serviceName: $stateful_name
+  replicas: 1
+  selector:
+    matchLabels:
+      app: $stateful_name
+  template:
+    metadata:
+      labels:
+        app: $stateful_name
+    spec:
+      containers:
+        - name: app
+          image: $CI_JOB_IMAGE
+          command: ["/bin/sleep", "600"]
+YAML
+"$cli_binary" apply --context "$E2E_JOB_CLUSTER" --file "$lab/cli-statefulset.yaml" -n "$E2E_JOB_NAMESPACE" >/dev/null
+"$cli_binary" scale statefulsets "$stateful_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --replicas 2 >/dev/null
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get statefulset "$stateful_name" -o jsonpath='{.spec.replicas}')" == "2" ]]
+"$cli_binary" restart statefulsets "$stateful_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" >/dev/null
+[[ -n "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get statefulset "$stateful_name" -o 'jsonpath={.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}')" ]]
+daemon_name="cli-daemon-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+cat > "$lab/cli-daemonset.yaml" <<YAML
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: $daemon_name
+  namespace: $E2E_JOB_NAMESPACE
+spec:
+  selector:
+    matchLabels:
+      app: $daemon_name
+  template:
+    metadata:
+      labels:
+        app: $daemon_name
+    spec:
+      containers:
+        - name: app
+          image: $CI_JOB_IMAGE
+          command: ["/bin/sleep", "600"]
+YAML
+"$cli_binary" apply --context "$E2E_JOB_CLUSTER" --file "$lab/cli-daemonset.yaml" -n "$E2E_JOB_NAMESPACE" >/dev/null
+"$cli_binary" restart daemonsets "$daemon_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" >/dev/null
+[[ -n "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get daemonset "$daemon_name" -o 'jsonpath={.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}')" ]]
+"$cli_binary" delete deployments "$scale_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -y >/dev/null
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get deployment "$scale_name" --ignore-not-found)" == "" ]]
+"$cli_binary" delete statefulsets "$stateful_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -y >/dev/null
+"$cli_binary" delete daemonsets "$daemon_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -y >/dev/null
+cronjob_name="cli-cron-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+cat > "$lab/cli-cronjob.yaml" <<YAML
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: $cronjob_name
+  namespace: $E2E_JOB_NAMESPACE
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: true
+  jobTemplate:
+    metadata:
+      labels:
+        app: $cronjob_name
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: workload
+              image: $CI_JOB_IMAGE
+              command: ["/bin/sleep", "600"]
+YAML
+"$cli_binary" apply --context "$E2E_JOB_CLUSTER" --file "$lab/cli-cronjob.yaml" -n "$E2E_JOB_NAMESPACE" >/dev/null
+triggered="$($cli_binary trigger cronjobs "$cronjob_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE")"
+triggered_job="$(awk '{print $3}' <<<"$triggered" | cut -d/ -f2)"
+[[ "$triggered_job" == "$cronjob_name"-* ]]
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get job "$triggered_job" -o jsonpath='{.metadata.ownerReferences[0].name}')" == "$cronjob_name" ]]
+"$cli_binary" delete jobs "$triggered_job" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -y >/dev/null
+"$cli_binary" delete cronjobs "$cronjob_name" --context "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" -y >/dev/null
+node_name="${E2E_KIND_NAME}-worker"
+"$cli_binary" cordon "$node_name" --context "$E2E_JOB_CLUSTER" >/dev/null
+[[ "$("${k[@]}" get node "$node_name" -o jsonpath='{.spec.unschedulable}')" == "true" ]]
+"$cli_binary" uncordon "$node_name" --context "$E2E_JOB_CLUSTER" >/dev/null
+[[ "$("${k[@]}" get node "$node_name" -o jsonpath='{.spec.unschedulable}')" != "true" ]]
+drain_pod="cli-drain-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $drain_pod
+  namespace: $E2E_JOB_NAMESPACE
+spec:
+  nodeName: $node_name
+  terminationGracePeriodSeconds: 0
+  restartPolicy: Never
+  containers:
+    - name: drain-test
+      image: $CI_JOB_IMAGE
+      command: ["/bin/sleep", "600"]
+      volumeMounts:
+        - name: scratch
+          mountPath: /scratch
+  volumes:
+    - name: scratch
+      emptyDir: {}
+YAML
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pod "$drain_pod" -o jsonpath='{.spec.nodeName}')" == "$node_name" ]]
+if unsafe_drain="$("$cli_binary" drain "$node_name" --context "$E2E_JOB_CLUSTER" 2>&1)"; then
+  echo 'drain unexpectedly accepted an unmanaged Pod without --force' >&2
+  exit 1
+else
+  unsafe_drain_status=$?
+fi
+[[ "$unsafe_drain_status" != 0 ]]
+[[ "$("${k[@]}" get node "$node_name" -o jsonpath='{.spec.unschedulable}')" != "true" ]]
+if emptydir_drain="$("$cli_binary" drain "$node_name" --context "$E2E_JOB_CLUSTER" --force 2>&1)"; then
+  echo 'drain unexpectedly accepted an emptyDir Pod without --delete-emptydir-data' >&2
+  exit 1
+else
+  emptydir_drain_status=$?
+fi
+[[ "$emptydir_drain_status" != 0 ]]
+[[ "$("${k[@]}" get node "$node_name" -o jsonpath='{.spec.unschedulable}')" != "true" ]]
+drain_report="$("$cli_binary" drain "$node_name" --context "$E2E_JOB_CLUSTER" --force --delete-emptydir-data)"
+python3 -c 'import json,sys; report=json.load(sys.stdin); assert report["cordoned"] is True; assert f"{sys.argv[1]}/{sys.argv[2]}" in report["evicted"]; assert not report["blocked"]' "$E2E_JOB_NAMESPACE" "$drain_pod" <<<"$drain_report"
+for _ in {1..50}; do
+  if [[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pod "$drain_pod" --ignore-not-found)" == "" ]]; then break; fi
+  sleep .1
+done
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pod "$drain_pod" --ignore-not-found)" == "" ]]
+[[ "$("${k[@]}" get node "$node_name" -o jsonpath='{.spec.unschedulable}')" == "true" ]]
+"$cli_binary" uncordon "$node_name" --context "$E2E_JOB_CLUSTER" >/dev/null
+[[ "$("${k[@]}" get node "$node_name" -o jsonpath='{.spec.unschedulable}')" != "true" ]]
+pdb_pod="cli-drain-pdb-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+pdb_name="${pdb_pod}-guard"
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $pdb_pod
+  namespace: $E2E_JOB_NAMESPACE
+  labels:
+    drain-pdb-case: $pdb_pod
+spec:
+  nodeName: $node_name
+  terminationGracePeriodSeconds: 0
+  restartPolicy: Never
+  containers:
+    - name: drain-test
+      image: $CI_JOB_IMAGE
+      command: ["/bin/sleep", "600"]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: $pdb_name
+  namespace: $E2E_JOB_NAMESPACE
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      drain-pdb-case: $pdb_pod
+YAML
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" wait --for=condition=Ready "pod/$pdb_pod" --timeout=30s >/dev/null
+for _ in {1..100}; do
+  if [[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pdb "$pdb_name" -o jsonpath='{.status.disruptionsAllowed}')" == "0" ]]; then break; fi
+  sleep .1
+done
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pdb "$pdb_name" -o jsonpath='{.status.disruptionsAllowed}')" == "0" ]]
+pdb_report="$("$cli_binary" drain "$node_name" --context "$E2E_JOB_CLUSTER" --force)"
+python3 -c 'import json,sys; report=json.load(sys.stdin); assert report["cordoned"] is True; assert any(entry.get("pod")==f"{sys.argv[1]}/{sys.argv[2]}" and entry.get("reason")=="PodDisruptionBudget" for entry in report["blocked"])' "$E2E_JOB_NAMESPACE" "$pdb_pod" <<<"$pdb_report"
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pod "$pdb_pod" -o jsonpath='{.metadata.name}')" == "$pdb_pod" ]]
+"${k[@]}" -n "$E2E_JOB_NAMESPACE" delete pdb "$pdb_name" --wait=true >/dev/null
+pdb_drain_report="$("$cli_binary" drain "$node_name" --context "$E2E_JOB_CLUSTER" --force)"
+python3 -c 'import json,sys; report=json.load(sys.stdin); assert f"{sys.argv[1]}/{sys.argv[2]}" in report["evicted"]; assert not report["blocked"]' "$E2E_JOB_NAMESPACE" "$pdb_pod" <<<"$pdb_drain_report"
+[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pod "$pdb_pod" --ignore-not-found)" == "" ]]
+"$cli_binary" uncordon "$node_name" --context "$E2E_JOB_CLUSTER" >/dev/null
+[[ "$("${k[@]}" get node "$node_name" -o jsonpath='{.spec.unschedulable}')" != "true" ]]
+printf 'CLI resources, describe/events, exec/attach, apply/edit/copy, get, native watch, Deployment/StatefulSet scale, Deployment/StatefulSet/DaemonSet restart, Deployment rollout history/undo, CronJob trigger, safe drain, PDB blocking/retry and delete checks passed.\n'
 cat > "$lab/cli-job.yaml" <<YAML
 apiVersion: batch/v1
 kind: Job
@@ -329,6 +899,19 @@ for ((attempt=0; attempt<30; attempt++)); do
   if grep -q '^status: RUNNING$' <<<"$status_output"; then break; fi
   sleep 1
 done
-grep -q '^status: RUNNING$' <<<"$status_output"
-[[ "$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get jobs -l "mini-ai-platform-task=$task_id" -o name | wc -l)" -eq 1 ]]
-printf 'CLI YAML submit, idempotent replay, status lookup and single Job checks passed.\n'
+if ! grep -q '^status: RUNNING$' <<<"$status_output"; then
+  printf 'CLI task status did not reach RUNNING:\n%s\n' "$status_output" >&2
+  "${k[@]}" -n "$E2E_JOB_NAMESPACE" get jobs,pods -l "mini-ai-platform-task=$task_id" -o yaml >&2 || true
+  exit 1
+fi
+job_names="$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get jobs -l "mini-ai-platform-task=$task_id" -o name)"
+job_count="$(grep -c . <<<"$job_names" || true)"
+if [[ "$job_count" -ne 1 ]]; then
+  printf 'Expected exactly one CLI-managed Job, got %s:\n%s\n' "$job_count" "$job_names" >&2
+  exit 1
+fi
+pod_name="$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pods -l "mini-ai-platform-task=$task_id" -o jsonpath='{.items[0].metadata.name}')"
+"$cli_binary" logs "$pod_name" --cluster "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --container workload --tail 10 >/dev/null
+all_container_logs="$("$cli_binary" logs "$pod_name" --cluster "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --all-containers --tail 10)"
+grep -q -- '--- container: workload ---' <<<"$all_container_logs"
+printf 'CLI YAML submit, idempotent replay, status, single Job and single/all-container Pod logs checks passed.\n'

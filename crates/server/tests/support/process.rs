@@ -12,7 +12,21 @@ pub struct ApiProcess {
 }
 
 impl ApiProcess {
+    #[allow(dead_code)] // Some test binaries only launch explicit policy combinations.
     pub async fn launch(database_url: &str, schema: &str) -> Self {
+        Self::launch_configured(
+            database_url,
+            schema,
+            &[("SCHEDULER_CONCURRENCY_STRATEGY", "global")],
+        )
+        .await
+    }
+
+    pub async fn launch_configured(
+        database_url: &str,
+        schema: &str,
+        settings: &[(&str, &str)],
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut bind: SocketAddr = std::env::var("TEST_BIND_ADDR")
             .expect("set TEST_BIND_ADDR")
@@ -31,6 +45,7 @@ impl ApiProcess {
             )
             .env("SIM_LEGACY_CLUSTER_ID", "simulation")
             .env("BIND_ADDR", bind.to_string())
+            .envs(settings.iter().copied())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
