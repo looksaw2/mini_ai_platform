@@ -5,19 +5,20 @@ export type FinishAction = "complete" | "cancel";
 export type TaskActionsProps = {
   task: TaskView;
   busy: boolean;
+  readOnly?: boolean;
   allowComplete?: boolean;
   onAction: (id: string, action: FinishAction) => void;
 };
 
-export function TaskActions({ task, busy, onAction, allowComplete = true }: TaskActionsProps) {
+export function TaskActions({ task, busy, readOnly = false, onAction, allowComplete = true }: TaskActionsProps) {
   if (task.status !== "QUEUED" && task.status !== "RUNNING" && task.status !== "UNCONFIRMED") return null;
   return (
     <div className="flex flex-wrap justify-end gap-1">
       {allowComplete && task.status === "RUNNING" && (
-        <Button variant="ghost" compact type="button" disabled={busy} aria-label={`完成 ${task.name}`}
+        <Button variant="ghost" compact type="button" disabled={busy || readOnly} aria-label={`完成 ${task.name}`}
           onClick={() => onAction(task.id, "complete")}>完成</Button>
       )}
-      <Button variant="ghost" compact type="button" disabled={busy} aria-label={`取消 ${task.name}`}
+      <Button variant="ghost" compact type="button" disabled={busy || readOnly} aria-label={`取消 ${task.name}`}
         onClick={() => onAction(task.id, "cancel")}>取消</Button>
     </div>
   );

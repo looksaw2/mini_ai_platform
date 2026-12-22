@@ -143,21 +143,56 @@ export OIDC_ISSUER_URL=https://auth.example.test/realms/mini-ai
 export OIDC_CLI_CLIENT_ID=mini-ai-cli
 cargo install --path crates/cli --locked
 mini-ai login
+mini-ai version
+mini-ai info
 mini-ai submit --cluster research --file ./deployment.yaml
 # 按提交输出的 task ID 查看状态
 mini-ai status --cluster research --task 8d85a735-c266-4f51-8a20-1fc30027c7af
+# 浏览服务端按 RBAC 可发现的 API resources
+mini-ai api-resources --context research
+mini-ai get pods --context research -n training -l app=trainer -o yaml
+mini-ai get pods --context research -n training --sort-by .metadata.name
+mini-ai describe pods trainer-7 --context research -n training
+mini-ai xray deployments trainer-api --context research -n training --depth 4
+mini-ai events --context research -n training --field-selector type=Warning
+mini-ai logs trainer-7 --context research -n training --container worker --previous --timestamps --tail 200
+mini-ai exec trainer-7 --context research -n training --container worker --stdin --tty -- /bin/sh
+mini-ai attach trainer-7 --context research -n training --container worker --stdin --tty
+mini-ai port-forward pod/trainer-7 18080:8080 --context research -n training
+mini-ai port-forward service/trainer-api 18080:80 --context research -n training
+mini-ai get pods --context research -n training -w
+mini-ai scale deployments trainer-api --context research -n training --replicas 3
+mini-ai restart deployments trainer-api --context research -n training
+mini-ai rollout history deployments trainer-api --context research -n training
+mini-ai rollout undo deployments trainer-api --context research -n training --to-revision 2
+mini-ai trigger cronjobs nightly --context research -n training
+mini-ai cordon research-worker-1 --context research
+mini-ai uncordon research-worker-1 --context research
+mini-ai drain research-worker-1 --context research --force --delete-emptydir-data
+mini-ai get deployments --context research -A --field-selector metadata.name=trainer
+mini-ai apply --context research --file ./configmap.yaml -n training
+mini-ai edit configmaps trainer-config --context research -n training
+mini-ai copy configmaps trainer-config trainer-config-debug --context research -n training
+mini-ai delete configmaps example --context research -n training # 会先询问确认
 ```
 
-`mini-ai login` 会显示验证网址和一次性代码；CLI 保存的 token 文件权限为当前用户专用，`mini-ai logout` 会删除它。自动化环境可直接注入 `MINI_AI_ACCESS_TOKEN`。提交时会输出 `request_id`；网络结果不确定时，重试可带原来的 `--request-id`，以复用同一任务。
+`mini-ai login` 会显示验证网址和一次性代码；CLI 保存的 token 文件权限为当前用户专用，`mini-ai logout` 会删除它。自动化环境可直接注入 `MINI_AI_ACCESS_TOKEN`。`mini-ai info` 只显示 API/OIDC 地址与认证配置提示，不打印 token。提交时会输出 `request_id`；网络结果不确定时，重试可带原来的 `--request-id`，以复用同一任务。
+
+Kubernetes 资源命令通过同一服务端目录访问预配置集群；`--context` 是 `--cluster` 的别名。默认命名空间来自集群目录，也可用 `-n` 覆盖；集群范围资源不接受命名空间参数。`describe` 会列出对象字段和相关 Event；`logs` 支持指定容器或 `--all-containers`、previous、timestamps、tail 和 `-f`，日志 follow 每两秒读取一次新尾部；`get -w` 使用 Kubernetes 原生 watch 流并在 API 连接到期后续接 resourceVersion；Web 资源表也可显式打开实时 watch。Web 表头可对名称、命名空间、状态和创建时间排序当前已加载项目，并通过“返回”回到上一个资源；`/` 聚焦搜索、`r` 刷新、`?` 显示快捷键、`Esc` 关闭帮助/详情或清空搜索，输入框和终端聚焦时快捷键不会触发。CLI `get --sort-by .metadata.name` 对完整查询列表升序排序。`exec` 和 `attach` 支持 stdin、TTY 和容器选择。`port-forward` 支持 Pod 和 Service 的双向 TCP 隧道；Service 端口会按 selector 解析到 Ready Pod 和对应 `targetPort`。CLI 默认只监听 `127.0.0.1`，按 `Ctrl-C` 停止，可用 `--address` 显式指定监听 IP。Web 提供 sandbox HTTP 预览，脚本和协议升级被禁用。`scale` 支持 Deployment、StatefulSet 和 ReplicaSet；`restart` 支持 Deployment、StatefulSet 和 DaemonSet；Deployment 可读取 ReplicaSet revision 历史并按 revision 或上一版本回滚；`trigger cronjobs` 从 CronJob 模板创建一次性 Job；`cordon` 和 `uncordon` 切换节点是否接收新 Pod；`drain` 先 cordon，再通过 Eviction API 驱逐符合安全条件的 Pod，并最多等待 60 秒确认 Pod 删除。非控制器管理的 Pod 需要 `--force`，含 `emptyDir` 的 Pod 需要 `--delete-emptydir-data`；静态 Pod、DaemonSet Pod 和终态 Pod 会跳过，PDB 阻止的 Pod 会在结果中报告。`apply` 使用 Kubernetes server-side apply；`edit` 先读取对象、从 `VISUAL` 或 `EDITOR` 打开临时 YAML，编辑器命令以参数形式启动不经 shell，保存后再 server-side apply；未修改时不发送写请求。`copy` 读取对象、移除状态和服务端管理字段，再用新名称通过 server-side apply 创建副本。`delete` 先显示交互确认；脚本场景可显式加 `-y`。当前 Web/CLI 的 K9s 覆盖进度和未完成项见 [功能矩阵](docs/k9s-parity.md)。
+
+Web 资源表支持当前已加载页的多选和批量删除，失败项会保留为选择状态；CLI 可用 `mini-ai delete configmaps first second --context research -n training` 一次删除多个同类资源，并在不带 `-y` 时先确认名称列表。每个对象仍用 UID 前置条件删除。跨分页选择和批量编辑暂未实现。
+
+`auth can-i VERB RESOURCE[/SUBRESOURCE]` 使用 Kubernetes `SelfSubjectAccessReview` 检查单项权限；`auth can-i --list` 用 `SelfSubjectRulesReview` 列出命名空间内有效的资源规则。两项查询都检查服务端预配置的集群凭证，不会把 Web 登录用户冒充成 Kubernetes 用户。
 
 ### 部署时注入集群目录
 
 | 环境变量 | 配置 |
 | --- | --- |
 | `SIM_CLUSTERS_JSON` | 模拟集群目录，每项包含 `label`、`schema`，以及可选的 `provider`、`region`、`initial_nodes` 和 `node_locations`。每个模拟集群使用同一个 `DATABASE_URL` 下的独立 PostgreSQL schema。 |
-| `KUBE_CLUSTERS_JSON` | Kubernetes 集群目录，每项包含 `label`、`api_url`、`namespace`、`gpu_resource`、`job_image` 和 `token_env`，以及可选的 `provider`、`region`、`node_locations`、`ca_pem_env`、`scheduler_name`、`job_command`、`job_args`、`request_timeout_seconds` 和 `job_backoff_limit`。 |
+| `KUBE_CLUSTERS_JSON` | Kubernetes 集群目录，每项包含 `label`、`api_url`、`namespace`、`gpu_resource`、`job_image` 和 `token_env`，以及可选的 `provider`、`region`、`node_locations`、`resource_aliases`、`ca_pem_env`、`scheduler_name`、`job_command`、`job_args`、`request_timeout_seconds`、`job_backoff_limit` 和服务端强制的 `read_only`。 |
 
 - 两份目录的键是稳定的集群 ID，须全局唯一。前端侧边栏从 API 取目录。真实集群的地址、证书和 Token 仅由后端读取。提供商和地域是显示信息，可分别填 `alicloud`、`aws`、`volcengine` 或自定义名称。后端使用 Kubernetes API 和 Kubernetes RBAC。部署环境需要访问目标 API Server。可通过环境变量引用 Kubernetes ServiceAccount Bearer Token，并按有效期滚动更新凭据。各云的网络入口由部署方配置。[阿里云 ACK](https://www.alibabacloud.com/help/en/ack/ack-managed-and-ack-dedicated/user-guide/access-clusters) · [AWS EKS](https://docs.aws.amazon.com/us_en/eks/latest/userguide/cluster-endpoint.html) · [火山引擎 VKE](https://docs.volcengine.com/docs/vke/connecting-to-a-cluster?lang=zh)
+- `resource_aliases` 是可选的 GVR 短名映射，例如 `{"pp":"v1/pods","dep":"apps/v1/deployments"}`。core 资源可用 `v1/pods`，分组资源使用 `group/version/resource`。服务端只向 discovery 中实际存在的 GVR 添加别名；与集群资源名、Kind 或已有短名冲突的配置会忽略。Web 资源选择器显示别名，CLI 的 `get`、`describe`、`logs` 等资源参数按同一 discovery 短名解析。
 - 模拟集群的 schema 由部署方预建。首次绑定时，`initial_nodes` 为没有节点和任务的 schema 指定启动库存。之后库存、任务、幂等键和调度锁都在该集群的 schema 中，重启保留管理员调整与历史。
 - 模拟集群管理员可在侧栏的节点管理器粘贴或上传 `mini-ai-platform/v1`、`kind: SimulatedNode` YAML，设置 `metadata.name`、`spec.gpuCapacity` 和可选的 `spec.location`。例如：
 
@@ -177,6 +212,7 @@ mini-ai status --cluster research --task 8d85a735-c266-4f51-8a20-1fc30027c7af
   ```
 
   真实集群节点不能从控制台编辑，GPU 容量从 Kubernetes 读取。
+- Web/CLI 通用资源列表、详情和写入使用运行环境配置的 Kubernetes ServiceAccount；应用 YAML 需要对应资源的 `create` 与 `patch` 权限，删除需要 `delete`，读操作需要 `get` / `list`，实时 watch 还需要 `watch`，读取 Pod 日志需要 `get` `pods` 与 `get` `pods/log`。Pod exec/attach 需要 `pods/exec` 或 `pods/attach` 的 `get`、`create`；Pod 端口转发需要 `pods/portforward` `create`，Service 端口转发还需要 `services` 和 selector 命中的 `pods` 的 `get` / `list`。节点 cordon/drain 需要 nodes `patch`、集群范围 pods `list`，以及 core API group 的 `pods/eviction` `create` 权限。生产环境应按目标 namespace 与实际资源范围配置最小 RBAC。
 - `node_locations` 是按节点名配置的地点对象，包含 `label` 和可选的 `region`、`zone`、`latitude`、`longitude`。真实集群会读取 Kubernetes 的 region / zone 标签；经纬度从 `node_locations` 注入。管理员也可在模拟节点编辑器中维护地点。没有坐标的 GPU 节点会列在地球旁边，但不会被放到猜测的位置。
 - 模拟和 Kubernetes 模式都支持粘贴或上传单个 `.yaml` / `.yml` 文件，内容须为一个带 GPU 请求的 `batch/v1 Job` 或 `apps/v1 Deployment`，文件不能超过 128 KiB。Mock 只计算该清单的 GPU 需求并创建模拟任务，不会联系 Kubernetes API。真实集群会锁定 namespace、生成自己的对象名与关联标签，并将工作负载保存到 PostgreSQL，保证相同请求重试复用同一对象。真实集群拒绝特权容器、host network / PID / IPC、hostPath、Secret 挂载或引用、节点直绑和自选 ServiceAccount。取消 Deployment 会以前台级联删除它及其 Pod。每个集群凭据至少需要读取节点与 namespace 中的 Jobs、Deployments，并创建、删除这些工作负载。
 - 未设置 `SIM_CLUSTERS_JSON` 或设为空对象时，不创建模拟集群和示例库存。部署升级时请将原模拟集群的 ID 和 schema 放入目录。迁移只清理没有绑定、没有任务且精确匹配旧示例的节点，已绑定库存和历史数据会保留。通过 `SIM_LEGACY_CLUSTER_ID` 显式指定模拟集群，可继续使用旧的无集群前缀 API。通过 `DEFAULT_CLUSTER_ID` 可指定侧边栏初始集群。

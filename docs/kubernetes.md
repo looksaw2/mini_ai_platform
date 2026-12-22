@@ -6,7 +6,9 @@
 
 需要结束的训练任务对应命名空间中的一个 `batch/v1 Job`，由 Job 控制器创建 Pod。原表单继续按集群环境变量生成 Job；YAML 输入允许用户指定完整 Pod 模板。需要常驻的模型服务对应 `apps/v1 Deployment`，平台按 `replicas` × 每 Pod GPU 请求量显示资源需求，Deployment 达到期望可用副本数后显示运行中。Deployment 仍可取消，由平台删除 Deployment 并让控制器清理 Pod。
 
-YAML 只能提交单个 Job 或 Deployment，并且容器必须请求该集群配置的 GPU 扩展资源。平台覆盖对象名、namespace、管理标签和 Pod 任务标签；Deployment selector 也加入任务标签，以便稳定查询和归属检查。平台不允许特权容器、host network / PID / IPC、hostPath、Secret 挂载或引用、显式绑定节点或选择其他 ServiceAccount。API 只在 `KUBE_CLUSTERS_JSON` 指定的 namespace 创建受支持资源。
+YAML 任务提交目前只接受单个 Job 或 Deployment，并且容器必须请求该集群配置的 GPU 扩展资源。Kubernetes 资源浏览使用 API discovery，可见集群允许发现的标准资源和 CRD，并可按资源 scope、命名空间及 Kubernetes selectors 查询。YAML 任务 API 仍只在 `KUBE_CLUSTERS_JSON` 指定的 namespace 创建受支持工作负载。
+
+真实集群条目可设置 `"read_only":true`。服务端会拒绝任务提交和取消等写操作；Kubernetes RBAC 仍是底层的资源授权边界。默认值为 `false`。
 
 平台用自身任务 UUID 生成稳定的资源名称，在 Job / Deployment 和 Pod 模板复制任务标签。创建返回后，把 `{task_id, namespace, resource_kind, resource_name, resource_uid}` 写入 PostgreSQL。若创建回包丢失，按命名空间和稳定名称读回并核对任务标签，再补记 UID。取消按存储的资源类型读取并用 UID 前置条件删除。
 
@@ -37,6 +39,14 @@ YAML 提交 Job 和 Deployment 时，设备的最终选择和占用依然由 Kub
 ## D2.2.1 怎样同步结果并确认取消
 
 当前实现随概览请求读取集群对象。Job 优先采用 `Complete` 和 `Failed` 条件，否则 `status.ready > 0` 时显示运行。Deployment 按 `availableReplicas` 是否达到目标判断。可用 `WEB_REFRESH_INTERVAL_MS` 配置页面轮询。取消时校验 UID 后请求删除并记录取消，实际 Pod 清理可能滞后。集群对象消失、UID 异常与未确认创建需要单独核对。
+
+## D2.2.3 Pod 和 Service 端口转发
+
+管理员可用 `mini-ai port-forward pod/POD LOCAL_PORT:REMOTE_PORT --context CLUSTER -n NAMESPACE` 转发 Pod TCP 端口，也可将目标写为 `service/SERVICE`。Service 映射左侧本地端口，右侧 Service `spec.ports[].port`；平台按 Service selector 选一个 Ready Pod，再用该 Service 端口对应的 `targetPort` 建立 Pod 隧道。无 selector、没有 Ready Pod、UDP 端口或无法解析命名 `targetPort` 时返回错误。监听默认绑定 `127.0.0.1`，可用 `--address` 指定 IP，`Ctrl-C` 结束监听。每个本地 TCP 连接临时打开一个服务端 WebSocket，再由 kube-rs 的 `Api::portforward` 调用 Kubernetes `/portforward`，双向搬运原始字节；平台不保存活动会话状态。
+
+Web 端在 Pod 或 Service 详情输入远端 HTTP 端口后可打开请求级 HTTP 预览。Service 预览按 Service selector 和端口映射选 Ready Pod。预览走同一 Kubernetes 隧道，iframe 使用 sandbox，禁用脚本、表单和协议升级，并去掉平台 Cookie、Authorization 与上游 Set-Cookie。它适合查看简单 HTTP 页面；Web 浏览器没有本机 TCP 监听接口，所以任意 TCP 客户端场景使用 CLI。Deployment、StatefulSet 等工作负载尚不能直接作为转发目标。
+
+集群 ServiceAccount 需在目标命名空间有 `pods/portforward` 的 `create` 权限；Service 目标还需读取 Service 及 selector 命中的 Pod（`services`、`pods` 的 `get` / `list`）。平台只允许管理员会话、只读集群会拒绝端口转发；连接断开后上游隧道随请求结束。kind 端到端验收覆盖 Web Pod/Service HTTP 页面响应与 CLI Pod/Service loopback HTTP 往返、Ctrl-C 停止。
 
 下表和后续 LIST / WATCH 流程是增强设计，持续监听、Pod 级对账以及等待实际资源全部回收后才确认取消仍待实现。
 

@@ -6,6 +6,7 @@ export type TaskTableProps = {
   tasks: TaskView[];
   busy: boolean;
   allowComplete?: boolean;
+  readOnly?: boolean;
   onAction: (id: string, action: FinishAction) => void;
 };
 
@@ -29,7 +30,7 @@ const statusTone: Record<TaskView["status"], string> = {
   UNCONFIRMED: "bg-amber-50 text-amber-900 ring-amber-200",
 };
 
-export function TaskTable({ tasks, busy, onAction, allowComplete = true }: TaskTableProps) {
+export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnly = false }: TaskTableProps) {
   if (tasks.length === 0) {
     return (
       <div className="rounded-xl border border-dashed border-line bg-canvas/50 py-9 text-center text-sm text-muted">
@@ -63,7 +64,7 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true }: TaskT
                 </span>
               </td>
               {allowComplete && <td className={`${cell} font-mono text-xs text-muted wrap-anywhere`}>{task.current_node ?? "未分配"}</td>}
-              <td className={cell}><TaskActions task={task} busy={busy} allowComplete={allowComplete} onAction={onAction} /></td>
+              <td className={cell}><TaskActions task={task} busy={busy} readOnly={readOnly} allowComplete={allowComplete} onAction={onAction} /></td>
             </tr>
           ))}
         </tbody>

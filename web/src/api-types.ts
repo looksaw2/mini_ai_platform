@@ -29,3 +29,67 @@ export interface Overview {
   tasks: TaskView[];
   nodes: NodeView[];
 }
+
+export interface ApiResource {
+  group: string;
+  version: string;
+  resource: string;
+  kind: string;
+  namespaced: boolean;
+  short_names: string[];
+  verbs: string[];
+}
+
+export interface ResourcePage {
+  items: Record<string, unknown>[];
+  continue_token: string | null;
+  resource_version: string | null;
+}
+
+export interface XRayObject {
+  relation: string;
+  parent: string | null;
+  depth: number;
+  group: string;
+  version: string;
+  resource: string;
+  kind: string;
+  namespace: string | null;
+  name: string;
+  object: Record<string, unknown>;
+}
+
+export interface XRayResponse {
+  root: XRayObject;
+  related: XRayObject[];
+  warnings: string[];
+}
+
+export interface PulseResponse {
+  nodes: { total: number; ready: number; unschedulable: number } | null;
+  pods: { total: number; running: number; pending: number; failed: number; succeeded: number; unknown: number } | null;
+  workloads: { kind: string; total: number; desired: number; ready: number; unavailable: number }[];
+  warnings: string[];
+}
+
+export interface AccessReviewResponse {
+  allowed: boolean;
+  denied: boolean;
+  reason: string | null;
+  evaluation_error: string | null;
+}
+
+export interface AccessRulesResponse {
+  resource_rules: { verbs: string[]; api_groups: string[]; resources: string[]; resource_names: string[] }[];
+  non_resource_rules: { verbs: string[]; non_resource_urls: string[] }[];
+  incomplete: boolean;
+  evaluation_error: string | null;
+}
+
+
+export interface KubernetesWatchEvent {
+  type: "ADDED" | "MODIFIED" | "DELETED" | "BOOKMARK" | "ERROR" | string;
+  object: Record<string, unknown>;
+}
+
+export interface PodLogView { logs: string }

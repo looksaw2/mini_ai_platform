@@ -69,3 +69,18 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 | `bash tests/ci/console-e2e.sh` | 隔离 PostgreSQL、Keycloak 26.8.3、kind v1.37.0、kubectl 和 BusyBox 下，6 项 Playwright 浏览器测试通过；CLI YAML 提交、同请求重放、状态查询和仅创建一个 Job 的验收通过。 |
 
 端到端验收以实际 API 和 PostgreSQL 记录核对同一请求重试未产生重复任务；kind 里的 GPU 是模拟 extended resource，用于验证 Kubernetes 工作流，不代表已连真实 GPU 或生产云集群。该限制已写入 PR 描述。PR 合并和最终交付仍待用户审批。
+
+## K9s Web/CLI 核心版复验
+
+分支 `codex/k9s-web-cli-parity` 在本机隔离 PostgreSQL、Keycloak 26.8.3 和 kind v1.37.0 下复验：
+
+| 检查 | 实际结果 |
+|---|---|
+| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --workspace` | 166 项 Rust 单元与集成测试通过，1 项手工吞吐基准按设计忽略。 |
+| `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all -- --check` | 通过。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 74 项 Web 单测通过；类型检查和生产构建通过。 |
+| `bash tests/ci/console-e2e.sh` | 本轮隔离 kind 完整 Playwright 11/11 通过，浏览器实测资源返回、`/` 搜索、`r` 刷新、`?` 帮助及批量删除两个 ConfigMap；双容器 Pod 日志读回包含 `app` 和 `sidecar`，Web 资源选择器显示配置短名 `pp`。CLI 全套 acceptance 通过，实际用 `--sort-by .metadata.name` 排序筛选的 ConfigMap 结果；批量删除先拒绝确认并核实对象仍在，再用单个 `delete -y` 命令删除两个 ConfigMap；同时验证 `get pp`、`--all-containers` 日志及 `auth can-i --list`。 |
+
+新增 RBAC 查询通过 Kubernetes `SelfSubjectAccessReview` 检查服务端预配置的集群凭证；它不模拟 Web 登录用户的 Kubernetes 身份。Pod `--all-containers` 先读取 Pod spec 再逐容器查询日志；`resource_aliases` 由 API discovery 同时提供给 Web 与 CLI。资源排序、导航历史、默认键盘快捷键和多对象删除通过单测和真实 kind 浏览器/CLI 联测。完整 K9s 功能差异仍以 [功能矩阵](k9s-parity.md) 为准。
+
+本次继续扩展 XRay：Web 和 CLI 可请求 1–4 层关系深度，服务端以无状态 BFS 递归展开 owner、selector 命中资源和 Pod/Node 关系，最多返回 200 个关联对象，并在结果达到上限或 RBAC 阻止子查询时返回 warning。kind e2e 用真实 Deployment 资源验证 Web 选择深度 4 后显示 ReplicaSet、Pod、Node；CLI 同样输出完整 Deployment → ReplicaSet → Pod → Node 链路。资源浏览器 e2e 还使用随机 label 和 `metadata.name` field selector 并核对 Kubernetes API 只返回目标 ConfigMap。整个控制台脚本重新运行通过：11 项 Playwright 测试通过，随后 CLI 验收通过，脚本退出码为 0，并清理本轮创建的 kind 集群和数据库 schema。

@@ -2,6 +2,7 @@
 
 pub mod identity;
 pub mod jobs;
+pub mod kubernetes_console;
 pub mod simulation;
 
 use platform_domain::task::InputError;

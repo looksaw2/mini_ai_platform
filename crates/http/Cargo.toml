@@ -6,9 +6,13 @@ publish = false
 
 [dependencies]
 axum.workspace = true
+futures-util.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 platform-application.workspace = true
 platform-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros"] }
 yaml_serde.workspace = true
 uuid = { workspace = true, features = ["serde"] }

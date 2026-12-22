@@ -10,6 +10,7 @@ import { NodeUsage } from "./components/NodeUsage";
 import { OperationFeedback, shouldRefresh, type Operation, type OperationResult } from "./components/OperationFeedback";
 import { SubmitForm } from "./components/SubmitForm";
 import { TaskTable } from "./components/TaskTable";
+import { KubernetesConsole } from "./components/KubernetesConsole";
 import { beginRead, initialReadState, settleRead } from "./overview-state";
 
 const Globe = lazy(() => import("./components/Globe").then(({ Globe }) => ({ default: Globe })));
@@ -80,6 +81,7 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
   const [read, setRead] = useState(initialReadState);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ operation: Operation; result: OperationResult } | null>(null);
+  const [view, setView] = useState<"overview" | "resources">("overview");
   const readSeq = useRef(0);
   const writing = useRef(false);
   const mounted = useRef(false);
@@ -159,6 +161,14 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
         </div>
       </ConsoleHero>
 
+      {cluster.kind === "kubernetes" && <div className="flex gap-2" role="tablist" aria-label="集群功能">
+        <button type="button" role="tab" aria-selected={view === "overview"} className={`rounded-lg px-4 py-2 text-sm font-medium motion-safe:transition-colors ${view === "overview" ? "bg-ink text-white" : "border border-line bg-white text-muted hover:text-ink"}`} onClick={() => setView("overview")}>GPU 概览</button>
+        <button type="button" role="tab" aria-selected={view === "resources"} className={`rounded-lg px-4 py-2 text-sm font-medium motion-safe:transition-colors ${view === "resources" ? "bg-ink text-white" : "border border-line bg-white text-muted hover:text-ink"}`} onClick={() => setView("resources")}>Kubernetes 资源</button>
+      </div>}
+
+      {view === "resources" && cluster.kind === "kubernetes" ?
+        <KubernetesConsole cluster={cluster.id} defaultNamespace={cluster.default_namespace} refreshIntervalMs={cluster.refresh_interval_ms} readOnly={cluster.read_only || !admin} /> : <>
+
       {read.phase === "stale" && <Notice>数据未刷新，当前显示上次成功读取的记录。</Notice>}
       {read.phase === "error" && <Notice>读取状态失败，请刷新重试。</Notice>}
       {loading && !snapshot && <p role="status" className="text-sm text-muted">正在读取任务和节点状态…</p>}
@@ -195,7 +205,7 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
           <h2 id="submit-title" className="flex items-center gap-2 font-semibold">
             <Plus aria-hidden="true" className="size-4 text-forest" />新建任务
           </h2>
-          <SubmitForm busy={busy} gpuResource={cluster.gpu_resource ?? undefined} workloadMode={cluster.kind} hasKubernetesCluster={hasKubernetesCluster}
+          <SubmitForm busy={busy} readOnly={cluster.kind === "kubernetes" && cluster.read_only === true} gpuResource={cluster.gpu_resource ?? undefined} workloadMode={cluster.kind} hasKubernetesCluster={hasKubernetesCluster}
             onSelectKubernetes={onSelectKubernetes} onSubmit={(input) => void write({ kind: "submit", input })} />
           {feedback?.operation === "submit" && <OperationFeedback {...feedback} />}
         </section>
@@ -206,9 +216,10 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
           <ListTodo aria-hidden="true" className="size-4 text-forest" />任务列表
         </h2>
         {feedback && feedback.operation !== "submit" && <OperationFeedback {...feedback} />}
-        {snapshot && <TaskTable tasks={snapshot.tasks} busy={busy} allowComplete={simulation}
+        {snapshot && <TaskTable tasks={snapshot.tasks} busy={busy} readOnly={cluster.kind === "kubernetes" && cluster.read_only === true} allowComplete={simulation}
           onAction={(id, action) => void write({ kind: action, id })} />}
       </section>
+      </>}
     </>
   );
 }

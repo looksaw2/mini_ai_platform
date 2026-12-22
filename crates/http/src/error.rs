@@ -27,6 +27,8 @@ pub(super) enum ApiErrorCode {
     IdempotencyKeyConflict,
     TaskNotFound,
     TaskStateConflict,
+    InvalidResource,
+    ResourceNotFound,
     InvalidName,
     InvalidGpuCount,
     InvalidManifest,
@@ -38,7 +40,7 @@ pub(super) enum ApiErrorCode {
 #[derive(Serialize)]
 pub(super) struct ApiErrorBody {
     code: ApiErrorCode,
-    message: &'static str,
+    message: String,
     task: Option<Box<TaskView>>,
 }
 
@@ -53,12 +55,12 @@ pub(super) struct ApiError {
 }
 
 impl ApiError {
-    pub fn new(status: StatusCode, code: ApiErrorCode, message: &'static str) -> Self {
+    pub fn new(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Self {
         Self {
             status,
             body: ApiErrorBody {
                 code,
-                message,
+                message: message.into(),
                 task: None,
             },
         }

@@ -81,6 +81,7 @@ pub fn simulation_router(pool: PgPool) -> axum::Router {
         jobs: Arc::new(PgJobs::new(pool)),
         simulations,
         kubernetes: BTreeMap::new(),
+        kubernetes_console: BTreeMap::new(),
         catalog: vec![Cluster {
             id: id.clone(),
             label: "测试模拟集群".to_owned(),
@@ -89,6 +90,8 @@ pub fn simulation_router(pool: PgPool) -> axum::Router {
             gpu_resource: None,
             provider: None,
             region: None,
+            default_namespace: None,
+            read_only: false,
         }],
         legacy_cluster: Some(id),
         simulation_resource: None,

@@ -34,6 +34,14 @@ it("prevents a submission while another write is in progress", () => {
   expect(submit).not.toHaveBeenCalled();
 });
 
+it("disables workload writes when the cluster is read-only", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} readOnly onSubmit={submit} />);
+  expect((screen.getByRole("button", { name: "提交任务" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+  expect(submit).not.toHaveBeenCalled();
+});
+
 it("submits a Kubernetes Job or Deployment manifest without rewriting its YAML", () => {
   const submit = vi.fn();
   render(<SubmitForm busy={false} workloadMode="kubernetes" onSubmit={submit} />);
