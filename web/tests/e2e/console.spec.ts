@@ -147,7 +147,11 @@ test("configured kind cluster creates one Kubernetes Job on replay and cancels i
   const { task } = await response.json();
   const jobName = `mini-ai-${task.id.replaceAll("-", "")}`;
   const podSelector = `batch.kubernetes.io/job-name=${jobName}`;
-  await expect.poll(() => kubectl("get", "job", jobName, "--ignore-not-found"), { timeout: 20_000 }).not.toBe("");
+  // The API commits the outbox intent first; Kubernetes creation is asynchronous.
+  await expect.poll(
+    () => kubectl("get", "job", jobName, "--ignore-not-found"),
+    { timeout: 30_000 },
+  ).not.toBe("");
   const job = JSON.parse(kubectl("get", "job", jobName, "-o", "json"));
   const resource = required("E2E_GPU_RESOURCE");
   if (process.env.E2E_SCHEDULER_NAME) expect(job.spec.template.spec.schedulerName).toBe(process.env.E2E_SCHEDULER_NAME);
@@ -683,7 +687,11 @@ test("submits a GPU Deployment from YAML, replays without duplication and cancel
   const deploymentName = `mini-ai-${task.id.replaceAll("-", "")}`;
   const selector = `mini-ai-platform-task=${task.id}`;
   try {
-    await expect.poll(() => kubectl("get", "deployment", deploymentName, "--ignore-not-found"), { timeout: 20_000 }).not.toBe("");
+    // Wait for the outbox worker to apply the accepted request to Kubernetes.
+    await expect.poll(
+      () => kubectl("get", "deployment", deploymentName, "--ignore-not-found"),
+      { timeout: 30_000 },
+    ).not.toBe("");
     const deployment = JSON.parse(kubectl("get", "deployment", deploymentName, "-o", "json"));
     if (process.env.E2E_SCHEDULER_NAME) expect(deployment.spec.template.spec.schedulerName).toBe(process.env.E2E_SCHEDULER_NAME);
     expect(deployment.metadata.labels["app.kubernetes.io/managed-by"]).toBe("mini-ai-platform");

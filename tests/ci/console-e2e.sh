@@ -64,6 +64,7 @@ trap 'exit 143' TERM
 
 export E2E_KUBECONFIG="$kubeconfig" E2E_JOB_NAMESPACE=console-jobs E2E_JOB_CLUSTER=kind-console E2E_KIND_NAME="$name"
 export E2E_GPU_RESOURCE=example.test/mock-gpu E2E_JOB_BACKOFF_LIMIT=1 E2E_SCHEDULER_NAME=default-scheduler
+export SIM_GPU_RESOURCE="$E2E_GPU_RESOURCE"
 k=("$E2E_KUBECTL" --kubeconfig "$kubeconfig")
 cat > "$lab/kind.yaml" <<'YAML'
 kind: Cluster
