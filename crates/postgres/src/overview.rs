@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use crate::mutations::SchedulerSettings;
 use platform_application::{
     StoreError,
+    metrics::{ClusterMetrics, GpuUsageMetric, QUEUE_WAIT_BUCKETS_MS},
     simulation::Snapshot,
     task_queries::{
         TaskAllocation, TaskAttempt, TaskCursorValue, TaskDetail, TaskListItem, TaskListPage,
@@ -22,7 +23,97 @@ use platform_scheduler::{
 };
 use sqlx::PgPool;
 
-use crate::{database_error, mutations::TaskRow};
+use crate::{commit_error, database_error, mutations::TaskRow};
+
+pub(crate) async fn metrics(pool: &PgPool, cluster_id: &str) -> Result<ClusterMetrics, StoreError> {
+    let mut tx = pool.begin().await.map_err(database_error)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+    let (queued, running): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status = 'QUEUED'),
+                count(*) FILTER (WHERE status = 'RUNNING')
+         FROM tasks",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(database_error)?;
+    let mut snapshot = ClusterMetrics::empty(cluster_id);
+    snapshot.queued_tasks = u64::try_from(queued).map_err(|_| StoreError::Invariant)?;
+    snapshot.running_tasks = u64::try_from(running).map_err(|_| StoreError::Invariant)?;
+
+    let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT gpu.resource_name, gpu.model, count(*)::bigint,
+                count(*) FILTER (WHERE gpu.task_id IS NOT NULL)::bigint
+         FROM simulated_gpus AS gpu
+         JOIN nodes ON nodes.id = gpu.node_id
+         WHERE NOT nodes.removed
+         GROUP BY gpu.resource_name, gpu.model
+         ORDER BY gpu.resource_name, gpu.model",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(database_error)?;
+    snapshot.gpu = rows
+        .into_iter()
+        .map(|(resource_name, model, capacity, allocated)| {
+            Ok(GpuUsageMetric {
+                resource_name,
+                model,
+                capacity: u64::try_from(capacity).map_err(|_| StoreError::Invariant)?,
+                allocated: u64::try_from(allocated).map_err(|_| StoreError::Invariant)?,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+
+    let histogram = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)>(
+        "WITH waits AS (
+             SELECT GREATEST(0, floor(extract(epoch FROM run_started_at - queued_at) * 1000))::bigint AS wait_ms
+             FROM tasks WHERE run_started_at IS NOT NULL
+         )
+         SELECT count(*)::bigint, COALESCE(sum(wait_ms), 0)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 10)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 50)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 100)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 500)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 1000)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 5000)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 10000)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 30000)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 60000)::bigint,
+                count(*) FILTER (WHERE wait_ms <= 300000)::bigint
+         FROM waits",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(database_error)?;
+    snapshot.queue_wait.count = u64::try_from(histogram.0).map_err(|_| StoreError::Invariant)?;
+    snapshot.queue_wait.sum_ms = u64::try_from(histogram.1).map_err(|_| StoreError::Invariant)?;
+    snapshot.queue_wait.buckets = [
+        histogram.2,
+        histogram.3,
+        histogram.4,
+        histogram.5,
+        histogram.6,
+        histogram.7,
+        histogram.8,
+        histogram.9,
+        histogram.10,
+        histogram.11,
+    ]
+    .map(|value| u64::try_from(value).map_err(|_| StoreError::Invariant))
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?
+    .try_into()
+    .map_err(|_| StoreError::Invariant)?;
+    debug_assert_eq!(
+        QUEUE_WAIT_BUCKETS_MS.len(),
+        snapshot.queue_wait.buckets.len()
+    );
+    tx.commit().await.map_err(commit_error)?;
+    Ok(snapshot)
+}
 
 #[derive(Deserialize)]
 struct NodeUsage {

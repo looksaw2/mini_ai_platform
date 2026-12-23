@@ -13,6 +13,7 @@ use platform_application::{
 mod auth;
 mod catalog;
 mod error;
+mod health;
 mod inventory;
 mod kubernetes;
 mod kubernetes_console;
@@ -21,6 +22,7 @@ mod tasks;
 
 pub use auth::Authentication;
 pub use catalog::{Cluster, ClusterKind};
+pub use health::{HealthConfig, MetricsSource, ReadinessProbe};
 
 pub struct RouterConfig {
     pub auth: Option<Authentication>,
@@ -31,6 +33,7 @@ pub struct RouterConfig {
     pub catalog: Vec<Cluster>,
     pub legacy_cluster: Option<String>,
     pub simulation_resource: Option<String>,
+    pub health: HealthConfig,
 }
 
 #[derive(Clone)]
@@ -40,6 +43,8 @@ struct ConsoleState {
     clusters: Arc<BTreeMap<String, Arc<dyn JobBackend>>>,
     kubernetes_console: Arc<BTreeMap<String, Arc<dyn KubernetesConsoleBackend>>>,
     catalog: Arc<[Cluster]>,
+    health: HealthConfig,
+    http_metrics: Arc<health::HttpMetrics>,
 }
 
 fn simulated_routes(
@@ -72,6 +77,8 @@ pub fn router(config: RouterConfig) -> Router {
         clusters: Arc::new(config.kubernetes),
         kubernetes_console: Arc::new(config.kubernetes_console),
         catalog: config.catalog.into(),
+        health: config.health,
+        http_metrics: Arc::new(health::HttpMetrics::default()),
     };
     let mut router = Router::new()
         .route("/api/v1/clusters", get(catalog::list))
@@ -169,7 +176,7 @@ pub fn router(config: RouterConfig) -> Router {
             simulated_routes(store, config.simulation_resource.clone()),
         );
     }
-    router
+    let router = router
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,
@@ -178,5 +185,17 @@ pub fn router(config: RouterConfig) -> Router {
         .route("/api/v1/auth/login", get(auth::login))
         .route("/api/v1/auth/callback", get(auth::callback))
         .route("/api/v1/auth/logout", post(auth::logout))
+        .route("/livez", get(health::livez))
+        .route("/readyz", get(health::readyz));
+    let router = if state.health.metrics_enabled {
+        router.route(&state.health.metrics_path, get(health::metrics))
+    } else {
+        router
+    };
+    router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            health::track_requests,
+        ))
         .with_state(state)
 }

@@ -279,6 +279,13 @@ impl PgStore {
 
 #[async_trait]
 impl SimulationStore for PgStore {
+    async fn metrics(
+        &self,
+        cluster_id: &str,
+    ) -> Result<platform_application::metrics::ClusterMetrics, StoreError> {
+        overview::metrics(&self.pool, cluster_id).await
+    }
+
     async fn snapshot(&self) -> Result<Snapshot, StoreError> {
         overview::snapshot(&self.pool, self.settings).await
     }

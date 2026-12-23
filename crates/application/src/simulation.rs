@@ -6,6 +6,7 @@ use platform_domain::{
 use std::collections::HashMap;
 
 use crate::StoreError;
+use crate::metrics::ClusterMetrics;
 use crate::task_queries::{TaskDetail, TaskListPage, TaskListQuery};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,10 @@ pub trait SimulationStore: Send + Sync {
         location: Option<NodeLocation>,
     ) -> Result<(), StoreError>;
     async fn set_node_available(&self, id: &NodeId, available: bool) -> Result<(), StoreError>;
+
+    async fn metrics(&self, cluster_id: &str) -> Result<ClusterMetrics, StoreError> {
+        Ok(ClusterMetrics::empty(cluster_id))
+    }
 
     async fn change_node_inventory(&self, node: NodeSpec) -> Result<(), StoreError> {
         let capacity = node

@@ -73,17 +73,20 @@ spec:
               cpu: "1"
               memory: 512Mi
           startupProbe:
-            tcpSocket:
+            httpGet:
+              path: /livez
               port: http
             periodSeconds: 2
             failureThreshold: 30
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /readyz
               port: http
             periodSeconds: 10
             failureThreshold: 3
           livenessProbe:
-            tcpSocket:
+            httpGet:
+              path: /livez
               port: http
             periodSeconds: 20
             failureThreshold: 3

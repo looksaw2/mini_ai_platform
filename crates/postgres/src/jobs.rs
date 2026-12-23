@@ -6,6 +6,7 @@ use platform_application::{
         JobTaskTransition, JobUpdate, LiveJob, LockedJob, OutboxAction, OutboxItem, OutboxOutcome,
         OutboxSettings, WorkloadKind, WorkloadSpec, job_view,
     },
+    metrics::ClusterMetrics,
     task_queries::{TaskCursorValue, TaskListQuery, TaskSortField, TaskSortOrder},
 };
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
@@ -141,6 +142,43 @@ impl LockedJob for PgJobLock {
 
 #[async_trait]
 impl JobStore for PgJobs {
+    async fn metrics(&self, cluster: &str) -> Result<ClusterMetrics, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        let (queued, running): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE observed_status IN ('QUEUED', 'UNCONFIRMED')),
+                    count(*) FILTER (WHERE observed_status = 'RUNNING')
+             FROM cluster_jobs WHERE cluster_id = $1 AND NOT canceled",
+        )
+        .bind(cluster)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let mut snapshot = ClusterMetrics::empty(cluster);
+        snapshot.queued_tasks = u64::try_from(queued).map_err(|_| StoreError::Invariant)?;
+        snapshot.running_tasks = u64::try_from(running).map_err(|_| StoreError::Invariant)?;
+        let (backlog, oldest_age): (i64, Option<f64>) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE state IN ('pending', 'processing')),
+                    extract(epoch FROM now() - min(created_at) FILTER (WHERE state IN ('pending', 'processing')))::double precision
+             FROM kubernetes_outbox WHERE cluster_id = $1",
+        )
+        .bind(cluster)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        snapshot.reconciliation_backlog =
+            u64::try_from(backlog).map_err(|_| StoreError::Invariant)?;
+        snapshot.reconciliation_oldest_age_seconds = oldest_age
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|value| value.floor() as u64)
+            .unwrap_or(0);
+        tx.commit().await.map_err(commit_error)?;
+        Ok(snapshot)
+    }
+
     async fn list(&self, cluster: &str, owner: &str) -> Result<Vec<JobRecord>, StoreError> {
         let rows: Vec<JobRow> = sqlx::query_as(
             "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,

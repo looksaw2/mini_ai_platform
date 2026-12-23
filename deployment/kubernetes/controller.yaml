@@ -78,6 +78,9 @@ spec:
         - name: controller
           image: mini-ai-platform-controller:local
           imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9090
           env:
             - name: POD_NAMESPACE
               valueFrom:
@@ -93,6 +96,16 @@ spec:
                 configMapKeyRef:
                   name: mini-ai-platform
                   key: CONTROLLER_RETRY_SECONDS
+            - name: CONTROLLER_METRICS_BIND_ADDR
+              valueFrom:
+                configMapKeyRef:
+                  name: mini-ai-platform
+                  key: CONTROLLER_METRICS_BIND_ADDR
+            - name: CONTROLLER_METRICS_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: mini-ai-platform
+                  key: CONTROLLER_METRICS_PATH
           resources:
             requests:
               cpu: 50m
@@ -100,8 +113,41 @@ spec:
             limits:
               cpu: "1"
               memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 20
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mini-ai-platform-controller-metrics
+  namespace: mini-ai-platform
+  labels:
+    app.kubernetes.io/part-of: mini-ai-platform
+spec:
+  selector:
+    app.kubernetes.io/name: mini-ai-platform-controller
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics

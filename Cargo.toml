@@ -49,6 +49,7 @@ shlex = "2"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "macros", "migrate", "json", "tls-rustls-ring"] }
 tempfile = "3"
 tokio = { version = "1" }
+tower = "0.5"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 url = "2"
 yaml_serde = "0.10.7"

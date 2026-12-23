@@ -8,6 +8,7 @@ use platform_domain::{
 use uuid::Uuid;
 
 use crate::StoreError;
+use crate::metrics::{ClusterMetrics, GpuUsageMetric};
 use crate::task_queries::{TaskCursorValue, TaskListQuery};
 
 #[derive(Clone)]
@@ -171,6 +172,9 @@ pub trait JobStore: Send + Sync {
     ) -> Result<(), StoreError>;
     async fn replay_dead(&self, cluster: &str, owner: &str, id: Uuid) -> Result<bool, StoreError>;
     async fn list_cluster(&self, cluster: &str) -> Result<Vec<JobRecord>, StoreError>;
+    async fn metrics(&self, cluster: &str) -> Result<ClusterMetrics, StoreError> {
+        Ok(ClusterMetrics::empty(cluster))
+    }
     async fn observe(
         &self,
         cluster: &str,
@@ -220,6 +224,22 @@ pub struct BackendUnavailable;
 #[async_trait]
 pub trait JobBackend: Send + Sync {
     async fn nodes(&self) -> Result<Vec<Node>, BackendUnavailable>;
+    async fn gpu_usage(&self) -> Result<Vec<GpuUsageMetric>, BackendUnavailable> {
+        let mut usage = BTreeMap::<(String, String), GpuUsageMetric>::new();
+        for node in self.nodes().await? {
+            for accelerator in node.accelerators {
+                let key = (accelerator.resource_name.clone(), accelerator.model.clone());
+                let metric = usage.entry(key).or_insert_with(|| GpuUsageMetric {
+                    resource_name: accelerator.resource_name,
+                    model: accelerator.model,
+                    capacity: 0,
+                    allocated: 0,
+                });
+                metric.capacity = metric.capacity.saturating_add(u64::from(accelerator.total));
+            }
+        }
+        Ok(usage.into_values().collect())
+    }
     async fn jobs(&self) -> Result<BTreeMap<Uuid, LiveJob>, BackendUnavailable>;
     async fn job(
         &self,
