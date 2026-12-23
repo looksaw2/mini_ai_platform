@@ -16,6 +16,8 @@ pub struct QueuedTask {
     pub model: Option<String>,
     pub min_memory_mib: Option<u32>,
     pub required_labels: std::collections::BTreeMap<String, String>,
+    pub runtime_estimate_ms: Option<u64>,
+    pub transient_contention: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +224,8 @@ mod tests {
             model: None,
             min_memory_mib: None,
             required_labels: Default::default(),
+            runtime_estimate_ms: None,
+            transient_contention: false,
         }
     }
 

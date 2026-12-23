@@ -353,6 +353,10 @@ async fn allocation_on_another_node_does_not_wait_for_node_lock() {
         .expect("node-a contention must not block unrelated scheduler writes");
         assert_eq!(node_a_response.0, StatusCode::CREATED);
         assert_eq!(node_a_response.1["task"]["status"], "QUEUED");
+        assert_eq!(
+            node_a_response.1["task"]["queue_estimate"]["reason"],
+            "TRANSIENT_CONTENTION"
+        );
 
         let node_b_response = tokio::time::timeout(
             Duration::from_secs(2),
@@ -662,7 +666,7 @@ async fn same_task_end_is_serialized_by_task_row_in_fine_grained_modes() {
             wait_for_both_queries(
                 &pool,
                 &markers,
-                "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id, retry_on_node_failure, attempt_count, last_failure_reason FROM tasks",
+                "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id, retry_on_node_failure, attempt_count, last_failure_reason, runtime_estimate_ms FROM tasks",
             )
             .await;
             held_task.commit().await.unwrap();

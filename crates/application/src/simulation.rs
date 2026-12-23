@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use platform_domain::{
     cluster::{NodeCapacity, NodeId, NodeLocation, NodeSpec},
-    task::{EndDecision, FinishAction, Task, TaskId, ValidatedSubmit},
+    task::{EndDecision, FinishAction, QueueEstimate, Task, TaskId, ValidatedSubmit},
 };
+use std::collections::HashMap;
 
 use crate::StoreError;
 
@@ -21,6 +22,7 @@ pub enum SubmitResult {
 pub struct Snapshot {
     pub tasks: Vec<Task>,
     pub nodes: Vec<NodeCapacity>,
+    pub queue_estimates: HashMap<String, QueueEstimate>,
 }
 
 #[async_trait]

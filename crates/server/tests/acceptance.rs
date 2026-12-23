@@ -52,7 +52,8 @@ impl Scenario {
     }
 
     async fn snapshot(&self) -> Value {
-        self.client
+        let mut snapshot: Value = self
+            .client
             .get(format!("{}/overview", self.api.base_url))
             .send()
             .await
@@ -61,7 +62,13 @@ impl Scenario {
             .unwrap()
             .json()
             .await
-            .unwrap()
+            .unwrap();
+        if let Some(tasks) = snapshot["tasks"].as_array_mut() {
+            for task in tasks {
+                task.as_object_mut().unwrap().remove("queue_estimate");
+            }
+        }
+        snapshot
     }
 
     async fn verify(&self, a: u16, b: u16) -> Value {
@@ -465,6 +472,10 @@ async fn ties_and_device_order_are_injected_for_keyed_submissions() {
                 policy:SchedulingPolicy{gpu_order:GpuOrder::HighestFirst,..Default::default()},
                 task_duration_ms:None,
                 node_failure_retry_count: 1,
+                queue_eta_min_history: 3,
+                queue_eta_history_limit: 50,
+                queue_eta_fallback_runtime_ms: 60_000,
+                queue_eta_contention_ttl_ms: 5_000,
             });
             store.change_node(&"node-a".parse().unwrap(), Some(3), None).await.unwrap();
             let resized:Vec<i16> = sqlx::query_scalar("SELECT gpu_index FROM simulated_gpus WHERE node_id='node-a' AND task_id IS NOT NULL ORDER BY 1")

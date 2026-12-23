@@ -46,3 +46,22 @@ it("shows retry attempts and a readable node failure reason", () => {
   }]} busy={false} onAction={vi.fn()} />);
   expect(screen.getByText("尝试 2 次 · 节点故障可重试 · 上次失败：节点不可用")).toBeTruthy();
 });
+
+it("renders a localized queue reason, point estimate and fallback explanation", () => {
+  render(<TaskTable tasks={[{
+    id: "queued-estimate",
+    name: "queued",
+    gpu_count: 1,
+    status: "QUEUED",
+    current_node: null,
+    queue_estimate: {
+      reason: "QUEUE_POLICY_BLOCKED",
+      estimated_start_in_ms: 12_500,
+      confidence: "LOW",
+      fallback_runtime_used: true,
+    },
+  }]} busy={false} onAction={vi.fn()} />);
+  expect(screen.getByText(/受队列策略或占用阻塞/)).toBeTruthy();
+  expect(screen.getByText(/预计约 13 秒后开始/)).toBeTruthy();
+  expect(screen.getByText(/使用配置回退时长/)).toBeTruthy();
+});

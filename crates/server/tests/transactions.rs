@@ -23,6 +23,10 @@ async fn node_failure_retries_once_on_another_node_then_fails_without_leaking_gp
                 policy: platform_scheduler::SchedulingPolicy::default(),
                 task_duration_ms: None,
                 node_failure_retry_count: 1,
+                queue_eta_min_history: 3,
+                queue_eta_history_limit: 50,
+                queue_eta_fallback_runtime_ms: 60_000,
+                queue_eta_contention_ttl_ms: 5_000,
             },
         );
         platform

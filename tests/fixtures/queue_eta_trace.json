@@ -1,0 +1,14 @@
+{
+  "name": "two occupied nodes then one queued task",
+  "timed_execution_ms": 500,
+  "reconcile_interval_ms": 25,
+  "tasks": [
+    { "name": "trace-a", "gpu_count": 4 },
+    { "name": "trace-b", "gpu_count": 2 },
+    { "name": "trace-waiter", "gpu_count": 1 }
+  ],
+  "maximum_forecast_error_ms": 100,
+  "manual_fallback_runtime_ms": 250,
+  "manual_reconcile_interval_ms": 10,
+  "manual_maximum_forecast_error_ms": 75
+}

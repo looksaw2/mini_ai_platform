@@ -58,6 +58,136 @@ async fn submit_reports_running_or_queued() {
 }
 
 #[tokio::test]
+async fn queued_task_reports_reason_point_estimate_and_persists_transition_times() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let mut running_ids = Vec::new();
+        for (name, gpu_count) in [("large", 4), ("medium", 2)] {
+            let response = client
+                .post(&url)
+                .json(&json!({
+                    "name": name,
+                    "gpu_count": gpu_count,
+                    "runtime_estimate_ms": 5_000
+                }))
+                .send()
+                .await
+                .unwrap();
+            let body = response.json::<Value>().await.unwrap();
+            assert_eq!(body["task"]["status"], "RUNNING");
+            assert_eq!(body["task"]["runtime_estimate_ms"], 5_000);
+            running_ids.push(body["task"]["id"].as_str().unwrap().to_owned());
+        }
+
+        let queued_response = client
+            .post(&url)
+            .json(&json!({"name":"waiting", "gpu_count":1}))
+            .send()
+            .await
+            .unwrap();
+        let queued = queued_response.json::<Value>().await.unwrap()["task"].clone();
+        assert_eq!(queued["status"], "QUEUED");
+        assert_eq!(queued["queue_estimate"]["reason"], "QUEUE_POLICY_BLOCKED");
+        let estimate = queued["queue_estimate"]["estimated_start_in_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            (0..=5_000).contains(&estimate),
+            "unexpected ETA {estimate} ms"
+        );
+        assert_eq!(queued["queue_estimate"]["confidence"], "MEDIUM");
+        assert_eq!(queued["queue_estimate"]["fallback_runtime_used"], false);
+
+        let running_start: bool =
+            sqlx::query_scalar("SELECT run_started_at IS NOT NULL FROM tasks WHERE id = $1")
+                .bind(uuid::Uuid::parse_str(&running_ids[0]).unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(running_start);
+        let completed = client
+            .post(format!("{}/{}/complete", url, running_ids[0]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), StatusCode::OK);
+        let terminal_at: bool =
+            sqlx::query_scalar("SELECT terminal_at IS NOT NULL FROM tasks WHERE id = $1")
+                .bind(uuid::Uuid::parse_str(&running_ids[0]).unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(terminal_at);
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn completed_runtime_history_drives_the_matching_gpu_bucket_forecast() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+
+        for (index, runtime_ms) in [50_i64, 100, 150].into_iter().enumerate() {
+            let response = client
+                .post(&url)
+                .json(&json!({"name":format!("history-{index}"), "gpu_count":1}))
+                .send()
+                .await
+                .unwrap();
+            let task = response.json::<Value>().await.unwrap()["task"].clone();
+            assert_eq!(task["status"], "RUNNING");
+            sqlx::query(
+                "UPDATE tasks SET run_started_at = statement_timestamp() - $2::BIGINT * interval '1 millisecond' WHERE id = $1",
+            )
+            .bind(uuid::Uuid::parse_str(task["id"].as_str().unwrap()).unwrap())
+            .bind(runtime_ms)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let finished = client
+                .post(format!("{}/{}/complete", url, task["id"].as_str().unwrap()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(finished.status(), StatusCode::OK);
+        }
+
+        for index in 0..6 {
+            let response = client
+                .post(&url)
+                .json(&json!({"name":format!("occupy-{index}"), "gpu_count":1}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.json::<Value>().await.unwrap()["task"]["status"], "RUNNING");
+        }
+        let response = client
+            .post(&url)
+            .json(&json!({"name":"history-backed waiter", "gpu_count":1}))
+            .send()
+            .await
+            .unwrap();
+        let queued = response.json::<Value>().await.unwrap()["task"].clone();
+        assert_eq!(queued["status"], "QUEUED");
+        assert_eq!(queued["queue_estimate"]["reason"], "QUEUE_POLICY_BLOCKED");
+        assert_eq!(queued["queue_estimate"]["confidence"], "HIGH");
+        assert_eq!(queued["queue_estimate"]["fallback_runtime_used"], false);
+        assert!(queued["queue_estimate"]["estimated_start_in_ms"].as_u64().unwrap() <= 200);
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn simulated_retry_policy_is_returned_and_node_outage_requires_admin() {
     with_database(|database_url, schema| async move {
         let pool = store::connect(database_url.parse().unwrap(), &schema)
@@ -707,6 +837,16 @@ async fn submit_reports_input_errors_without_writes() {
                 r#"{"name":"训练","gpu_count":1,"priority":1.5}"#,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "INVALID_PRIORITY",
+            ),
+            (
+                r#"{"name":"训练","gpu_count":1,"runtime_estimate_ms":0}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_RUNTIME_ESTIMATE",
+            ),
+            (
+                r#"{"name":"训练","gpu_count":1,"runtime_estimate_ms":2147483648}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_RUNTIME_ESTIMATE",
             ),
         ] {
             let response = client

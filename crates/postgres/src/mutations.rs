@@ -28,6 +28,10 @@ pub struct SchedulerSettings {
     pub policy: SchedulingPolicy,
     pub task_duration_ms: Option<u32>,
     pub node_failure_retry_count: u8,
+    pub queue_eta_min_history: u16,
+    pub queue_eta_history_limit: u16,
+    pub queue_eta_fallback_runtime_ms: u32,
+    pub queue_eta_contention_ttl_ms: u32,
 }
 
 #[derive(Clone)]
@@ -49,6 +53,10 @@ impl PgStore {
                 policy: SchedulingPolicy::default(),
                 task_duration_ms: None,
                 node_failure_retry_count: 1,
+                queue_eta_min_history: 3,
+                queue_eta_history_limit: 50,
+                queue_eta_fallback_runtime_ms: 60_000,
+                queue_eta_contention_ttl_ms: 5_000,
             },
         )
     }
@@ -271,7 +279,7 @@ impl PgStore {
 #[async_trait]
 impl SimulationStore for PgStore {
     async fn snapshot(&self) -> Result<Snapshot, StoreError> {
-        overview::snapshot(&self.pool).await
+        overview::snapshot(&self.pool, self.settings).await
     }
 
     async fn submit(&self, request: ValidatedSubmit) -> Result<Task, StoreError> {
@@ -511,6 +519,9 @@ impl SimulationStore for PgStore {
                         "UPDATE tasks SET status = 'QUEUED', assigned_node_id = NULL,
                             queue_seq = nextval(pg_get_serial_sequence('tasks', 'queue_seq')),
                             queued_at = statement_timestamp(), auto_complete_at = NULL,
+                            run_started_at = NULL, terminal_at = NULL,
+                            allocated_resource_name = NULL, allocated_model = NULL,
+                            transient_contention = FALSE, transient_contention_at = NULL,
                             last_failure_reason = 'NODE_UNAVAILABLE'
                          WHERE id = $1 AND status = 'RUNNING'",
                     )
@@ -521,6 +532,8 @@ impl SimulationStore for PgStore {
                 } else {
                     sqlx::query(
                         "UPDATE tasks SET status = 'FAILED', auto_complete_at = NULL,
+                            terminal_at = statement_timestamp(), transient_contention = FALSE,
+                            transient_contention_at = NULL,
                             last_failure_reason = 'NODE_UNAVAILABLE'
                          WHERE id = $1 AND status = 'RUNNING'",
                     )
@@ -542,14 +555,18 @@ impl SimulationStore for PgStore {
             let mut task = lock_task(&mut transaction, id).await?;
             let decision = decide_end(task.status, action);
             if let EndDecision::Apply(next_status) = decision {
-                let result =
-                    sqlx::query("UPDATE tasks SET status = $1, auto_complete_at = NULL WHERE id = $2 AND status = $3")
-                        .bind(status_name(next_status))
-                        .bind(id.as_uuid())
-                        .bind(status_name(task.status))
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(database_error)?;
+                let result = sqlx::query(
+                    "UPDATE tasks SET status = $1, auto_complete_at = NULL,
+                         terminal_at = statement_timestamp(), transient_contention = FALSE,
+                         transient_contention_at = NULL
+                         WHERE id = $2 AND status = $3",
+                )
+                .bind(status_name(next_status))
+                .bind(id.as_uuid())
+                .bind(status_name(task.status))
+                .execute(&mut *transaction)
+                .await
+                .map_err(database_error)?;
                 if result.rows_affected() != 1 {
                     return Err(StoreError::Invariant);
                 }
@@ -733,6 +750,11 @@ async fn insert_task(
     request: ValidatedSubmit,
     settings: SchedulerSettings,
 ) -> Result<Task, StoreError> {
+    if platform_domain::task::validate_runtime_estimate(request.runtime_estimate_ms).is_err() {
+        return Err(StoreError::InvalidSubmission(
+            InputError::InvalidRuntimeEstimate,
+        ));
+    }
     let max_capacity = max_eligible_capacity(connection, &request.accelerator).await?;
     if request.gpu_count > max_capacity {
         return Err(StoreError::InvalidSubmission(
@@ -742,7 +764,7 @@ async fn insert_task(
     let id = TaskId::new();
     let required_labels = serde_json::to_value(&request.accelerator.required_labels)
         .map_err(|_| StoreError::Invariant)?;
-    sqlx::query("INSERT INTO tasks (id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, retry_on_node_failure, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'QUEUED')")
+    sqlx::query("INSERT INTO tasks (id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, retry_on_node_failure, runtime_estimate_ms, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'QUEUED')")
         .bind(id.as_uuid())
         .bind(request.name)
         .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
@@ -752,6 +774,7 @@ async fn insert_task(
         .bind(request.accelerator.min_memory_mib.map(i32::try_from).transpose().map_err(|_| StoreError::Invariant)?)
         .bind(Json(required_labels))
         .bind(request.retry_on_node_failure)
+        .bind(request.runtime_estimate_ms.map(i64::try_from).transpose().map_err(|_| StoreError::InvalidSubmission(InputError::InvalidRuntimeEstimate))?)
         .execute(&mut *connection)
         .await
         .map_err(database_error)?;
@@ -837,6 +860,7 @@ pub(super) struct TaskRow {
     retry_on_node_failure: bool,
     attempt_count: i32,
     last_failure_reason: Option<String>,
+    runtime_estimate_ms: Option<i64>,
 }
 
 impl TryFrom<TaskRow> for Task {
@@ -888,6 +912,11 @@ impl TryFrom<TaskRow> for Task {
                 Some("NODE_UNAVAILABLE") => Some(FailureReason::NodeUnavailable),
                 _ => return Err(StoreError::Invariant),
             },
+            runtime_estimate_ms: row
+                .runtime_estimate_ms
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| StoreError::Invariant)?,
         };
         task.validate_assignment()
             .map_err(|_| StoreError::Invariant)?;
@@ -897,7 +926,7 @@ impl TryFrom<TaskRow> for Task {
 
 async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
     sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id, retry_on_node_failure, attempt_count, last_failure_reason FROM tasks WHERE id = $1",
+        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id, retry_on_node_failure, attempt_count, last_failure_reason, runtime_estimate_ms FROM tasks WHERE id = $1",
     )
     .bind(id.as_uuid())
     .fetch_optional(connection)
@@ -909,7 +938,7 @@ async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, St
 
 async fn lock_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
     sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id, retry_on_node_failure, attempt_count, last_failure_reason FROM tasks WHERE id = $1 FOR UPDATE",
+        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id, retry_on_node_failure, attempt_count, last_failure_reason, runtime_estimate_ms FROM tasks WHERE id = $1 FOR UPDATE",
     )
     .bind(id.as_uuid())
     .fetch_optional(&mut *connection)
@@ -923,6 +952,10 @@ async fn schedule_pending(
     connection: &mut PgConnection,
     settings: SchedulerSettings,
 ) -> Result<(), StoreError> {
+    sqlx::query("UPDATE tasks SET transient_contention = FALSE, transient_contention_at = NULL WHERE status = 'QUEUED' AND transient_contention")
+        .execute(&mut *connection)
+        .await
+        .map_err(database_error)?;
     if settings.concurrency != Concurrency::Global {
         return schedule_pending_fine_grained(connection, settings).await;
     }
@@ -1042,6 +1075,8 @@ struct PendingTaskRow {
     model: Option<String>,
     min_memory_mib: Option<i32>,
     required_labels: serde_json::Value,
+    runtime_estimate_ms: Option<i64>,
+    transient_contention: bool,
 }
 
 async fn pending_tasks(
@@ -1051,7 +1086,8 @@ async fn pending_tasks(
     let rows = sqlx::query_as::<_, PendingTaskRow>(
         "SELECT id, gpu_count, queue_seq, priority,
                 GREATEST(0, floor(extract(epoch FROM (statement_timestamp() - queued_at)) * 1000))::BIGINT AS waited_ms,
-                resource_name, accelerator_model AS model, min_memory_mib, required_labels
+                resource_name, accelerator_model AS model, min_memory_mib, required_labels,
+                runtime_estimate_ms, transient_contention
          FROM tasks WHERE status = 'QUEUED'",
     )
     .fetch_all(&mut *connection)
@@ -1081,6 +1117,12 @@ async fn pending_tasks(
                     .map_err(|_| StoreError::Invariant)?,
                 required_labels: serde_json::from_value(row.required_labels)
                     .map_err(|_| StoreError::Invariant)?,
+                runtime_estimate_ms: row
+                    .runtime_estimate_ms
+                    .map(u64::try_from)
+                    .transpose()
+                    .map_err(|_| StoreError::Invariant)?,
+                transient_contention: row.transient_contention,
             })
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
@@ -1212,6 +1254,7 @@ async fn place_task(
             .map_err(database_error)?;
         if node.is_none() {
             rollback_savepoint(connection).await?;
+            mark_transient_contention(connection, placement.task_id).await?;
             return Ok(false);
         }
     }
@@ -1240,17 +1283,23 @@ async fn place_task(
         .map_err(database_error)?;
     if gpu_indices.len() != usize::from(gpu_count) {
         rollback_savepoint(connection).await?;
+        mark_transient_contention(connection, placement.task_id).await?;
         return Ok(false);
     }
 
     let result = sqlx::query(
         "UPDATE tasks SET status = 'RUNNING', assigned_node_id = $1, attempt_count = attempt_count + 1,
+             run_started_at = statement_timestamp(), terminal_at = NULL,
+             allocated_resource_name = $4, allocated_model = $5, transient_contention = FALSE,
+             transient_contention_at = NULL,
              auto_complete_at = statement_timestamp() + $3::bigint * interval '1 millisecond'
          WHERE id = $2 AND status = 'QUEUED'",
     )
     .bind(placement.node_id.as_str())
     .bind(placement.task_id.as_uuid())
     .bind(settings.task_duration_ms.map(i64::from))
+    .bind(&placement.resource_name)
+    .bind(&placement.model)
     .execute(&mut *connection)
     .await
     .map_err(database_error)?;
@@ -1289,6 +1338,18 @@ async fn rollback_savepoint(connection: &mut PgConnection) -> Result<(), StoreEr
         .await
         .map_err(database_error)?;
     sqlx::query("RELEASE SAVEPOINT gpu_placement")
+        .execute(&mut *connection)
+        .await
+        .map_err(database_error)?;
+    Ok(())
+}
+
+async fn mark_transient_contention(
+    connection: &mut PgConnection,
+    task_id: TaskId,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE tasks SET transient_contention = TRUE, transient_contention_at = statement_timestamp() WHERE id = $1 AND status = 'QUEUED'")
+        .bind(task_id.as_uuid())
         .execute(&mut *connection)
         .await
         .map_err(database_error)?;

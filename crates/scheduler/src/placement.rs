@@ -172,6 +172,8 @@ mod tests {
             model: Some("A100".into()),
             min_memory_mib: None,
             required_labels: BTreeMap::new(),
+            runtime_estimate_ms: None,
+            transient_contention: false,
         }
     }
 

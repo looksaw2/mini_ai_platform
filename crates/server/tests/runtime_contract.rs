@@ -197,7 +197,8 @@ async fn t12b_two_processes_share_state() {
         );
 
         let before = overview(&client, &b.base_url).await;
-        assert_eq!(before["tasks"], serde_json::json!(submitted));
+        let submitted = without_queue_estimates(serde_json::json!(submitted));
+        assert_eq!(without_queue_estimates(before["tasks"].clone()), submitted);
         let complete = client
             .post(format!("{}/tasks/{original}/complete", b.base_url))
             .send()
@@ -205,7 +206,10 @@ async fn t12b_two_processes_share_state() {
             .unwrap();
         assert_eq!(complete.status(), reqwest::StatusCode::OK);
         let after_a = overview(&client, &a.base_url).await;
-        assert_eq!(after_a, overview(&client, &b.base_url).await);
+        assert_eq!(
+            without_queue_estimates(after_a.clone()),
+            without_queue_estimates(overview(&client, &b.base_url).await)
+        );
         assert_eq!(after_a["tasks"][0]["status"], "COMPLETED");
         assert_eq!(after_a["tasks"][2]["id"], waiting);
         assert_eq!(after_a["tasks"][2]["status"], "RUNNING");
@@ -231,6 +235,24 @@ async fn t12b_two_processes_share_state() {
         b.child.kill().await.unwrap();
     })
     .await;
+}
+
+fn without_queue_estimates(mut value: serde_json::Value) -> serde_json::Value {
+    let tasks = if let Some(tasks) = value.as_array_mut() {
+        Some(tasks)
+    } else {
+        value
+            .get_mut("tasks")
+            .and_then(serde_json::Value::as_array_mut)
+    };
+    if let Some(tasks) = tasks {
+        for task in tasks {
+            if let Some(object) = task.as_object_mut() {
+                object.remove("queue_estimate");
+            }
+        }
+    }
+    value
 }
 
 async fn overview(client: &reqwest::Client, base_url: &str) -> serde_json::Value {

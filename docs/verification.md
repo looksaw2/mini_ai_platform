@@ -110,3 +110,18 @@ Web 与 CLI 通过同一无状态 API 查询被资源引用的 Pod。支持 Secr
 | 隔离 kind `E2E_GREP='Kubernetes resource browser discovers'` | Web 1/1 通过；CLI acceptance 全套通过，实际创建挂载 ConfigMap 的 Pod 后，CLI `used-by` 返回该 Pod，浏览器也核对同一关联。临时集群和 schema 已清理。 |
 
 随后执行 `cargo test --workspace` 全套回归：177 项通过、1 项手工吞吐基准忽略；Web 78 项通过。kind 验收使用 `/tmp/mini-ai-e2e-tools/kubectl` v1.37.0，下载文件通过官方 SHA-256 校验；没有改动预先存在的 kind 集群或 PostgreSQL 容器。
+
+## M16 队列原因与开始时间估算
+
+分支 `codex/implement/m16` 为 queued 任务返回有类型的阻塞原因、预计开始时间、置信度和是否使用回退时长。PostgreSQL 持久化 queued/start/terminal 时间、用户提交的运行时提示、最近实际运行的 GPU resource/model；快照按当前 node pool、队列策略和近期运行历史回放，不使用进程内缓存。Web 与 CLI 显示同一 API 字段。定时执行器时长、用户提示和 exact resource/model/GPU 数历史中位数优先于环境回退值；`QUEUE_ETA_MIN_HISTORY`、`QUEUE_ETA_HISTORY_LIMIT`、`QUEUE_ETA_FALLBACK_RUNTIME_MS`、`QUEUE_ETA_CONTENTION_TTL_MS` 均有启动范围校验。
+
+| 验收 | 实际结果 |
+|---|---|
+| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --locked --workspace` | 全部非忽略 Rust 单元/集成测试通过；4 项按现有标记忽略（2 项需 kind，2 项为手工基准）。包含 PostgreSQL 迁移、双进程锁、真实 API 和 Web 生命周期/策略浏览器验收。 |
+| `cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | 通过。 |
+| `cargo test -p platform-scheduler --test queue_estimates` | 13 项通过，覆盖五种 reason、单节点/异构池边界、down node、Strict FIFO、老化、backfill 预留、历史中位数、timed/manual fallback 与数值溢出。 |
+| PostgreSQL HTTP 任务测试 | 25 项通过；核对提交的 runtime estimate、queued reason/ETA/confidence、数据库 run/terminal 时间字段，以及 recent completed GPU bucket 的历史中位数。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 97 项单测通过；类型检查与生产构建通过，含 runtime 提示输入校验和队列表格原因/ETA/LOW fallback 说明。 |
+| 保存 workload trace 重复 5 次 | HIGH 定时场景绝对误差 34–40 ms（验收上限 100 ms + 25 ms reconcile tick）；LOW 手动完成/fallback 场景误差 8–15 ms（上限 75 ms + 10 ms tick）。两档置信度的观测均在验收窗口内。 |
+
+完整命令、PostgreSQL 测试环境和剩余回归结果随 M16 PR 一并列出。这里的 ETA 是按当前状态反复计算的估计点，不构成完成时限保证。

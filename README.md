@@ -27,6 +27,7 @@ Mini AI Computing Platform 提供 GPU 任务提交、排队和集群查看界面
 
 - **Web 控制台**：选择集群和命名空间，提交任务，查看 GPU 与任务状态，取消模拟任务，并浏览 Kubernetes 资源。
 - **GPU 调度模拟**：任务只会分配到一台容量足够的节点；资源不足时进入队列，资源释放后自动补位。
+- **排队估算**：展示任务等待原因、预计开始时间和置信度；可提交运行时提示，缺少历史时使用环境配置的回退时长并明确标注。
 - **模拟节点故障恢复**：管理员可模拟节点下线；可重试任务按 `SIM_NODE_FAILURE_RETRY_COUNT` 重新排队，超出预算的任务显示 `FAILED` 和失败原因。
 - **Kubernetes YAML**：Web 和 CLI 均可提交 Job 或 Deployment 清单。模拟集群只模拟 GPU 需求；真实集群由 Kubernetes 创建和运行工作负载。
 - **CLI**：设备码登录、提交 YAML、查询任务状态，并执行常用 Kubernetes 资源操作。
@@ -170,6 +171,7 @@ npm --prefix web run build
 - [Kubernetes 图文说明（中文 HTML）](docs/kubernetes-guide-zh.html) · [页面预览截图](docs/assets/kubernetes-guide-zh-preview.png)
 - [Kubernetes 部署说明](deployment/kubernetes/README.md)
 - [GPU 调度策略](docs/scheduling-policies.md)
+- [排队原因与开始时间估算](docs/queue-estimates.md)
 - [并发策略与基准](docs/scheduler-concurrency.md)
 - [Kubernetes 接入与排错](docs/kubernetes.md)
 - [验证记录](docs/verification.md)
@@ -187,6 +189,7 @@ The project focuses on GPU workload management and commonly used Kubernetes work
 
 - **Web console:** select a cluster and namespace, submit workloads, inspect GPU/task state, cancel simulated tasks, and browse Kubernetes resources.
 - **GPU scheduling simulation:** each task fits on one node; tasks wait when capacity is unavailable and are retried when resources are released.
+- **Queue estimates:** queued tasks show a reason, estimated start time and confidence; optional runtime hints and an explicitly labeled environment fallback inform the forecast.
 - **Simulated node recovery:** admins can mark a simulation node unavailable; opted-in tasks are requeued up to `SIM_NODE_FAILURE_RETRY_COUNT`, then become `FAILED` with a reason.
 - **Kubernetes YAML:** submit Job or Deployment manifests from the Web UI or CLI. The simulation estimates GPU demand; a real cluster creates the Kubernetes workload.
 - **CLI:** sign in with device authorization, submit YAML, inspect task status, and run common Kubernetes resource operations.
@@ -329,6 +332,7 @@ More details:
 - [Kubernetes visual guide (Chinese HTML)](docs/kubernetes-guide-zh.html) · [page preview](docs/assets/kubernetes-guide-zh-preview.png)
 - [Kubernetes deployment guide](deployment/kubernetes/README.md)
 - [GPU scheduling policies](docs/scheduling-policies.md)
+- [Queue reasons and start-time estimates](docs/queue-estimates.md)
 - [Concurrency strategies and benchmarks](docs/scheduler-concurrency.md)
 - [Kubernetes integration and troubleshooting](docs/kubernetes.md)
 - [Verification record](docs/verification.md)
