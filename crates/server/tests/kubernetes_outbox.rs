@@ -422,7 +422,7 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
             cluster: "kind-console",
             owner: "kind-test-user",
         };
-        let manifest = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: outbox-proof\nspec:\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n      - name: worker\n        image: busybox:1.37.0\n        command: [\"sh\", \"-c\", \"sleep 300\"]\n        resources:\n          limits:\n            example.test/mock-gpu: 1\n";
+        let manifest = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: outbox-proof\nspec:\n  template:\n    spec:\n      restartPolicy: Never\n      terminationGracePeriodSeconds: 0\n      containers:\n      - name: worker\n        image: busybox:1.37.0\n        command: [\"sh\", \"-c\", \"sleep 300\"]\n        resources:\n          limits:\n            example.test/mock-gpu: 1\n";
         let (submitted, fresh) = submitter
             .submit_yaml(manifest, Uuid::new_v4())
             .await
@@ -461,7 +461,10 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
             lease_ms: 30_000,
             retry_base_ms: 10,
             retry_max_ms: 100,
-            max_attempts: 5,
+            // Kubernetes removes the Job asynchronously after accepting DELETE.
+            // Keep retrying through the Pod termination window instead of
+            // dead-lettering the response-loss recovery test after five attempts.
+            max_attempts: 100,
         };
         assert!(worker.reconcile_once(quick_retry).await.unwrap());
         let observed = backend
