@@ -1892,6 +1892,7 @@ dependencies = [
 name = "mini_ai_platform"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "dotenvy",
  "percent-encoding",
@@ -2289,6 +2290,7 @@ name = "platform-controller"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "futures-util",
  "k8s-openapi",
  "kube",
@@ -2296,6 +2298,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -2309,6 +2312,7 @@ dependencies = [
 name = "platform-http"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "chrono",
  "futures-util",

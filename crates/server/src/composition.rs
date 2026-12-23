@@ -5,16 +5,20 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use platform_application::{
-    jobs::{JobBackend, OutboxSettings, Workloads},
+    jobs::{JobBackend, JobStore, OutboxSettings, Workloads},
     kubernetes_console::KubernetesConsoleBackend,
+    metrics::PlatformMetricsSnapshot,
     simulation::SimulationStore,
 };
 use platform_domain::{
     cluster::{NodeId, NodeLocation},
     task::MAX_GPU_COUNT,
 };
-use platform_http::{Authentication, Cluster, ClusterKind, RouterConfig};
+use platform_http::{
+    Authentication, Cluster, ClusterKind, HealthConfig, MetricsSource, ReadinessProbe, RouterConfig,
+};
 use platform_kubernetes::{Kubernetes, KubernetesConfig};
 use platform_oidc::{OidcConfig, OidcProvider, endpoint};
 use platform_postgres::{
@@ -26,6 +30,49 @@ use sqlx::{PgPool, postgres::PgConnectOptions};
 use url::Url;
 
 use crate::config::positive_env;
+
+struct PgReadinessProbe {
+    pool: PgPool,
+    timeout: Duration,
+}
+
+#[async_trait]
+impl ReadinessProbe for PgReadinessProbe {
+    async fn database_ready(&self) -> bool {
+        tokio::time::timeout(
+            self.timeout,
+            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+    }
+}
+
+struct PlatformMetricsProvider {
+    jobs: Arc<PgJobs>,
+    simulations: BTreeMap<String, Arc<dyn SimulationStore>>,
+    kubernetes: BTreeMap<String, Arc<dyn JobBackend>>,
+    catalog: Vec<Cluster>,
+}
+
+#[async_trait]
+impl MetricsSource for PlatformMetricsProvider {
+    async fn snapshot(&self) -> Result<PlatformMetricsSnapshot, ()> {
+        let mut result = PlatformMetricsSnapshot::default();
+        for cluster in &self.catalog {
+            let mut metrics = if let Some(simulation) = self.simulations.get(&cluster.id) {
+                simulation.metrics(&cluster.id).await.map_err(|_| ())?
+            } else {
+                self.jobs.metrics(&cluster.id).await.map_err(|_| ())?
+            };
+            if let Some(backend) = self.kubernetes.get(&cluster.id) {
+                metrics.gpu = backend.gpu_usage().await.map_err(|_| ())?;
+            }
+            result.clusters.push(metrics);
+        }
+        Ok(result)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -424,7 +471,7 @@ pub async fn router(
     if outbox_settings.retry_max_ms < outbox_settings.retry_base_ms {
         return Err("KUBE_OUTBOX_RETRY_MAX_MS must be at least KUBE_OUTBOX_RETRY_BASE_MS");
     }
-    let jobs = Arc::new(PgJobs::new(pool));
+    let jobs = Arc::new(PgJobs::new(pool.clone()));
     for (cluster, backend) in &kubernetes {
         let cluster = cluster.clone();
         let backend = backend.clone();
@@ -448,6 +495,23 @@ pub async fn router(
             }
         });
     }
+    let readiness = Arc::new(PgReadinessProbe {
+        pool: pool.clone(),
+        timeout: Duration::from_millis(u64::from(config.health_db_timeout_ms)),
+    });
+    let metric_source = Arc::new(PlatformMetricsProvider {
+        jobs: jobs.clone(),
+        simulations: simulations.clone(),
+        kubernetes: kubernetes.clone(),
+        catalog: catalog.clone(),
+    });
+    let health = HealthConfig::new(
+        readiness,
+        metric_source,
+        config.metrics_enabled,
+        config.metrics_path.clone(),
+        config.metrics_max_gpu_series,
+    );
     Ok(platform_http::router(RouterConfig {
         auth,
         jobs,
@@ -457,5 +521,6 @@ pub async fn router(
         catalog,
         legacy_cluster,
         simulation_resource: config.simulation_resource.clone(),
+        health,
     }))
 }

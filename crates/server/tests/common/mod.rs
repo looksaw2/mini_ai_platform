@@ -66,34 +66,113 @@ pub fn simulation_fixture(schema: &str) -> String {
 }
 
 pub fn simulation_router(pool: PgPool) -> axum::Router {
-    use platform_application::simulation::SimulationStore;
-    use platform_http::{Cluster, ClusterKind, RouterConfig};
+    simulation_router_with_controls(pool).0
+}
+
+pub fn simulation_router_with_controls(
+    pool: PgPool,
+) -> (
+    axum::Router,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    simulation_router_with_metrics(pool, true, "/metrics")
+}
+
+pub fn simulation_router_with_metrics(
+    pool: PgPool,
+    metrics_enabled: bool,
+    metrics_path: &str,
+) -> (
+    axum::Router,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use async_trait::async_trait;
+    use platform_application::{
+        jobs::JobStore, metrics::PlatformMetricsSnapshot, simulation::SimulationStore,
+    };
+    use platform_http::{
+        Cluster, ClusterKind, HealthConfig, MetricsSource, ReadinessProbe, RouterConfig,
+    };
     use platform_postgres::{PgJobs, PgStore};
     use std::{collections::BTreeMap, sync::Arc};
 
+    struct Probe(PgPool, Arc<std::sync::atomic::AtomicBool>);
+    #[async_trait]
+    impl ReadinessProbe for Probe {
+        async fn database_ready(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::Acquire)
+                && sqlx::query_scalar::<_, i32>("SELECT 1")
+                    .fetch_one(&self.0)
+                    .await
+                    .is_ok()
+        }
+    }
+
+    struct Metrics(Arc<dyn SimulationStore>, Arc<PgJobs>);
+    #[async_trait]
+    impl MetricsSource for Metrics {
+        async fn snapshot(&self) -> Result<PlatformMetricsSnapshot, ()> {
+            let simulation = self.0.metrics("simulation").await.map_err(|_| ())?;
+            let mut remote = self.1.metrics("remote").await.map_err(|_| ())?;
+            for gpu in &mut remote.gpu {
+                if gpu.resource_name == "unspecified" {
+                    gpu.resource_name = "nvidia.com/gpu".into();
+                }
+            }
+            Ok(PlatformMetricsSnapshot {
+                clusters: vec![simulation, remote],
+            })
+        }
+    }
+
     let id = "simulation".to_owned();
-    let simulations = BTreeMap::from([(
-        id.clone(),
-        Arc::new(PgStore::new(pool.clone())) as Arc<dyn SimulationStore>,
-    )]);
-    platform_http::router(RouterConfig {
+    let store = Arc::new(PgStore::new(pool.clone())) as Arc<dyn SimulationStore>;
+    let simulations = BTreeMap::from([(id.clone(), store.clone())]);
+    let simulated_database_available = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let jobs = Arc::new(PgJobs::new(pool.clone()));
+    let health = HealthConfig::new(
+        Arc::new(Probe(pool.clone(), simulated_database_available.clone())),
+        Arc::new(Metrics(store, jobs.clone())),
+        metrics_enabled,
+        metrics_path.into(),
+        32,
+    );
+    let startup_ready = health.startup_ready.clone();
+    let router = platform_http::router(RouterConfig {
         auth: None,
-        jobs: Arc::new(PgJobs::new(pool)),
+        jobs,
         simulations,
         kubernetes: BTreeMap::new(),
         kubernetes_console: BTreeMap::new(),
-        catalog: vec![Cluster {
-            id: id.clone(),
-            label: "测试模拟集群".to_owned(),
-            kind: ClusterKind::Simulation,
-            refresh_interval_ms: 0,
-            gpu_resource: None,
-            provider: None,
-            region: None,
-            default_namespace: None,
-            read_only: false,
-        }],
+        catalog: vec![
+            Cluster {
+                id: id.clone(),
+                label: "测试模拟集群".to_owned(),
+                kind: ClusterKind::Simulation,
+                refresh_interval_ms: 0,
+                gpu_resource: None,
+                provider: None,
+                region: None,
+                default_namespace: None,
+                read_only: false,
+            },
+            Cluster {
+                id: "remote".into(),
+                label: "测试远程集群".into(),
+                kind: ClusterKind::Kubernetes,
+                refresh_interval_ms: 0,
+                gpu_resource: Some("nvidia.com/gpu".into()),
+                provider: Some("test".into()),
+                region: None,
+                default_namespace: Some("jobs".into()),
+                read_only: false,
+            },
+        ],
         legacy_cluster: Some(id),
         simulation_resource: None,
-    })
+        health,
+    });
+    (router, startup_ready, simulated_database_available)
 }

@@ -139,3 +139,17 @@ Web 与 CLI 现在通过数据库分页 API 查询任务历史；筛选支持状
 | Kubernetes 查询计划检查 | 5,000 行合成任务数据上运行 `EXPLAIN` 并刷新统计信息，确认常见任务列表/筛选查询使用新增的状态、时间、资源、名称与节点索引。 |
 
 kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或生产集群验证。M17 代码与上述证据已准备好，PR 仍须用户单独审批合并。
+
+## M18 健康检查与 Prometheus 指标
+
+`/livez` 独立于 PostgreSQL；`/readyz` 要求启动迁移已完成且 PostgreSQL 在 `HEALTH_DB_TIMEOUT_MS` 时限内应答 `SELECT 1`。`/metrics` 默认启用，可通过环境变量停用或改路径；平台 API 导出任务队列、GPU 容量/占用、队列等待、HTTP 请求、冲突和 Kubernetes outbox 指标。每个 PostgreSQL 集群的任务数、GPU 槽位和 outbox 指标在同一只读 repeatable-read 快照中读取。真实 Kubernetes GPU 统计从 Node allocatable 读取容量、从绑定到节点的受管 Pod GPU 请求读取占用，并按已发现的节点型号汇总。控制器在独立 9090 端口导出 reconcile/watch 错误计数。
+
+| 验收 | 实际结果 |
+|---|---|
+| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --locked --workspace` | 270 项通过，4 项按设计忽略（两项需要 kind，两项为手工基准）。含新健康指标 HTTP 验收、PostgreSQL 状态核对、16 个并发提交与 GPU 槽位核对、outbox 重试指标、动态抓取路径，以及 Kubernetes Pod/Node 型号分组测试。 |
+| `cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | 通过。 |
+| `cargo build --locked --release -p mini_ai_platform -p platform-controller` | API 与 controller release 构建通过。 |
+| `python3 tests/test_kubernetes_manifest.py`；Kubernetes/Compose YAML 解析；`docker compose --env-file deployment/docker/compose.env.example -f deployment/docker/compose.yaml config --quiet` | 离线 manifest 检查 2/2 通过；全部清单解析和 Compose 展开通过。 |
+| PostgreSQL-backed HTTP metrics tests | 3/3 通过：startup false/true、数据库不可用及恢复、metrics 开关/自定义路径、模拟 GPU 6/4、提交期间抓取和最终 SQL/槽位一致性、远端任务/outbox backlog，以及不输出任务 ID/名称。 |
+
+当前环境没有可用的 Kubernetes context（`kubectl` 不在 PATH，备用 kubectl 也找不到 `kind-mini-ai-m13` context），所以本轮没有在 kind 中启动真实 controller Pod 并通过 Service 抓取；controller 路由、readiness、指标正文和自定义路径已由 Rust 测试覆盖。实际部署 scrape 仍需在 M19 的干净 kind 验收中确认。

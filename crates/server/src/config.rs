@@ -16,6 +16,10 @@ pub struct AppConfig {
     pub scheduler: SchedulerSettings,
     pub simulation_resource: Option<String>,
     pub refresh_interval_ms: u32,
+    pub metrics_enabled: bool,
+    pub metrics_path: String,
+    pub metrics_max_gpu_series: usize,
+    pub health_db_timeout_ms: u32,
 }
 
 #[derive(Debug)]
@@ -171,6 +175,35 @@ impl AppConfig {
                     reason: "expected an integer from 0 to 2147483647",
                 })?,
         };
+        let metrics_enabled = match read("METRICS_ENABLED").as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            _ => {
+                return Err(ConfigError {
+                    variable: "METRICS_ENABLED",
+                    reason: "expected true or false",
+                });
+            }
+        };
+        let metrics_path = read("METRICS_PATH").unwrap_or_else(|| "/metrics".into());
+        if !valid_metrics_path(&metrics_path) {
+            return Err(ConfigError {
+                variable: "METRICS_PATH",
+                reason: "expected a safe absolute path outside the API and health routes",
+            });
+        }
+        let metrics_max_gpu_series = positive_bounded_numeric_setting(
+            read("METRICS_MAX_GPU_SERIES"),
+            "METRICS_MAX_GPU_SERIES",
+            256,
+            4096,
+        )? as usize;
+        let health_db_timeout_ms = positive_bounded_numeric_setting(
+            read("HEALTH_DB_TIMEOUT_MS"),
+            "HEALTH_DB_TIMEOUT_MS",
+            2_000,
+            30_000,
+        )?;
         let pool = PoolSettings {
             max_connections: number("DB_POOL_MAX_CONNECTIONS", 10)?,
             acquire_timeout: Duration::from_secs(u64::from(number(
@@ -203,6 +236,10 @@ impl AppConfig {
             },
             simulation_resource,
             refresh_interval_ms,
+            metrics_enabled,
+            metrics_path,
+            metrics_max_gpu_series,
+            health_db_timeout_ms,
         })
     }
 
@@ -236,6 +273,18 @@ impl AppConfig {
         }
         Ok(options)
     }
+}
+
+fn valid_metrics_path(path: &str) -> bool {
+    path.len() <= 128
+        && path.starts_with('/')
+        && path.len() > 1
+        && !path.starts_with("/api/")
+        && !matches!(path, "/livez" | "/readyz")
+        && !path.contains("//")
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'-'))
 }
 
 fn policy_setting<T: serde::de::DeserializeOwned + Default>(
@@ -424,6 +473,48 @@ mod tests {
         assert_eq!(config.pool.idle_timeout.as_secs(), 70);
         assert_eq!(config.pool.max_lifetime.as_secs(), 350);
         assert!(numeric_setting(Some("0".into()), "DB_POOL_MAX_CONNECTIONS", 10).is_err());
+    }
+
+    #[test]
+    fn metrics_settings_are_environment_configured_and_paths_are_safe() {
+        let load = |enabled: &str, path: &str, series: &str| {
+            AppConfig::load(|name| match name {
+                "DATABASE_URL" => Some("postgres://user@db.example:5432/demo".into()),
+                "DB_SCHEMA" => Some("example".into()),
+                "BIND_ADDR" => Some("127.0.0.1:0".into()),
+                "METRICS_ENABLED" => Some(enabled.into()),
+                "METRICS_PATH" => Some(path.into()),
+                "METRICS_MAX_GPU_SERIES" => Some(series.into()),
+                _ => None,
+            })
+        };
+        let config = load("false", "/internal/metrics", "12").unwrap();
+        assert!(!config.metrics_enabled);
+        assert_eq!(config.metrics_path, "/internal/metrics");
+        assert_eq!(config.metrics_max_gpu_series, 12);
+        assert!(load("yes", "/metrics", "12").is_err());
+        assert!(load("true", "/api/v1/secret", "12").is_err());
+        assert!(load("true", "/readyz", "12").is_err());
+        assert!(load("true", "/bad?x=1", "12").is_err());
+        assert!(load("true", "/metrics", "0").is_err());
+        assert!(load("true", "/metrics", "4097").is_err());
+    }
+
+    #[test]
+    fn readiness_database_timeout_is_bounded_and_injectable() {
+        let load = |timeout: Option<&str>| {
+            AppConfig::load(|name| match name {
+                "DATABASE_URL" => Some("postgres://user@db.example:5432/demo".into()),
+                "DB_SCHEMA" => Some("example".into()),
+                "BIND_ADDR" => Some("127.0.0.1:0".into()),
+                "HEALTH_DB_TIMEOUT_MS" => timeout.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert_eq!(load(None).unwrap().health_db_timeout_ms, 2_000);
+        assert_eq!(load(Some("5000")).unwrap().health_db_timeout_ms, 5_000);
+        assert!(load(Some("0")).is_err());
+        assert!(load(Some("30001")).is_err());
     }
 
     #[test]

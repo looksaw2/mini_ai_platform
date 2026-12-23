@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 futures-util.workspace = true

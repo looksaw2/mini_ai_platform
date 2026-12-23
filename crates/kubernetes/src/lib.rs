@@ -20,6 +20,7 @@ use platform_application::kubernetes_console::{
     PortForwardRequest, PortForwardTargetKind, RemoteCommandKind, RemoteCommandRequest,
     ResourceAccessRule, ResourceColumn, ResourcePage, ResourceQuery, ResourceWatch,
 };
+use platform_application::metrics::GpuUsageMetric;
 use platform_domain::cluster::NodeLocation;
 use reqwest::{Method, Response, StatusCode};
 use serde_json::{Value, json};
@@ -288,6 +289,24 @@ impl JobBackend for Kubernetes {
         }
         nodes.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(nodes)
+    }
+
+    async fn gpu_usage(&self) -> Result<Vec<GpuUsageMetric>, BackendUnavailable> {
+        let nodes = self.nodes().await?;
+        let pods = response_json(
+            self.request(
+                Method::GET,
+                &format!("api/v1/namespaces/{}/pods", self.config.namespace),
+            )
+            .query(&[(
+                "labelSelector",
+                "app.kubernetes.io/managed-by=mini-ai-platform",
+            )])
+            .send()
+            .await,
+        )
+        .await?;
+        Ok(gpu_usage_from_pods(nodes, items(&pods)?))
     }
 
     async fn job(
@@ -2458,6 +2477,196 @@ fn managed_manifest(yaml: &str, gpu_resource: &str, id: Uuid) -> Result<Value, B
         template["spec"]["restartPolicy"] = json!("Never");
     }
     Ok(manifest)
+}
+
+fn gpu_usage_from_pods(nodes: Vec<Node>, pods: &[Value]) -> Vec<GpuUsageMetric> {
+    let mut node_accelerators = BTreeMap::<String, Vec<NodeAccelerator>>::new();
+    let mut usage = BTreeMap::<(String, String), GpuUsageMetric>::new();
+    for node in nodes {
+        for accelerator in &node.accelerators {
+            let key = (accelerator.resource_name.clone(), accelerator.model.clone());
+            let metric = usage.entry(key).or_insert_with(|| GpuUsageMetric {
+                resource_name: accelerator.resource_name.clone(),
+                model: accelerator.model.clone(),
+                capacity: 0,
+                allocated: 0,
+            });
+            metric.capacity = metric.capacity.saturating_add(u64::from(accelerator.total));
+        }
+        node_accelerators.insert(node.name, node.accelerators);
+    }
+
+    for pod in pods {
+        if !matches!(pod["status"]["phase"].as_str(), Some("Pending" | "Running")) {
+            continue;
+        }
+        let Some(node_name) = pod["spec"]["nodeName"].as_str() else {
+            continue;
+        };
+        let Some(accelerators) = node_accelerators.get(node_name) else {
+            continue;
+        };
+        for (resource, count) in pod_gpu_requests(pod) {
+            let matching = accelerators
+                .iter()
+                .filter(|accelerator| accelerator.resource_name == resource)
+                .collect::<Vec<_>>();
+            let model = if matching.len() == 1 {
+                matching[0].model.as_str()
+            } else {
+                "unspecified"
+            };
+            let key = (resource.clone(), model.to_owned());
+            let metric = usage.entry(key).or_insert_with(|| GpuUsageMetric {
+                resource_name: resource,
+                model: model.to_owned(),
+                capacity: 0,
+                allocated: 0,
+            });
+            metric.allocated = metric.allocated.saturating_add(u64::from(count));
+        }
+    }
+    usage.into_values().collect()
+}
+
+fn pod_gpu_requests(pod: &Value) -> BTreeMap<String, u32> {
+    let spec = &pod["spec"];
+    let regular = container_gpu_requests(spec["containers"].as_array().map(Vec::as_slice));
+    let mut init = BTreeMap::<String, u32>::new();
+    if let Some(containers) = spec["initContainers"].as_array() {
+        for container in containers {
+            for (resource, count) in container_gpu_requests(Some(std::slice::from_ref(container))) {
+                init.entry(resource)
+                    .and_modify(|current| *current = (*current).max(count))
+                    .or_insert(count);
+            }
+        }
+    }
+    let mut result = regular;
+    for (resource, count) in init {
+        result
+            .entry(resource)
+            .and_modify(|current| *current = (*current).max(count))
+            .or_insert(count);
+    }
+    if let Some(overhead) = spec["overhead"].as_object() {
+        for (resource, quantity) in overhead {
+            if resource.contains('/')
+                && let Some(count) = gpu_quantity(quantity)
+            {
+                result
+                    .entry(resource.clone())
+                    .and_modify(|current| *current = current.saturating_add(count))
+                    .or_insert(count);
+            }
+        }
+    }
+    result
+}
+
+fn container_gpu_requests(containers: Option<&[Value]>) -> BTreeMap<String, u32> {
+    let mut result = BTreeMap::<String, u32>::new();
+    for container in containers.into_iter().flatten() {
+        let resources = &container["resources"];
+        let mut container_requests = BTreeMap::<String, u32>::new();
+        for section in [&resources["requests"], &resources["limits"]] {
+            let Some(values) = section.as_object() else {
+                continue;
+            };
+            for (resource, quantity) in values {
+                if resource.contains('/')
+                    && let Some(count) = gpu_quantity(quantity)
+                {
+                    container_requests
+                        .entry(resource.clone())
+                        .and_modify(|current| *current = (*current).max(count))
+                        .or_insert(count);
+                }
+            }
+        }
+        for (resource, count) in container_requests {
+            result
+                .entry(resource)
+                .and_modify(|current| *current = current.saturating_add(count))
+                .or_insert(count);
+        }
+    }
+    result
+}
+
+fn gpu_quantity(value: &Value) -> Option<u32> {
+    value
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .or_else(|| value.as_u64().and_then(|value| value.try_into().ok()))
+}
+
+#[cfg(test)]
+mod gpu_usage_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_metrics_join_configured_model_capacity_with_scheduled_platform_pods() {
+        let nodes = vec![
+            Node {
+                name: "node-a".into(),
+                total: 4,
+                labels: BTreeMap::new(),
+                accelerators: vec![NodeAccelerator {
+                    resource_name: "nvidia.com/gpu".into(),
+                    model: "A100".into(),
+                    total: 4,
+                }],
+                location: None,
+            },
+            Node {
+                name: "node-b".into(),
+                total: 2,
+                labels: BTreeMap::new(),
+                accelerators: vec![NodeAccelerator {
+                    resource_name: "nvidia.com/gpu".into(),
+                    model: "H100".into(),
+                    total: 2,
+                }],
+                location: None,
+            },
+        ];
+        let pods = vec![
+            json!({
+                "metadata": {},
+                "status": {"phase":"Running"},
+                "spec": {
+                    "nodeName":"node-a",
+                    "containers":[
+                        {"resources":{"requests":{"nvidia.com/gpu":"2"},"limits":{"nvidia.com/gpu":"2"}}},
+                        {"resources":{"requests":{"nvidia.com/gpu":"1"}}}
+                    ],
+                    "initContainers":[{"resources":{"requests":{"nvidia.com/gpu":"4"}}}]
+                }
+            }),
+            json!({
+                "metadata": {},
+                "status": {"phase":"Pending"},
+                "spec": {"nodeName":"node-b", "containers":[{"resources":{"requests":{"nvidia.com/gpu":"1"}}}]}
+            }),
+            json!({
+                "metadata": {},
+                "status": {"phase":"Succeeded"},
+                "spec": {"nodeName":"node-a", "containers":[{"resources":{"requests":{"nvidia.com/gpu":"1"}}}]}
+            }),
+            json!({
+                "metadata": {},
+                "status": {"phase":"Pending"},
+                "spec": {"nodeName":"", "containers":[{"resources":{"requests":{"nvidia.com/gpu":"1"}}}]}
+            }),
+        ];
+        let usage = gpu_usage_from_pods(nodes, &pods);
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[0].model, "A100");
+        assert_eq!((usage[0].capacity, usage[0].allocated), (4, 4));
+        assert_eq!(usage[1].model, "H100");
+        assert_eq!((usage[1].capacity, usage[1].allocated), (2, 1));
+    }
 }
 
 fn items(value: &Value) -> Result<&[Value], BackendUnavailable> {

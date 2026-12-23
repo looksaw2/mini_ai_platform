@@ -184,11 +184,11 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 **Contract:** unauthenticated `/livez` reports process liveness only; `/readyz` succeeds only if the primary PostgreSQL pool can execute `SELECT 1` and startup migrations are complete. `/metrics` emits Prometheus text format. Include queue depth, running count, GPU capacity/allocated by configured cluster/resource/model, queue-wait and request-duration histograms, submission conflicts, reconciliation backlog/age, controller errors, and health status. Labels are allowlisted, bounded, and exclude task IDs, user IDs, names, tokens, and arbitrary YAML fields. Scrape path and settings are environment-configured.
 
-- [ ] Add failing tests for startup-not-ready, DB unavailable, recovery, liveness independence, metric names/types, escaping, and label-cardinality allowlist.
-- [ ] Implement probes and metrics without leaking database/Kubernetes errors or credentials.
-- [ ] Add Compose and Kubernetes readiness/liveness/startup probes and a scrape example; keep API startup safe when metrics scraping is disabled if configured.
-- [ ] Run Rust tests and scrape a live test deployment; assert metrics match SQL/task/slot snapshots during concurrent submits and failure reconciliation.
-- [ ] Commit M18 and await approval.
+- [x] Add failing tests for startup-not-ready, DB unavailable, recovery, liveness independence, metric names/types, escaping, and label-cardinality allowlist.
+- [x] Implement probes and metrics without leaking database/Kubernetes errors or credentials.
+- [x] Add Compose and Kubernetes readiness/liveness/startup probes and a scrape example; keep API startup safe when metrics scraping is disabled if configured.
+- [x] Run Rust tests and scrape a live API test process; assert metrics match SQL/task/slot snapshots during concurrent submits and failure reconciliation. The controller scrape router is covered directly; live controller startup in kind remains unverified in this environment.
+- [x] Commit M18 and await approval.
 
 ### Task 9: M19 — Full challenge audit and delivery evidence
 

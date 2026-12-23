@@ -24,8 +24,14 @@ data:
   QUEUE_ETA_CONTENTION_TTL_MS: "5000"
   SIM_GPU_RESOURCE: "auto"
   WEB_REFRESH_INTERVAL_MS: "0"
+  METRICS_ENABLED: "true"
+  METRICS_PATH: "/metrics"
+  METRICS_MAX_GPU_SERIES: "256"
+  HEALTH_DB_TIMEOUT_MS: "2000"
   CONTROLLER_RESYNC_SECONDS: "300"
   CONTROLLER_RETRY_SECONDS: "5"
+  CONTROLLER_METRICS_BIND_ADDR: "0.0.0.0:9090"
+  CONTROLLER_METRICS_PATH: "/metrics"
   SIM_CLUSTERS_JSON: >-
     {"simulation":{"label":"Kubernetes demo simulation","schema":"mini_ai","initial_nodes":{"node-a":4,"node-b":2}}}
 

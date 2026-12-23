@@ -3,6 +3,7 @@
 pub mod identity;
 pub mod jobs;
 pub mod kubernetes_console;
+pub mod metrics;
 pub mod simulation;
 pub mod task_queries;
 
