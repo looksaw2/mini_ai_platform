@@ -201,7 +201,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Run the isolated PostgreSQL multi-process concurrency suite; run Docker Compose from a clean environment; deploy API/Web/CRD/controller to fresh kind; run Web/CLI E2E and Chaos Mesh Pod, PostgreSQL partition, and node failure scenarios.
 - [x] Run the seeded scheduler trace matrix on every policy and preserve raw output plus CPU/PostgreSQL/version metadata; do not use one local sample as a production throughput claim.
 - [x] Check every coverage-ledger row against the integrated M19 candidate commit and attach its exact local acceptance evidence. PR CI and dependency approvals remain open gates.
-- [ ] Commit M19 evidence separately and request final user review. Do not merge the umbrella/final PR until the user approves it.
+- [x] Commit M19 evidence separately and open Draft PR #14 targeting M18 for final user review. PR CI and dependency approvals remain open gates; do not merge until the user approves each PR.
 
 ## Completion gate
 

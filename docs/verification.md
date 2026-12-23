@@ -156,7 +156,7 @@ kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或�
 
 ## M19 开放挑战集成验收
 
-本节按 M19 候选（包含 M17 查询功能及 M18 健康/指标依赖）记录原题 A1–D5 全部 19 项开放挑战的复验。当前 PR 仍是 Draft，依赖 PR #10（M16）、#11（M17）和 #13（M18）；所有 PR 仍须用户逐项审批。kind 集群仅模拟 GPU extended resource，不代表物理 GPU 或云生产集群。
+本节按 M19 候选（包含 M17 查询功能及 M18 健康/指标依赖）记录原题 A1–D5 全部 19 项开放挑战的复验。Draft PR #14（`codex/implement/m19` → M18 PR #13）已创建；依赖顺序为 PR #10（M16）→ #11（M17）→ #13（M18）→ #14（M19），所有 PR 仍须用户逐项审批。创建 PR 时 GitHub CI 有 3 项运行、2 项排队，尚无全绿结论。kind 集群仅模拟 GPU extended resource，不代表物理 GPU 或云生产集群。
 
 | 验收 | 实测结果 |
 |---|---|
