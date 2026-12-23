@@ -77,6 +77,7 @@ enum Command {
         required_labels: BTreeMap<String, String>,
         request_id: Option<Uuid>,
         priority_class_name: Option<String>,
+        retry_on_node_failure: bool,
     },
     Status {
         cluster: String,
@@ -649,7 +650,7 @@ where
                 "--request-id",
                 "--priority-class",
             ],
-            &[],
+            &["--retry-on-node-failure"],
             0,
         ),
         "status" => (&["--cluster", "--task"], &[], 0),
@@ -730,6 +731,7 @@ where
                 return Err("--priority 必须是 -100 到 100 之间的整数。".into());
             }
             let priority_class_name = values.get("--priority-class").cloned();
+            let retry_on_node_failure = parsed.flags.contains("--retry-on-node-failure");
             let resource_name = values.get("--resource-name").cloned();
             let model = values.get("--model").cloned();
             let min_memory_mib = values
@@ -755,7 +757,8 @@ where
                 gpu_count.is_some(),
             ) {
                 (true, false, false, false) => {
-                    if values.contains_key("--priority")
+                    if retry_on_node_failure
+                        || values.contains_key("--priority")
                         || resource_name.is_some()
                         || model.is_some()
                         || min_memory_mib.is_some()
@@ -794,6 +797,7 @@ where
                 required_labels,
                 request_id,
                 priority_class_name,
+                retry_on_node_failure,
             })
         }
         "status" => {
@@ -1085,6 +1089,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             required_labels,
             request_id,
             priority_class_name,
+            retry_on_node_failure,
         } => {
             let request_id = request_id.unwrap_or_else(Uuid::new_v4);
             println!("request_id: {request_id}");
@@ -1112,6 +1117,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
                             model,
                             min_memory_mib,
                             required_labels,
+                            retry_on_node_failure,
                         },
                         request_id,
                     )
@@ -2377,6 +2383,9 @@ fn print_help() {
     println!("  mini-ai used-by RESOURCE NAME --cluster ID [-n NAMESPACE]");
     println!("  mini-ai pulses --cluster ID");
     println!(
+        "  simulated submit accepts --retry-on-node-failure; task status reports attempts and node failure reason"
+    );
+    println!(
         "  mini-ai auth can-i VERB RESOURCE[/SUBRESOURCE] --cluster ID [-n NAMESPACE] [--name NAME]"
     );
     println!("  mini-ai auth can-i --list --cluster ID [-n NAMESPACE]");
@@ -2619,6 +2628,12 @@ pub struct Task {
     pub model: Option<String>,
     #[serde(default)]
     pub min_memory_mib: Option<u32>,
+    #[serde(default)]
+    pub retry_on_node_failure: bool,
+    #[serde(default)]
+    pub attempt_count: u16,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
 }
 
 fn print_task(task: &Task) {
@@ -2634,6 +2649,13 @@ fn print_task(task: &Task) {
     }
     if let Some(priority_class_name) = &task.priority_class_name {
         println!("priority_class_name: {priority_class_name}");
+    }
+    if task.kind.is_none() {
+        println!("attempt_count: {}", task.attempt_count);
+        println!("retry_on_node_failure: {}", task.retry_on_node_failure);
+        if let Some(reason) = &task.failure_reason {
+            println!("failure_reason: {reason}");
+        }
     }
     println!(
         "node: {}",
@@ -2813,6 +2835,7 @@ struct SimulationSubmission<'a> {
     model: Option<String>,
     min_memory_mib: Option<u32>,
     required_labels: BTreeMap<String, String>,
+    retry_on_node_failure: bool,
 }
 
 #[derive(Clone)]
@@ -4771,6 +4794,40 @@ mod tests {
                 "train",
                 "--file",
                 "job.yaml",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_simulated_node_failure_retry_policy() {
+        let command = parse_args([
+            "submit",
+            "--cluster",
+            "simulation",
+            "--name",
+            "retry-me",
+            "--gpu-count",
+            "1",
+            "--retry-on-node-failure",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::Submit {
+                retry_on_node_failure: true,
+                file: None,
+                ..
+            }
+        ));
+        assert!(
+            parse_args([
+                "submit",
+                "--cluster",
+                "real",
+                "--file",
+                "job.yaml",
+                "--retry-on-node-failure",
             ])
             .is_err()
         );

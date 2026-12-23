@@ -174,6 +174,7 @@ mod tests {
 
     fn full_a() -> NodeCapacity {
         NodeCapacity {
+            available: true,
             id: "node-a".parse().unwrap(),
             total: 4,
             allocated: 4,
@@ -192,6 +193,7 @@ mod tests {
     }
     fn empty_b() -> NodeCapacity {
         NodeCapacity {
+            available: true,
             id: "node-b".parse().unwrap(),
             total: 2,
             allocated: 0,
@@ -233,6 +235,7 @@ mod tests {
         let expected_ids = [first.id, second.id];
         let tasks = [third, fragmented, second, first];
         let partial_a = NodeCapacity {
+            available: true,
             allocated: 2,
             free: 2,
             accelerators: vec![AcceleratorCapacity {
@@ -301,6 +304,7 @@ mod tests {
         let later = item(9, 1);
         let earlier_id = earlier.id;
         let partial_b = NodeCapacity {
+            available: true,
             allocated: 1,
             free: 1,
             accelerators: vec![AcceleratorCapacity {
@@ -414,6 +418,7 @@ mod tests {
         let younger = item(2, 1);
         let younger_id = younger.id;
         let partial_a = NodeCapacity {
+            available: true,
             allocated: 2,
             free: 2,
             accelerators: vec![AcceleratorCapacity {

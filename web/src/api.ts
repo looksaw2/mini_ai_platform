@@ -304,6 +304,18 @@ export async function changeNodeYaml(cluster: string, manifestYaml: string, exis
   }
 }
 
+export async function setSimulatedNodeAvailability(cluster: string, name: string, available: boolean) {
+  const response = await fetch(root + clusterPrefix(cluster) + "/nodes/" + encodeURIComponent(name) + "/availability", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ available }),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error?.message ?? "节点状态更新失败。");
+  }
+}
+
 function clusterPrefix(cluster: string) {
   return "/clusters/" + encodeURIComponent(cluster);
 }

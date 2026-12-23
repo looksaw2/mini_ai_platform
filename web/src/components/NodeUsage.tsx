@@ -16,6 +16,7 @@ export function NodeUsage({ nodes }: { nodes: NodeView[] }) {
               </span>
               <div className="min-w-0 grow">
                 <h3 className="font-mono text-sm font-medium break-all">{node.name}</h3>
+                {node.available === false && <span className="mt-1 inline-flex rounded-full bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-800 ring-1 ring-rose-200">模拟故障 · 不参与调度</span>}
                 <div className="mt-1 text-xs font-medium text-muted">{node.total} GPU</div>
                 {node.location && <p className="mt-1 text-xs text-muted">{node.location.label}{node.location.zone ? ` · ${node.location.zone}` : ""}</p>}
                 {node.accelerators?.map((pool) => <p key={`${pool.resource_name}/${pool.model}/${pool.memory_mib}`} className="mt-1 break-all text-xs text-muted">
@@ -23,7 +24,7 @@ export function NodeUsage({ nodes }: { nodes: NodeView[] }) {
                 </p>)}
               </div>
             </div>
-            {node.allocated === undefined ? (
+            {node.available === false ? <p className="mt-3 text-xs text-rose-700">节点已下线，GPU 不可分配。</p> : node.allocated === undefined ? (
               <p className="mt-3 text-xs text-muted">Kubernetes 可分配容量</p>
             ) : (
               <div className="mt-4 space-y-2">

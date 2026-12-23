@@ -125,6 +125,8 @@ jobs:
           kubectl kustomize deployment/kubernetes > /dev/null
       - name: Run GpuWorkload controller kind acceptance
         run: bash tests/ci/controller-kind-acceptance.sh
+      - name: Run kind worker failure and Job recovery acceptance
+        run: bash tests/ci/node-failure-kind-acceptance.sh
       - name: Build CLI for acceptance
         run: cargo +stable build --locked --package mini_ai_cli --bin mini-ai
       - name: Run isolated Keycloak, kind and CLI acceptance

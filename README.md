@@ -27,6 +27,7 @@ Mini AI Computing Platform 提供 GPU 任务提交、排队和集群查看界面
 
 - **Web 控制台**：选择集群和命名空间，提交任务，查看 GPU 与任务状态，取消模拟任务，并浏览 Kubernetes 资源。
 - **GPU 调度模拟**：任务只会分配到一台容量足够的节点；资源不足时进入队列，资源释放后自动补位。
+- **模拟节点故障恢复**：管理员可模拟节点下线；可重试任务按 `SIM_NODE_FAILURE_RETRY_COUNT` 重新排队，超出预算的任务显示 `FAILED` 和失败原因。
 - **Kubernetes YAML**：Web 和 CLI 均可提交 Job 或 Deployment 清单。模拟集群只模拟 GPU 需求；真实集群由 Kubernetes 创建和运行工作负载。
 - **CLI**：设备码登录、提交 YAML、查询任务状态，并执行常用 Kubernetes 资源操作。
 - **可靠性**：任务和资源状态保存在 PostgreSQL；提交请求可用幂等键安全重试。
@@ -65,7 +66,7 @@ docker compose --env-file .env down
 4. 在模拟集群中观察 `QUEUED`、`RUNNING` 等状态，并用完成或取消操作触发资源释放和队列调度。
 5. 在真实 Kubernetes 集群中，资源状态来自 Kubernetes API；取消操作会删除本平台提交的工作负载。
 
-模拟任务状态：`QUEUED`（等待资源）、`RUNNING`（占用 GPU）、`COMPLETED`（已完成）、`CANCELED`（已取消）。一个任务不会跨节点拆分 GPU 需求。
+模拟任务状态：`QUEUED`（等待资源）、`RUNNING`（占用 GPU）、`COMPLETED`（已完成）、`CANCELED`（已取消）、`FAILED`（节点故障重试耗尽）。一个任务不会跨节点拆分 GPU 需求。管理员可在节点编辑器中模拟节点故障；提交模拟任务时默认不重试，Web 可勾选重试，CLI 可传 `--retry-on-node-failure`。重试预算和 kind 验收记录见[调度说明](docs/scheduling-policies.md)与[节点故障验收](tests/chaos/node-failure-results.md)。
 
 ### 提交 Kubernetes YAML
 
@@ -186,6 +187,7 @@ The project focuses on GPU workload management and commonly used Kubernetes work
 
 - **Web console:** select a cluster and namespace, submit workloads, inspect GPU/task state, cancel simulated tasks, and browse Kubernetes resources.
 - **GPU scheduling simulation:** each task fits on one node; tasks wait when capacity is unavailable and are retried when resources are released.
+- **Simulated node recovery:** admins can mark a simulation node unavailable; opted-in tasks are requeued up to `SIM_NODE_FAILURE_RETRY_COUNT`, then become `FAILED` with a reason.
 - **Kubernetes YAML:** submit Job or Deployment manifests from the Web UI or CLI. The simulation estimates GPU demand; a real cluster creates the Kubernetes workload.
 - **CLI:** sign in with device authorization, submit YAML, inspect task status, and run common Kubernetes resource operations.
 - **Persistence and retries:** PostgreSQL stores task and resource state. Idempotency keys make uncertain submissions safe to retry.
@@ -224,7 +226,7 @@ Run `docker compose --env-file .env down -v` only when you intend to delete loca
 4. In simulation mode, inspect `QUEUED` and `RUNNING` tasks. Complete or cancel a task to release GPUs and trigger scheduling for waiting work.
 5. In Kubernetes mode, status is read from the Kubernetes API. Cancel removes the workload submitted by this platform.
 
-Simulated task states are `QUEUED`, `RUNNING`, `COMPLETED`, and `CANCELED`. A task's GPU request is never split across nodes.
+Simulated task states are `QUEUED`, `RUNNING`, `COMPLETED`, `CANCELED`, and `FAILED`. A task's GPU request is never split across nodes. Admins can simulate a node outage in the node editor; simulated tasks do not retry by default, the Web form has a retry option, and the CLI accepts `--retry-on-node-failure`. See the [scheduling guide](docs/scheduling-policies.md) and [node failure evidence](tests/chaos/node-failure-results.md).
 
 ### Submit Kubernetes YAML
 

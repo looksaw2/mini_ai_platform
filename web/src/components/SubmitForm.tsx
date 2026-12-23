@@ -5,7 +5,7 @@ import { readKubePriorityClasses } from "../api";
 import { Button, fieldClass } from "./ui/Controls";
 import { Notice } from "./ui/Notice";
 
-export type SubmitInput = { name: string; gpu_count: number; priority: number; resource_name?: string; model?: string; min_memory_mib?: number; required_labels?: Record<string, string> } | { manifest_yaml: string; priority_class_name?: string };
+export type SubmitInput = { name: string; gpu_count: number; priority: number; resource_name?: string; model?: string; min_memory_mib?: number; required_labels?: Record<string, string>; retry_on_node_failure?: boolean } | { manifest_yaml: string; priority_class_name?: string };
 
 const exampleJob = `apiVersion: batch/v1
 kind: Job
@@ -66,6 +66,7 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
   const [priorityClasses, setPriorityClasses] = useState<string[]>([]);
   const [priorityClassesLoading, setPriorityClassesLoading] = useState(false);
   const [priorityClassName, setPriorityClassName] = useState("");
+  const [retryOnNodeFailure, setRetryOnNodeFailure] = useState(false);
   const [yaml, setYaml] = useState("");
   const [yamlFileName, setYamlFileName] = useState("");
   const [mode, setMode] = useState<"form" | "yaml">("form");
@@ -169,12 +170,18 @@ export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvi
       ...(model.trim() ? { model: model.trim() } : {}),
       ...(minimumMemoryMiB ? { min_memory_mib: minimumMemoryMiB } : {}),
       ...(Object.keys(requiredLabels).length ? { required_labels: requiredLabels } : {}),
+      ...(retryOnNodeFailure ? { retry_on_node_failure: true } : {}),
     });
   }
 
   return (
     <form className="space-y-3" onSubmit={submit} noValidate>
       {readOnly && <p role="status" className="rounded-lg border border-line bg-canvas px-3 py-2 text-xs text-muted">此集群由服务端配置为只读，任务写入已停用。</p>}
+      {workloadMode === "simulation" && mode === "form" && <label className="flex items-start gap-2 rounded-lg border border-line bg-canvas/60 px-3 py-2.5 text-sm">
+        <input aria-label="节点故障后重试一次" className="mt-0.5 accent-forest" type="checkbox" checked={retryOnNodeFailure}
+          onChange={(event) => setRetryOnNodeFailure(event.target.checked)} disabled={disabled} />
+        <span><span className="block font-medium">节点故障后自动重试</span><span className="mt-0.5 block text-xs text-muted">最多重试环境变量配置的次数；真实 Kubernetes 工作负载由 Kubernetes 自身恢复。</span></span>
+      </label>}
       {workloadMode === "simulation" && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#b8c7ff] bg-[#f4f6ff] p-3.5">
           <div className="min-w-0">

@@ -1,4 +1,4 @@
-use platform_application::{StoreError, simulation::SimulationStore};
+use platform_application::{StoreError, identity::Identity, simulation::SimulationStore};
 use platform_domain::cluster::{AcceleratorSpec, NodeSpec};
 
 mod common;
@@ -52,6 +52,97 @@ async fn submit_reports_running_or_queued() {
             assert_eq!(task["status"], status);
             assert_eq!(task["current_node"], node);
         }
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn simulated_retry_policy_is_returned_and_node_outage_requires_admin() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (tasks_url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+        let submitted = client
+            .post(&tasks_url)
+            .json(&json!({
+                "name": "retryable",
+                "gpu_count": 1,
+                "retry_on_node_failure": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(submitted.status(), StatusCode::CREATED);
+        let task = submitted.json::<Value>().await.unwrap()["task"].clone();
+        assert_eq!(task["retry_on_node_failure"], true);
+        assert_eq!(task["attempt_count"], 1);
+        assert!(task.get("failure_reason").is_none());
+
+        let availability = client
+            .put(tasks_url.replace("/tasks", "/nodes/node-a/availability"))
+            .json(&json!({ "available": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(availability.status(), StatusCode::FORBIDDEN);
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn admin_node_outage_is_visible_and_fails_its_running_task() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let app = common::simulation_router(pool).layer(axum::Extension(Identity {
+            subject: "test-admin".into(),
+            username: "admin".into(),
+            admin: true,
+        }));
+        let listener =
+            TcpListener::bind(std::env::var("TEST_BIND_ADDR").expect("set TEST_BIND_ADDR"))
+                .await
+                .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let task = client
+            .post(format!("{base}/api/v1/tasks"))
+            .json(&json!({ "name": "dies with node", "gpu_count": 3 }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["task"]
+            .clone();
+        assert_eq!(task["current_node"], "node-a");
+        let down = client
+            .put(format!("{base}/api/v1/nodes/node-a/availability"))
+            .json(&json!({ "available": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(down.status(), StatusCode::NO_CONTENT);
+        let overview = client
+            .get(format!("{base}/api/v1/overview"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(overview["nodes"][0]["name"], "node-a");
+        assert_eq!(overview["nodes"][0]["available"], false);
+        assert_eq!(overview["tasks"][0]["status"], "FAILED");
+        assert_eq!(overview["tasks"][0]["failure_reason"], "NODE_UNAVAILABLE");
         server.abort();
     })
     .await;

@@ -136,21 +136,21 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 **Goal:** define and verify failure behavior for simulated GPU nodes and real Kubernetes nodes.
 
-**Files:** accelerator/node state migration and domain model; `crates/postgres/src/mutations.rs`; `crates/application/src/simulation.rs`; `crates/http/src/inventory.rs`; `web/src/components/NodeEditor.tsx`; controller reconcile/status modules; `tests/chaos/kind.yaml`; `tests/chaos/acceptance.py`; `tests/chaos/README.md`; failure tests.
+**Files:** `migrations/0014_node_failure_recovery.sql`; simulated-node availability and task domain model; PostgreSQL transactions; HTTP inventory/task DTOs; Web node editor and task table; CLI submission/status; kind worker acceptance; Chaos Mesh harness compatibility and evidence.
 
-**Contract:** simulated node failure is an explicit admin operation. In one DB transaction, mark the node unavailable, stop new placement, and apply the configured retry budget to affected running tasks. A retry requeues the same logical task with an incremented attempt, new queue sequence, and fresh placement; exhausted attempts become `FAILED` with `NODE_UNAVAILABLE`; release each slot exactly once and immediately reconcile the queue. Real Kubernetes tasks remain governed by Job/Deployment controllers; report degraded/unknown until Pod deletion, replacement, or terminal status is observed. Never assign a second workload to a GPU based only on an unconfirmed node failure.
+**Contract:** simulated node failure is an explicit admin operation. In one DB transaction, mark the node unavailable, stop new placement, and apply the configured retry budget to affected running tasks. A retry requeues the same logical task with a new queue sequence; increment the attempt count only when the next placement starts. Exhausted attempts become `FAILED` with `NODE_UNAVAILABLE`; release each slot exactly once and immediately reconcile the queue. Real Kubernetes tasks remain governed by Job/Deployment controllers; report observed or unknown state until Pod deletion, replacement, or terminal status is confirmed. Never assign a second workload to a GPU based only on an unconfirmed node failure.
 
-- [ ] Add failing tests for node down/up with running and queued work, same-node retry prevention, retry budget exhaustion, duplicate failure events, and concurrent completion/failure races.
-- [ ] Add a cluster-scoped environment setting for simulation retry count and a per-task retryable failure policy; expose failure reason and attempt count in API/Web/CLI details.
-- [ ] Add kind worker failure acceptance: stop one worker container, verify Node NotReady and workload recovery on the other eligible worker where capacity permits, then restore/replace the worker; compare Kubernetes objects and platform DB after each transition.
-- [ ] Run the existing PodChaos and PostgreSQL partition suite unchanged, then the new node-failure scenario; preserve complete logs, node conditions, task IDs, and SQL snapshots.
+- [x] Add failing transaction tests for node down/up with running and queued work, same-node retry prevention, retry budget exhaustion, duplicate failure events, and concurrent completion/failure races.
+- [x] Add `SIM_NODE_FAILURE_RETRY_COUNT` (0–10, default 1) and the per-task retry flag; expose non-default retry policy, attempt count, and failure reason through API/Web/CLI while keeping default task payloads compatible.
+- [x] Add kind worker failure acceptance: stop one worker container, verify Node NotReady and workload recovery on the other eligible worker where capacity permits, restore the worker, and compare Job/Pod UIDs and active GPU Pod count. PostgreSQL simulation state is checked in transaction/API integration tests.
+- [x] Run the PodChaos and PostgreSQL partition scenarios plus the node-failure scenario; record task IDs, SQL slots, pod UIDs, node conditions, and outcomes in `tests/chaos/node-failure-results.md`.
 - [ ] Commit M15 and await approval.
 
 ### Task 6: M16 — Queue reason and wait-time estimate
 
 **Goal:** provide every queued task with a reason and a useful, qualified wait estimate.
 
-**Files:** `migrations/0014_task_timing_estimates.sql`; `crates/domain/src/task.rs`; `crates/scheduler/src/queue.rs`; new estimator module; `crates/postgres/src/overview.rs`; `crates/http/src/overview.rs`; `crates/http/src/tasks.rs`; `web/src/components/TaskTable.tsx`; `web/src/components/OperationFeedback.tsx`; `crates/cli/src/lib.rs`; estimator tests.
+**Files:** `migrations/0015_task_timing_estimates.sql`; `crates/domain/src/task.rs`; `crates/scheduler/src/queue.rs`; new estimator module; `crates/postgres/src/overview.rs`; `crates/http/src/overview.rs`; `crates/http/src/tasks.rs`; `web/src/components/TaskTable.tsx`; `web/src/components/OperationFeedback.tsx`; `crates/cli/src/lib.rs`; estimator tests.
 
 **Contract:** persist queue-entered, run-started, and terminal timestamps plus optional user-supplied runtime estimate. Emit one reason code: `NO_SINGLE_NODE_FIT`, `RESOURCE_OR_MODEL_UNAVAILABLE`, `NODE_CONSTRAINT_MISMATCH`, `QUEUE_POLICY_BLOCKED`, or `TRANSIENT_CONTENTION`. Estimate start time by replaying the active queue policy against current node/resource occupancy and predicted releases. Running-task duration predictions use the median of the configured recent history bucket (resource/model/GPU count); before `QUEUE_ETA_MIN_HISTORY` samples, use environment-backed `QUEUE_ETA_FALLBACK_RUNTIME_MS` and mark confidence `LOW`. Include point estimate and confidence, not a guaranteed deadline.
 

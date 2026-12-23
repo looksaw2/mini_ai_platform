@@ -23,6 +23,11 @@ pub(super) struct Capacity {
 }
 
 #[derive(Deserialize)]
+pub(super) struct AvailabilityInput {
+    available: bool,
+}
+
+#[derive(Deserialize)]
 struct LocationInput {
     label: String,
     region: Option<String>,
@@ -308,6 +313,20 @@ pub(super) async fn put(
             }],
             location,
         })
+        .await
+        .map_err(map_node_change_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn set_availability(
+    State(store): State<Arc<dyn SimulationStore>>,
+    identity: Option<Extension<Identity>>,
+    Path(name): Path<String>,
+    Json(input): Json<AvailabilityInput>,
+) -> Result<StatusCode, ApiError> {
+    admin(identity)?;
+    store
+        .set_node_available(&node_id(&name)?, input.available)
         .await
         .map_err(map_node_change_error)?;
     Ok(StatusCode::NO_CONTENT)

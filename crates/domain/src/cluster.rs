@@ -151,6 +151,7 @@ mod tests {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeCapacity {
     pub id: NodeId,
+    pub available: bool,
     pub total: u16,
     pub allocated: u16,
     pub free: u16,
@@ -167,6 +168,7 @@ pub fn node_capacities(
         .iter()
         .map(|node| NodeCapacity {
             id: node.id.clone(),
+            available: true,
             total: node.accelerators.iter().map(|pool| pool.count).sum(),
             allocated: 0,
             free: node.accelerators.iter().map(|pool| pool.count).sum(),
@@ -238,6 +240,9 @@ mod capacity_tests {
             queue_seq: 1,
             status,
             assigned_node_id: node,
+            retry_on_node_failure: false,
+            attempt_count: 0,
+            failure_reason: None,
         }
     }
 
@@ -254,6 +259,7 @@ mod capacity_tests {
             node_capacities(&fixed_nodes(), &tasks),
             Ok(vec![
                 NodeCapacity {
+                    available: true,
                     id: NodeId::A,
                     total: 4,
                     allocated: 1,
@@ -270,6 +276,7 @@ mod capacity_tests {
                     location: None,
                 },
                 NodeCapacity {
+                    available: true,
                     id: NodeId::B,
                     total: 2,
                     allocated: 0,
@@ -295,6 +302,7 @@ mod capacity_tests {
             node_capacities(&fixed_nodes(), &[]),
             Ok(vec![
                 NodeCapacity {
+                    available: true,
                     id: NodeId::A,
                     total: 4,
                     allocated: 0,
@@ -311,6 +319,7 @@ mod capacity_tests {
                     location: None,
                 },
                 NodeCapacity {
+                    available: true,
                     id: NodeId::B,
                     total: 2,
                     allocated: 0,
@@ -389,6 +398,7 @@ mod fit_tests {
     fn fragmented_nodes() -> [NodeCapacity; 2] {
         [
             NodeCapacity {
+                available: true,
                 id: NodeId::A,
                 total: 4,
                 allocated: 2,
@@ -405,6 +415,7 @@ mod fit_tests {
                 location: None,
             },
             NodeCapacity {
+                available: true,
                 id: NodeId::B,
                 total: 2,
                 allocated: 0,

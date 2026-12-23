@@ -63,8 +63,8 @@ async fn overview_projects_history_and_idle_nodes() {
         assert_eq!(
             body["nodes"],
             json!([
-                {"name":"node-a","total":4,"allocated":3,"free":1,"labels":{},"accelerators":[{"resource_name":"nvidia.com/gpu","model":"unspecified","memory_mib":null,"total":4,"allocated":3,"free":1}]},
-                {"name":"node-b","total":2,"allocated":0,"free":2,"labels":{},"accelerators":[{"resource_name":"nvidia.com/gpu","model":"unspecified","memory_mib":null,"total":2,"allocated":0,"free":2}]}
+                {"name":"node-a","total":4,"allocated":3,"free":1,"available":true,"labels":{},"accelerators":[{"resource_name":"nvidia.com/gpu","model":"unspecified","memory_mib":null,"total":4,"allocated":3,"free":1}]},
+                {"name":"node-b","total":2,"allocated":0,"free":2,"available":true,"labels":{},"accelerators":[{"resource_name":"nvidia.com/gpu","model":"unspecified","memory_mib":null,"total":2,"allocated":0,"free":2}]}
             ])
         );
         server.abort();

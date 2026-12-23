@@ -3,8 +3,246 @@ use platform_application::simulation::SimulationStore;
 mod common;
 
 use common::with_database;
-use platform_postgres as store;
+use platform_domain::{
+    cluster::{AcceleratorSpec, NodeId, NodeSpec},
+    task::{EndDecision, FinishAction, TaskId, TaskStatus, validate_submit},
+};
+use platform_postgres::{self as store, PgStore, SchedulerConcurrencyStrategy, SchedulerSettings};
 use uuid::Uuid;
+
+#[tokio::test]
+async fn node_failure_retries_once_on_another_node_then_fails_without_leaking_gpus() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .expect("open migrated store");
+        let platform = PgStore::with_settings(
+            pool.clone(),
+            SchedulerSettings {
+                concurrency: SchedulerConcurrencyStrategy::Node,
+                policy: platform_scheduler::SchedulingPolicy::default(),
+                task_duration_ms: None,
+                node_failure_retry_count: 1,
+            },
+        );
+        platform
+            .change_node_inventory(NodeSpec {
+                id: "node-c".parse().unwrap(),
+                labels: Default::default(),
+                accelerators: vec![AcceleratorSpec {
+                    resource_name: "nvidia.com/gpu".into(),
+                    model: "unspecified".into(),
+                    count: 4,
+                    memory_mib: None,
+                }],
+                location: None,
+            })
+            .await
+            .unwrap();
+        let mut request = validate_submit("retry", 4, 4).unwrap();
+        request.retry_on_node_failure = true;
+        let first = platform.submit(request).await.unwrap();
+        assert_eq!(first.status, TaskStatus::Running);
+        assert_eq!(first.assigned_node_id.as_ref().unwrap().as_str(), "node-a");
+        assert_eq!(first.attempt_count, 1);
+
+        platform
+            .set_node_available(&"node-a".parse::<NodeId>().unwrap(), false)
+            .await
+            .unwrap();
+        let retried = platform
+            .snapshot()
+            .await
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|task| task.id == first.id)
+            .unwrap();
+        assert_eq!(retried.status, TaskStatus::Running);
+        assert_eq!(
+            retried.assigned_node_id.as_ref().unwrap().as_str(),
+            "node-c"
+        );
+        assert_eq!(retried.attempt_count, 2);
+        assert_eq!(
+            retried.failure_reason,
+            Some(platform_domain::task::FailureReason::NodeUnavailable)
+        );
+
+        platform
+            .set_node_available(&"node-c".parse::<NodeId>().unwrap(), false)
+            .await
+            .unwrap();
+        platform
+            .set_node_available(&"node-c".parse::<NodeId>().unwrap(), false)
+            .await
+            .unwrap();
+        let snapshot = platform.snapshot().await.unwrap();
+        let failed = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id == first.id)
+            .unwrap();
+        assert_eq!(failed.status, TaskStatus::Failed);
+        assert_eq!(failed.attempt_count, 2);
+        assert_eq!(
+            failed.failure_reason,
+            Some(platform_domain::task::FailureReason::NodeUnavailable)
+        );
+        let owners: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM simulated_gpus WHERE task_id = $1")
+                .bind(first.id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(owners, 0);
+        assert!(
+            snapshot
+                .nodes
+                .iter()
+                .any(|node| node.id.as_str() == "node-a" && !node.available)
+        );
+        let waiting_during_outage = platform
+            .submit(validate_submit("wait for recovered node", 4, 4).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(waiting_during_outage.status, TaskStatus::Queued);
+        platform
+            .set_node_available(&"node-a".parse::<NodeId>().unwrap(), true)
+            .await
+            .unwrap();
+        let recovered = platform.snapshot().await.unwrap();
+        assert!(
+            recovered
+                .nodes
+                .iter()
+                .any(|node| node.id.as_str() == "node-a" && node.available)
+        );
+        let queued = recovered
+            .tasks
+            .iter()
+            .find(|task| task.id == waiting_during_outage.id)
+            .unwrap();
+        assert_eq!(queued.status, TaskStatus::Running);
+        assert_eq!(queued.current_node().unwrap().as_str(), "node-a");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_node_releases_once_and_runs_the_old_queued_task() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .expect("open migrated store");
+        let platform = PgStore::new(pool.clone());
+        let failed = platform
+            .submit(validate_submit("node-a task", 4, 4).unwrap())
+            .await
+            .unwrap();
+        let other = platform
+            .submit(validate_submit("node-b task", 2, 4).unwrap())
+            .await
+            .unwrap();
+        let queued = platform
+            .submit(validate_submit("waiting", 1, 4).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+
+        platform
+            .set_node_available(&"node-a".parse::<NodeId>().unwrap(), false)
+            .await
+            .unwrap();
+        let snapshot = platform.snapshot().await.unwrap();
+        let failed_task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id == failed.id)
+            .unwrap();
+        assert_eq!(failed_task.status, TaskStatus::Failed);
+        assert_eq!(
+            failed_task.failure_reason,
+            Some(platform_domain::task::FailureReason::NodeUnavailable)
+        );
+        let queued_task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id == queued.id)
+            .unwrap();
+        assert_eq!(queued_task.status, TaskStatus::Running);
+        assert_eq!(queued_task.current_node().unwrap().as_str(), "node-a");
+        assert_eq!(
+            snapshot
+                .nodes
+                .iter()
+                .map(|node| node.allocated)
+                .sum::<u16>(),
+            3
+        );
+        assert_eq!(
+            platform
+                .end(failed.id, FinishAction::Complete)
+                .await
+                .unwrap()
+                .decision,
+            platform_domain::task::EndDecision::Conflict
+        );
+        assert_eq!(
+            platform
+                .end(other.id, FinishAction::Complete)
+                .await
+                .unwrap()
+                .decision,
+            platform_domain::task::EndDecision::Apply(TaskStatus::Completed)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_node_failure_and_completion_have_one_terminal_winner() {
+    with_database(|url, schema| async move {
+        let pool = store::connect(url.parse().expect("test DSN"), &schema)
+            .await
+            .expect("open migrated store");
+        let platform = PgStore::with_strategy(pool.clone(), SchedulerConcurrencyStrategy::Node);
+        let task = platform
+            .submit(validate_submit("race", 1, 4).unwrap())
+            .await
+            .unwrap();
+        let node = task.assigned_node_id.clone().unwrap();
+        let (completed, failed) = tokio::join!(
+            platform.end(task.id, FinishAction::Complete),
+            platform.set_node_available(&node, false),
+        );
+        assert!(failed.is_ok());
+        let final_task = platform
+            .snapshot()
+            .await
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|candidate| candidate.id == task.id)
+            .unwrap();
+        assert!(matches!(
+            final_task.status,
+            TaskStatus::Completed | TaskStatus::Failed
+        ));
+        assert!(matches!(
+            completed.unwrap().decision,
+            EndDecision::Apply(TaskStatus::Completed) | EndDecision::Conflict
+        ));
+        let allocated: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM simulated_gpus WHERE task_id = $1")
+                .bind(task.id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(allocated, 0);
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn database_exposes_the_configured_fixture_inventory() {
@@ -89,11 +327,6 @@ async fn stored_history_survives_reopening_schema() {
     .await;
 }
 
-use platform_domain::{
-    cluster::NodeId,
-    task::{EndDecision, FinishAction, TaskId, TaskStatus, validate_submit},
-};
-use platform_postgres::PgStore;
 use sqlx::PgPool;
 
 async fn row(pool: &PgPool, id: TaskId) -> (String, Option<String>) {

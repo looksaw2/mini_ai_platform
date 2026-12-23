@@ -13,8 +13,8 @@ use platform_application::{
     simulation::{SimulationStore, SubmitResult},
 };
 use platform_domain::task::{
-    AcceleratorRequest, EndDecision, FinishAction, InputError, MAX_GPU_COUNT, Task, TaskId,
-    TaskStatus, ValidatedSubmit, validate_submit_with_accelerator,
+    AcceleratorRequest, EndDecision, FailureReason, FinishAction, InputError, MAX_GPU_COUNT, Task,
+    TaskId, TaskStatus, ValidatedSubmit, validate_submit_with_accelerator,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,6 +26,7 @@ enum ApiTaskStatus {
     Running,
     Completed,
     Canceled,
+    Failed,
 }
 
 #[derive(Serialize)]
@@ -40,6 +41,12 @@ pub(super) struct TaskView {
     model: Option<String>,
     min_memory_mib: Option<u32>,
     required_labels: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_on_node_failure: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_count: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<&'static str>,
 }
@@ -57,12 +64,21 @@ impl From<Task> for TaskView {
                 TaskStatus::Running => ApiTaskStatus::Running,
                 TaskStatus::Completed => ApiTaskStatus::Completed,
                 TaskStatus::Canceled => ApiTaskStatus::Canceled,
+                TaskStatus::Failed => ApiTaskStatus::Failed,
             },
             current_node,
             resource_name: task.accelerator.resource_name,
             model: task.accelerator.model,
             min_memory_mib: task.accelerator.min_memory_mib,
             required_labels: task.accelerator.required_labels,
+            retry_on_node_failure: task.retry_on_node_failure.then_some(true),
+            attempt_count: (task.retry_on_node_failure
+                || task.attempt_count > 1
+                || task.status == TaskStatus::Failed)
+                .then_some(task.attempt_count),
+            failure_reason: task.failure_reason.map(|reason| match reason {
+                FailureReason::NodeUnavailable => "NODE_UNAVAILABLE",
+            }),
             kind: None,
         }
     }
@@ -129,6 +145,10 @@ fn submission_key(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
 
 fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSubmit, StoreError> {
     let object = value.as_object().ok_or(StoreError::InvalidSubmissionJson)?;
+    let retry_on_node_failure = match object.get("retry_on_node_failure") {
+        None => false,
+        Some(value) => value.as_bool().ok_or(StoreError::InvalidSubmissionJson)?,
+    };
     let priority = match object.get("priority") {
         None => 0,
         Some(value) => value.as_i64().unwrap_or(i64::MAX),
@@ -166,14 +186,11 @@ fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSu
         if accelerator.resource_name.is_none() {
             accelerator.resource_name = manifest_accelerator.resource_name;
         }
-        return validate_submit_with_accelerator(
-            &name,
-            count,
-            MAX_GPU_COUNT,
-            priority,
-            accelerator,
-        )
-        .map_err(StoreError::InvalidSubmission);
+        let mut request =
+            validate_submit_with_accelerator(&name, count, MAX_GPU_COUNT, priority, accelerator)
+                .map_err(StoreError::InvalidSubmission)?;
+        request.retry_on_node_failure = retry_on_node_failure;
+        return Ok(request);
     }
     // Missing or wrongly typed fields use the domain's invalid empty/zero inputs.
     // This keeps the name-before-count validation order for malformed field pairs.
@@ -185,8 +202,11 @@ fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSu
         .get("gpu_count")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    validate_submit_with_accelerator(name, count, MAX_GPU_COUNT, priority, accelerator)
-        .map_err(StoreError::InvalidSubmission)
+    let mut request =
+        validate_submit_with_accelerator(name, count, MAX_GPU_COUNT, priority, accelerator)
+            .map_err(StoreError::InvalidSubmission)?;
+    request.retry_on_node_failure = retry_on_node_failure;
+    Ok(request)
 }
 
 fn parse_accelerator_request(

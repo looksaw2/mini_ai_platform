@@ -40,6 +40,7 @@ pub trait SimulationStore: Send + Sync {
         capacity: Option<u16>,
         location: Option<NodeLocation>,
     ) -> Result<(), StoreError>;
+    async fn set_node_available(&self, id: &NodeId, available: bool) -> Result<(), StoreError>;
 
     async fn change_node_inventory(&self, node: NodeSpec) -> Result<(), StoreError> {
         let capacity = node

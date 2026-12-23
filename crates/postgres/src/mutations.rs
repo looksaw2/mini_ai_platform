@@ -7,8 +7,8 @@ use platform_application::{
 use platform_domain::{
     cluster::{AcceleratorCapacity, AcceleratorSpec, NodeCapacity, NodeId, NodeLocation, NodeSpec},
     task::{
-        AcceleratorRequest, EndDecision, FinishAction, InputError, Task, TaskId, TaskStatus,
-        ValidatedSubmit, decide_end,
+        AcceleratorRequest, EndDecision, FailureReason, FinishAction, InputError, Task, TaskId,
+        TaskStatus, ValidatedSubmit, decide_end,
     },
 };
 use platform_scheduler::{
@@ -27,6 +27,7 @@ pub struct SchedulerSettings {
     pub concurrency: Concurrency,
     pub policy: SchedulingPolicy,
     pub task_duration_ms: Option<u32>,
+    pub node_failure_retry_count: u8,
 }
 
 #[derive(Clone)]
@@ -47,6 +48,7 @@ impl PgStore {
                 concurrency: strategy,
                 policy: SchedulingPolicy::default(),
                 task_duration_ms: None,
+                node_failure_retry_count: 1,
             },
         )
     }
@@ -347,7 +349,7 @@ impl SimulationStore for PgStore {
                 if allocated > 0 {
                     return Err(StoreError::NodeInUse);
                 }
-                if sqlx::query("UPDATE nodes SET active = FALSE WHERE id = $1")
+                if sqlx::query("UPDATE nodes SET active = FALSE, removed = TRUE WHERE id = $1")
                     .bind(id.as_str())
                     .execute(&mut *transaction)
                     .await
@@ -400,6 +402,7 @@ impl SimulationStore for PgStore {
                                     latitude_microdegrees, longitude_microdegrees)
                  VALUES ($1, $2, $3, TRUE, $4, $5, $6, $7, $8)
                  ON CONFLICT (id) DO UPDATE SET capacity = EXCLUDED.capacity, labels = EXCLUDED.labels, active = TRUE,
+                     removed = FALSE,
                      location_label = EXCLUDED.location_label, location_region = EXCLUDED.location_region,
                      location_zone = EXCLUDED.location_zone, latitude_microdegrees = EXCLUDED.latitude_microdegrees,
                      longitude_microdegrees = EXCLUDED.longitude_microdegrees",
@@ -452,6 +455,84 @@ impl SimulationStore for PgStore {
             ensure_queued_tasks_placeable(&mut transaction).await?;
             schedule_pending(&mut transaction, self.settings).await
         }.await;
+        finish_transaction(transaction, result).await
+    }
+
+    async fn set_node_available(&self, id: &NodeId, available: bool) -> Result<(), StoreError> {
+        let mut transaction = self.begin_write().await?;
+        let result = async {
+            let state: Option<(bool, bool)> =
+                sqlx::query_as("SELECT active, removed FROM nodes WHERE id = $1 FOR UPDATE")
+                    .bind(id.as_str())
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(database_error)?;
+            let Some((active, removed)) = state else {
+                return Err(StoreError::NodeNotFound);
+            };
+            if removed {
+                return Err(StoreError::NodeNotFound);
+            }
+            if active == available {
+                if available {
+                    schedule_pending(&mut transaction, self.settings).await?;
+                }
+                return Ok(());
+            }
+            sqlx::query("UPDATE nodes SET active = $2 WHERE id = $1")
+                .bind(id.as_str())
+                .bind(available)
+                .execute(&mut *transaction)
+                .await
+                .map_err(database_error)?;
+            if available {
+                return schedule_pending(&mut transaction, self.settings).await;
+            }
+
+            let affected: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM tasks WHERE status = 'RUNNING' AND assigned_node_id = $1
+                 ORDER BY queue_seq FOR UPDATE",
+            )
+            .bind(id.as_str())
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(database_error)?;
+            for raw_id in affected {
+                let task = lock_task(&mut transaction, raw_id.into()).await?;
+                sqlx::query("UPDATE simulated_gpus SET task_id = NULL WHERE task_id = $1")
+                    .bind(raw_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(database_error)?;
+                let retry = task.retry_on_node_failure
+                    && task.attempt_count <= u16::from(self.settings.node_failure_retry_count);
+                if retry {
+                    sqlx::query(
+                        "UPDATE tasks SET status = 'QUEUED', assigned_node_id = NULL,
+                            queue_seq = nextval(pg_get_serial_sequence('tasks', 'queue_seq')),
+                            queued_at = statement_timestamp(), auto_complete_at = NULL,
+                            last_failure_reason = 'NODE_UNAVAILABLE'
+                         WHERE id = $1 AND status = 'RUNNING'",
+                    )
+                    .bind(raw_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(database_error)?;
+                } else {
+                    sqlx::query(
+                        "UPDATE tasks SET status = 'FAILED', auto_complete_at = NULL,
+                            last_failure_reason = 'NODE_UNAVAILABLE'
+                         WHERE id = $1 AND status = 'RUNNING'",
+                    )
+                    .bind(raw_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(database_error)?;
+                }
+            }
+            schedule_pending(&mut transaction, self.settings).await
+        }
+        .await;
         finish_transaction(transaction, result).await
     }
 
@@ -661,7 +742,7 @@ async fn insert_task(
     let id = TaskId::new();
     let required_labels = serde_json::to_value(&request.accelerator.required_labels)
         .map_err(|_| StoreError::Invariant)?;
-    sqlx::query("INSERT INTO tasks (id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'QUEUED')")
+    sqlx::query("INSERT INTO tasks (id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, retry_on_node_failure, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'QUEUED')")
         .bind(id.as_uuid())
         .bind(request.name)
         .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
@@ -670,6 +751,7 @@ async fn insert_task(
         .bind(request.accelerator.model)
         .bind(request.accelerator.min_memory_mib.map(i32::try_from).transpose().map_err(|_| StoreError::Invariant)?)
         .bind(Json(required_labels))
+        .bind(request.retry_on_node_failure)
         .execute(&mut *connection)
         .await
         .map_err(database_error)?;
@@ -689,7 +771,7 @@ async fn max_eligible_capacity(
              SELECT count(*)::SMALLINT AS pool_size
              FROM simulated_gpus g
              JOIN nodes n ON n.id = g.node_id
-             WHERE n.active
+             WHERE NOT n.removed
                AND ($1::TEXT IS NULL OR g.resource_name = $1)
                AND ($2::TEXT IS NULL OR g.model = $2)
                AND ($3::INTEGER IS NULL OR g.memory_mib >= $3)
@@ -735,6 +817,7 @@ pub(super) fn status_name(status: TaskStatus) -> &'static str {
         TaskStatus::Running => "RUNNING",
         TaskStatus::Completed => "COMPLETED",
         TaskStatus::Canceled => "CANCELED",
+        TaskStatus::Failed => "FAILED",
     }
 }
 
@@ -751,6 +834,9 @@ pub(super) struct TaskRow {
     queue_seq: i64,
     status: String,
     assigned_node_id: Option<String>,
+    retry_on_node_failure: bool,
+    attempt_count: i32,
+    last_failure_reason: Option<String>,
 }
 
 impl TryFrom<TaskRow> for Task {
@@ -762,6 +848,7 @@ impl TryFrom<TaskRow> for Task {
             "RUNNING" => TaskStatus::Running,
             "COMPLETED" => TaskStatus::Completed,
             "CANCELED" => TaskStatus::Canceled,
+            "FAILED" => TaskStatus::Failed,
             _ => return Err(StoreError::Invariant),
         };
         let task = Task {
@@ -791,6 +878,16 @@ impl TryFrom<TaskRow> for Task {
                 .map(str::parse)
                 .transpose()
                 .map_err(|_| StoreError::Invariant)?,
+            retry_on_node_failure: row.retry_on_node_failure,
+            attempt_count: row
+                .attempt_count
+                .try_into()
+                .map_err(|_| StoreError::Invariant)?,
+            failure_reason: match row.last_failure_reason.as_deref() {
+                None => None,
+                Some("NODE_UNAVAILABLE") => Some(FailureReason::NodeUnavailable),
+                _ => return Err(StoreError::Invariant),
+            },
         };
         task.validate_assignment()
             .map_err(|_| StoreError::Invariant)?;
@@ -800,7 +897,7 @@ impl TryFrom<TaskRow> for Task {
 
 async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
     sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1",
+        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id, retry_on_node_failure, attempt_count, last_failure_reason FROM tasks WHERE id = $1",
     )
     .bind(id.as_uuid())
     .fetch_optional(connection)
@@ -812,7 +909,7 @@ async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, St
 
 async fn lock_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
     sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1 FOR UPDATE",
+        "SELECT id, name, gpu_count, priority, resource_name, accelerator_model, min_memory_mib, required_labels, queue_seq, status, assigned_node_id, retry_on_node_failure, attempt_count, last_failure_reason FROM tasks WHERE id = $1 FOR UPDATE",
     )
     .bind(id.as_uuid())
     .fetch_optional(&mut *connection)
@@ -999,6 +1096,7 @@ async fn available_capacities(
     #[derive(FromRow)]
     struct Row {
         id: String,
+        active: bool,
         capacity: i16,
         labels: Json<BTreeMap<String, String>>,
         resource_name: String,
@@ -1013,15 +1111,15 @@ async fn available_capacities(
         longitude_microdegrees: Option<i32>,
     }
     let rows = sqlx::query_as::<_, Row>(
-        "SELECT n.id, n.capacity, n.labels, g.resource_name, g.model, g.memory_mib,
+        "SELECT n.id, n.active, n.capacity, n.labels, g.resource_name, g.model, g.memory_mib,
                 count(*)::BIGINT AS total,
                 count(*) FILTER (WHERE g.task_id IS NULL)::BIGINT AS free,
                 n.location_label, n.location_region, n.location_zone,
                 n.latitude_microdegrees, n.longitude_microdegrees
          FROM nodes n
          JOIN simulated_gpus g ON g.node_id = n.id
-         WHERE n.active
          GROUP BY n.id, n.capacity, n.labels, g.resource_name, g.model, g.memory_mib,
+                  n.active,
                   n.location_label, n.location_region, n.location_zone,
                   n.latitude_microdegrees, n.longitude_microdegrees
          ORDER BY n.id, g.resource_name, g.model, g.memory_mib",
@@ -1057,6 +1155,7 @@ async fn available_capacities(
             });
             nodes.push(NodeCapacity {
                 id,
+                available: row.active,
                 total: 0,
                 allocated: 0,
                 free: 0,
@@ -1145,7 +1244,7 @@ async fn place_task(
     }
 
     let result = sqlx::query(
-        "UPDATE tasks SET status = 'RUNNING', assigned_node_id = $1,
+        "UPDATE tasks SET status = 'RUNNING', assigned_node_id = $1, attempt_count = attempt_count + 1,
              auto_complete_at = statement_timestamp() + $3::bigint * interval '1 millisecond'
          WHERE id = $2 AND status = 'QUEUED'",
     )

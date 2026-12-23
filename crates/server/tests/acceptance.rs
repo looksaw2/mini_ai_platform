@@ -464,6 +464,7 @@ async fn ties_and_device_order_are_injected_for_keyed_submissions() {
                 concurrency:SchedulerConcurrencyStrategy::parse(lock).unwrap(),
                 policy:SchedulingPolicy{gpu_order:GpuOrder::HighestFirst,..Default::default()},
                 task_duration_ms:None,
+                node_failure_retry_count: 1,
             });
             store.change_node(&"node-a".parse().unwrap(), Some(3), None).await.unwrap();
             let resized:Vec<i16> = sqlx::query_scalar("SELECT gpu_index FROM simulated_gpus WHERE node_id='node-a' AND task_id IS NOT NULL ORDER BY 1")

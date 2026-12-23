@@ -1,7 +1,7 @@
 import * as Collapsible from "@radix-ui/react-collapsible";
 import { ChevronDown, FileUp, SlidersHorizontal } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
-import { changeNode, changeNodeYaml } from "../api";
+import { changeNode, changeNodeYaml, setSimulatedNodeAvailability } from "../api";
 import type { NodeView } from "../api-types";
 import { Button, Select, fieldClass } from "./ui/Controls";
 import { Notice } from "./ui/Notice";
@@ -138,6 +138,23 @@ export function NodeEditor({ cluster, nodes, onChanged }: { cluster: string; nod
     }
   }
 
+  async function toggleAvailability() {
+    const node = nodes.find((candidate) => candidate.name === selected);
+    if (!node || busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await setSimulatedNodeAvailability(cluster, selected, node.available === false);
+      await onChanged();
+      setNotice(node.available === false ? "节点已恢复上线。" : "节点已下线，运行任务已按重试策略处理。");
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "节点状态更新失败。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Collapsible.Root className="overflow-hidden rounded-xl border border-line">
       <Collapsible.Trigger className="group flex min-h-11 w-full items-center justify-between gap-3 px-3 text-sm font-medium hover:bg-canvas focus-visible:outline-inset">
@@ -188,6 +205,9 @@ export function NodeEditor({ cluster, nodes, onChanged }: { cluster: string; nod
           <p className="text-xs leading-5 text-muted">可设置多个 GPU 资源池、型号、显存、节点标签和地球坐标。仅适用于模拟集群；真实集群容量从 Kubernetes 读取。</p>
           <div className="flex flex-wrap gap-2">
             <Button type="submit" compact disabled={busy}>{selected ? "保存 YAML" : "新增节点"}</Button>
+            {selected && <Button variant="outline" compact type="button" onClick={() => void toggleAvailability()} disabled={busy}>
+              {nodes.find((node) => node.name === selected)?.available === false ? "恢复节点" : "模拟节点故障"}
+            </Button>}
             {selected && <Button variant="danger" compact type="button" onClick={() => void remove()} disabled={busy}>移除节点</Button>}
           </div>
           {error && <Notice>{error}</Notice>}

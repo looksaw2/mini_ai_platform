@@ -13,6 +13,7 @@ struct NodeView {
     total: u16,
     allocated: u16,
     free: u16,
+    available: bool,
     labels: BTreeMap<String, String>,
     accelerators: Vec<AcceleratorView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,6 +75,7 @@ impl From<NodeCapacity> for NodeView {
             total: node.total,
             allocated: node.allocated,
             free: node.free,
+            available: node.available,
             labels: node.labels,
             accelerators: node
                 .accelerators
