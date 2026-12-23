@@ -1,11 +1,11 @@
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use platform_application::{
     identity::Identity,
-    jobs::{JobError, JobStatus, JobView, Node, WorkloadKind, Workloads},
+    jobs::{JobError, JobStatus, JobTaskDetail, JobView, Node, WorkloadKind, Workloads},
 };
 use platform_domain::cluster::NodeLocation;
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,13 @@ struct Task {
     kind: &'static str,
     status: &'static str,
     current_node: Option<String>,
+    priority: i32,
+    resource_name: Option<String>,
+    model: Option<String>,
+    created_at_ms: i64,
+    attempt_count: u16,
+    job_uid: Option<String>,
+    job_generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     priority_class_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,7 +118,14 @@ impl From<JobView> for Task {
                 WorkloadKind::Deployment => "Deployment",
             },
             status,
-            current_node: None,
+            current_node: job.current_node,
+            priority: job.priority,
+            resource_name: job.resource_name,
+            model: job.model,
+            created_at_ms: job.created_at_ms,
+            attempt_count: job.attempt_count,
+            job_uid: job.job_uid,
+            job_generation: job.job_generation,
             priority_class_name: job.priority_class_name,
             last_reconciliation_error: job.last_error,
             reconciliation_dead: job.reconciliation_dead,
@@ -198,6 +212,146 @@ pub(super) async fn overview(
         tasks: overview.tasks.into_iter().map(Task::from).collect(),
         nodes: overview.nodes.into_iter().map(NodeView::from).collect(),
     }))
+}
+
+#[derive(Serialize)]
+pub(super) struct TaskPage {
+    items: Vec<Task>,
+    next_cursor: Option<String>,
+}
+
+pub(super) async fn list_tasks(
+    State(state): State<ConsoleState>,
+    identity: Option<Extension<Identity>>,
+    Path(id): Path<String>,
+    Query(params): Query<super::tasks::TaskListParams>,
+) -> Result<Json<TaskPage>, ApiError> {
+    let Extension(user) = identity.ok_or_else(login_required)?;
+    if !state.clusters.contains_key(&id) {
+        return Err(JobError::NotFound.into());
+    }
+    let query = super::tasks::parse_task_query(params)?;
+    let page = state.jobs.list_tasks(&id, &user.subject, query).await?;
+    Ok(Json(TaskPage {
+        items: page
+            .items
+            .into_iter()
+            .map(|item| item.task.into())
+            .collect(),
+        next_cursor: page.next_cursor,
+    }))
+}
+
+#[derive(Serialize)]
+pub(super) struct TaskDetailResponse {
+    task: Task,
+    allocation: TaskAllocation,
+    attempts: Vec<TaskAttempt>,
+    transitions: Vec<TaskTransition>,
+    kubernetes: KubernetesIdentity,
+}
+
+#[derive(Serialize)]
+struct TaskAllocation {
+    node_id: Option<String>,
+    resource_name: Option<String>,
+    model: Option<String>,
+    gpu_indices: Vec<u16>,
+}
+#[derive(Serialize)]
+struct TaskAttempt {
+    attempt: u16,
+    node_id: Option<String>,
+    started_at_ms: i64,
+    ended_at_ms: Option<i64>,
+    status: &'static str,
+}
+#[derive(Serialize)]
+struct TaskTransition {
+    from_status: Option<&'static str>,
+    to_status: &'static str,
+    changed_at_ms: i64,
+    node_id: Option<String>,
+    attempt: u16,
+    failure_reason: Option<String>,
+}
+#[derive(Serialize)]
+struct KubernetesIdentity {
+    uid: Option<String>,
+    generation: Option<i64>,
+}
+
+pub(super) async fn task_detail(
+    State(state): State<ConsoleState>,
+    identity: Option<Extension<Identity>>,
+    Path((cluster, raw_id)): Path<(String, String)>,
+) -> Result<Json<TaskDetailResponse>, ApiError> {
+    let Extension(user) = identity.ok_or_else(login_required)?;
+    if !state.clusters.contains_key(&cluster) {
+        return Err(JobError::NotFound.into());
+    }
+    let id = Uuid::parse_str(&raw_id).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidTaskId,
+            "任务 ID 格式无效。",
+        )
+    })?;
+    let detail = state.jobs.task_detail(&cluster, &user.subject, id).await?;
+    Ok(Json(job_detail(detail)))
+}
+
+fn job_detail(detail: JobTaskDetail) -> TaskDetailResponse {
+    let kubernetes = KubernetesIdentity {
+        uid: detail.task.job_uid.clone(),
+        generation: detail.task.job_generation,
+    };
+    TaskDetailResponse {
+        allocation: TaskAllocation {
+            node_id: detail.task.current_node.clone(),
+            resource_name: detail.task.resource_name.clone(),
+            model: detail.task.model.clone(),
+            gpu_indices: Vec::new(),
+        },
+        task: detail.task.into(),
+        attempts: detail
+            .attempts
+            .into_iter()
+            .map(|attempt| TaskAttempt {
+                attempt: attempt.attempt,
+                node_id: attempt.node_id,
+                started_at_ms: attempt.started_at_ms,
+                ended_at_ms: attempt.ended_at_ms,
+                status: job_status(attempt.status),
+            })
+            .collect(),
+        transitions: detail
+            .transitions
+            .into_iter()
+            .map(|transition| TaskTransition {
+                from_status: transition.from_status.map(job_status),
+                to_status: job_status(transition.to_status),
+                changed_at_ms: transition.changed_at_ms,
+                node_id: transition.node_id,
+                attempt: transition.attempt,
+                failure_reason: None,
+            })
+            .collect(),
+        kubernetes,
+    }
+}
+
+fn job_status(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Queued => "QUEUED",
+        JobStatus::Running => "RUNNING",
+        JobStatus::Completed => "COMPLETED",
+        JobStatus::Failed => "FAILED",
+        JobStatus::Canceled => "CANCELED",
+        JobStatus::Unknown => "UNKNOWN",
+        JobStatus::Unconfirmed => "UNCONFIRMED",
+        JobStatus::Canceling => "CANCELING",
+    }
 }
 
 #[derive(Deserialize)]

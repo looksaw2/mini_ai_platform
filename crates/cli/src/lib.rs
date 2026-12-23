@@ -1,3 +1,4 @@
+use platform_application::task_queries::{TaskListQuery, TaskSortField, TaskSortOrder};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -83,6 +84,16 @@ enum Command {
     Status {
         cluster: String,
         task: Uuid,
+    },
+    TaskList {
+        cluster: String,
+        query: TaskListQuery,
+        json: bool,
+    },
+    TaskDescribe {
+        cluster: String,
+        task: Uuid,
+        json: bool,
     },
     ApiResources {
         cluster: String,
@@ -394,6 +405,157 @@ fn parse_port_mapping(value: &str) -> Result<(u16, u16), String> {
     Ok((local, remote))
 }
 
+fn parse_tasks_command(args: &[String]) -> Result<Command, String> {
+    let subcommand = args.get(1).map(String::as_str).unwrap_or("");
+    match subcommand {
+        "list" => {
+            let parsed = parse_options(
+                &args[2..],
+                &[
+                    "--cluster",
+                    "--status",
+                    "--name",
+                    "--node-id",
+                    "--resource-name",
+                    "--model",
+                    "--created-after",
+                    "--created-before",
+                    "--sort",
+                    "--order",
+                    "--limit",
+                    "--cursor",
+                ],
+                &["--json"],
+                0,
+            )?;
+            if !parsed.positional.is_empty() {
+                return Err("tasks list does not accept positional arguments.".into());
+            }
+            let cluster = parsed
+                .values
+                .get("--cluster")
+                .cloned()
+                .ok_or("缺少必需参数 --cluster。")?;
+            let status = parsed
+                .values
+                .get("--status")
+                .map(|value| value.to_ascii_uppercase());
+            if status.as_deref().is_some_and(|value| {
+                !matches!(
+                    value,
+                    "QUEUED"
+                        | "RUNNING"
+                        | "COMPLETED"
+                        | "CANCELED"
+                        | "FAILED"
+                        | "CANCELING"
+                        | "UNKNOWN"
+                        | "UNCONFIRMED"
+                )
+            }) {
+                return Err("--status 是未知任务状态。".into());
+            }
+            for option in ["--name", "--node-id", "--resource-name", "--model"] {
+                if parsed
+                    .values
+                    .get(option)
+                    .is_some_and(|value| value.trim().is_empty() || value.len() > 256)
+                {
+                    return Err(format!("{option} 不能为空且最多 256 字节。"));
+                }
+            }
+            let parse_time = |option: &str| -> Result<Option<i64>, String> {
+                parsed
+                    .values
+                    .get(option)
+                    .map(|value| {
+                        chrono::DateTime::parse_from_rfc3339(value)
+                            .map(|time| time.timestamp_millis())
+                            .map_err(|_| format!("{option} 必须是 RFC3339 时间。"))
+                    })
+                    .transpose()
+            };
+            let created_after_ms = parse_time("--created-after")?;
+            let created_before_ms = parse_time("--created-before")?;
+            if created_after_ms
+                .zip(created_before_ms)
+                .is_some_and(|(after, before)| after > before)
+            {
+                return Err("--created-after 必须早于或等于 --created-before。".into());
+            }
+            let sort = TaskSortField::parse(
+                parsed
+                    .values
+                    .get("--sort")
+                    .map(String::as_str)
+                    .unwrap_or("created_at"),
+            )
+            .ok_or("--sort 仅支持 created_at、priority、gpu_count、status、name。")?;
+            let order = TaskSortOrder::parse(
+                parsed
+                    .values
+                    .get("--order")
+                    .map(String::as_str)
+                    .unwrap_or("desc"),
+            )
+            .ok_or("--order 仅支持 asc 或 desc。")?;
+            let limit = parsed
+                .values
+                .get("--limit")
+                .map(|value| {
+                    value
+                        .parse::<u16>()
+                        .map_err(|_| "--limit 必须是 1 到 100。".to_owned())
+                })
+                .transpose()?
+                .unwrap_or(50);
+            if !(1..=100).contains(&limit) {
+                return Err("--limit 必须是 1 到 100。".into());
+            }
+            let query = TaskListQuery {
+                status,
+                name: parsed.values.get("--name").cloned(),
+                node_id: parsed.values.get("--node-id").cloned(),
+                resource_name: parsed.values.get("--resource-name").cloned(),
+                model: parsed.values.get("--model").cloned(),
+                created_after_ms,
+                created_before_ms,
+                sort,
+                order,
+                limit,
+                cursor: parsed.values.get("--cursor").cloned(),
+            };
+            query
+                .decode_cursor()
+                .map_err(|_| "--cursor 与当前过滤条件或排序不匹配。")?;
+            Ok(Command::TaskList {
+                cluster,
+                query,
+                json: parsed.flags.contains("--json"),
+            })
+        }
+        "describe" => {
+            let parsed = parse_options(&args[2..], &["--cluster"], &["--json"], 1)?;
+            if parsed.positional.len() != 1 {
+                return Err("tasks describe 需要一个 TASK_ID。".into());
+            }
+            let task =
+                Uuid::parse_str(&parsed.positional[0]).map_err(|_| "TASK_ID 必须是 UUID。")?;
+            let cluster = parsed
+                .values
+                .get("--cluster")
+                .cloned()
+                .ok_or("缺少必需参数 --cluster。")?;
+            Ok(Command::TaskDescribe {
+                cluster,
+                task,
+                json: parsed.flags.contains("--json"),
+            })
+        }
+        _ => Err("tasks 需要 list 或 describe 子命令。".into()),
+    }
+}
+
 fn parse_args<I, S>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = S>,
@@ -434,6 +596,9 @@ where
     }
     if command == "attach" {
         return parse_remote_command(&args[1..], RemoteCommandMode::Attach);
+    }
+    if command == "tasks" {
+        return parse_tasks_command(&args);
     }
     if command == "top" {
         let parsed = parse_options(
@@ -1146,6 +1311,94 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             let client = api_client().await?;
             let task = client.task_status(&cluster, task).await?;
             print_task(&task);
+            Ok(())
+        }
+        Command::TaskList {
+            cluster,
+            query,
+            json,
+        } => {
+            let client = api_client().await?;
+            let (value, tasks, next_cursor) = client.list_tasks(&cluster, &query).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("NAME\tSTATUS\tGPU\tNODE\tID");
+                for task in tasks {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        task.name,
+                        task.status,
+                        task.gpu_count,
+                        task.current_node.as_deref().unwrap_or("—"),
+                        task.id
+                    );
+                }
+                if let Some(cursor) = next_cursor {
+                    println!("next_cursor: {cursor}");
+                }
+            }
+            Ok(())
+        }
+        Command::TaskDescribe {
+            cluster,
+            task,
+            json,
+        } => {
+            let client = api_client().await?;
+            let detail = client.task_detail(&cluster, task).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&detail)?);
+            } else {
+                let task: Task = serde_json::from_value(
+                    detail
+                        .get("task")
+                        .cloned()
+                        .ok_or("任务详情响应缺少 task 字段。")?,
+                )?;
+                print_task(&task);
+                println!("attempts:");
+                for attempt in detail
+                    .get("attempts")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    println!(
+                        "  #{} {} node={} started_at_ms={} ended_at_ms={}",
+                        attempt["attempt"],
+                        attempt["status"].as_str().unwrap_or("UNKNOWN"),
+                        attempt["node_id"].as_str().unwrap_or("—"),
+                        attempt["started_at_ms"],
+                        attempt["ended_at_ms"]
+                            .as_i64()
+                            .map_or_else(|| "running".to_owned(), |value| value.to_string())
+                    );
+                }
+                println!("transitions:");
+                for transition in detail
+                    .get("transitions")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    println!(
+                        "  {} -> {} at {}",
+                        transition["from_status"].as_str().unwrap_or("(initial)"),
+                        transition["to_status"].as_str().unwrap_or("UNKNOWN"),
+                        transition["changed_at_ms"]
+                    );
+                }
+                if let Some(kube) = detail.get("kubernetes") {
+                    println!("kubernetes_uid: {}", kube["uid"].as_str().unwrap_or("—"));
+                    println!(
+                        "kubernetes_generation: {}",
+                        kube["generation"]
+                            .as_i64()
+                            .map_or_else(|| "—".into(), |value| value.to_string())
+                    );
+                }
+            }
             Ok(())
         }
         Command::ApiResources { cluster } => {
@@ -2393,7 +2646,7 @@ fn editable_manifest_value(object: &serde_json::Value) -> CliResult<serde_json::
 
 fn print_help() {
     println!(
-        "mini-ai commands:\n  mini-ai login\n  mini-ai logout\n  mini-ai api-resources --cluster ID\n  mini-ai get RESOURCE [NAME] --cluster ID [-n NAMESPACE | -A] [-l SELECTOR] [--field-selector SELECTOR] [--sort-by .FIELD.PATH] [-o table|wide|json|yaml] [-w]\n  mini-ai describe RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai events --cluster ID [-n NAMESPACE | -A] [--field-selector SELECTOR]\nmini-ai top nodes|pods --cluster ID [-n NAMESPACE | -A] [--containers]\n  mini-ai logs POD_NAME --cluster ID [-n NAMESPACE] [--container NAME | --all-containers] [--previous] [--timestamps] [--tail LINES] [-f]\n  mini-ai exec POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty] -- COMMAND [ARG...]\n  mini-ai attach POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty]\n  mini-ai port-forward TARGET LOCAL_PORT:REMOTE_PORT --cluster ID [-n NAMESPACE] [--address 127.0.0.1]\n  TARGET: pod/NAME, service/NAME, deployment/NAME, statefulset/NAME, daemonset/NAME, replicaset/NAME\n  mini-ai scale RESOURCE NAME --cluster ID --replicas COUNT [-n NAMESPACE]\n  mini-ai restart RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai trigger cronjobs NAME --cluster ID [-n NAMESPACE]\n  mini-ai cordon NODE --cluster ID\n  mini-ai uncordon NODE --cluster ID\n  mini-ai drain NODE --cluster ID [--force] [--delete-emptydir-data]\n  mini-ai apply --cluster ID --file manifest.yaml [-n NAMESPACE]\n  mini-ai edit RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai copy RESOURCE SOURCE_NAME NEW_NAME --cluster ID [-n NAMESPACE]\n  mini-ai delete RESOURCE NAME [NAME...] --cluster ID [-n NAMESPACE] [-y]\n  mini-ai submit --cluster ID (--file workload.yaml [--priority-class CLASS] | --name NAME --gpu-count COUNT [--priority -100..100] [--resource-name RESOURCE] [--model MODEL] [--min-memory-mib MIB] [--node-selector key=value[,key=value...]]) [--request-id UUID]\n  mini-ai status --cluster ID --task UUID\n\nEnvironment: MINI_AI_API_URL, OIDC_ISSUER_URL, OIDC_CLI_CLIENT_ID, MINI_AI_ACCESS_TOKEN (optional)"
+        "mini-ai commands:\n  mini-ai login\n  mini-ai logout\n  mini-ai api-resources --cluster ID\n  mini-ai get RESOURCE [NAME] --cluster ID [-n NAMESPACE | -A] [-l SELECTOR] [--field-selector SELECTOR] [--sort-by .FIELD.PATH] [-o table|wide|json|yaml] [-w]\n  mini-ai describe RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai events --cluster ID [-n NAMESPACE | -A] [--field-selector SELECTOR]\nmini-ai top nodes|pods --cluster ID [-n NAMESPACE | -A] [--containers]\n  mini-ai logs POD_NAME --cluster ID [-n NAMESPACE] [--container NAME | --all-containers] [--previous] [--timestamps] [--tail LINES] [-f]\n  mini-ai exec POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty] -- COMMAND [ARG...]\n  mini-ai attach POD_NAME --cluster ID [-n NAMESPACE] [-c CONTAINER] [--stdin] [--tty]\n  mini-ai port-forward TARGET LOCAL_PORT:REMOTE_PORT --cluster ID [-n NAMESPACE] [--address 127.0.0.1]\n  TARGET: pod/NAME, service/NAME, deployment/NAME, statefulset/NAME, daemonset/NAME, replicaset/NAME\n  mini-ai scale RESOURCE NAME --cluster ID --replicas COUNT [-n NAMESPACE]\n  mini-ai restart RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai trigger cronjobs NAME --cluster ID [-n NAMESPACE]\n  mini-ai cordon NODE --cluster ID\n  mini-ai uncordon NODE --cluster ID\n  mini-ai drain NODE --cluster ID [--force] [--delete-emptydir-data]\n  mini-ai apply --cluster ID --file manifest.yaml [-n NAMESPACE]\n  mini-ai edit RESOURCE NAME --cluster ID [-n NAMESPACE]\n  mini-ai copy RESOURCE SOURCE_NAME NEW_NAME --cluster ID [-n NAMESPACE]\n  mini-ai delete RESOURCE NAME [NAME...] --cluster ID [-n NAMESPACE] [-y]\n  mini-ai submit --cluster ID (--file workload.yaml [--priority-class CLASS] | --name NAME --gpu-count COUNT [--priority -100..100] [--resource-name RESOURCE] [--model MODEL] [--min-memory-mib MIB] [--node-selector key=value[,key=value...]]) [--request-id UUID]\n  mini-ai status --cluster ID --task UUID\n  mini-ai tasks list --cluster ID [--status STATUS] [--name TEXT] [--node-id NODE] [--resource-name RESOURCE] [--model MODEL] [--created-after RFC3339] [--created-before RFC3339] [--sort created_at|priority|gpu_count|status|name] [--order asc|desc] [--limit 1..100] [--cursor TOKEN] [--json]\n  mini-ai tasks describe TASK_ID --cluster ID [--json]\n\nEnvironment: MINI_AI_API_URL, OIDC_ISSUER_URL, OIDC_CLI_CLIENT_ID, MINI_AI_ACCESS_TOKEN (optional)"
     );
     println!("  mini-ai xray RESOURCE NAME --cluster ID [-n NAMESPACE] [--depth 1..4]");
     println!("  mini-ai used-by RESOURCE NAME --cluster ID [-n NAMESPACE]");
@@ -2655,6 +2908,12 @@ pub struct Task {
     pub runtime_estimate_ms: Option<u64>,
     #[serde(default)]
     pub queue_estimate: Option<QueueEstimateView>,
+    #[serde(default)]
+    pub created_at_ms: Option<i64>,
+    #[serde(default)]
+    pub job_uid: Option<String>,
+    #[serde(default)]
+    pub job_generation: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2692,6 +2951,18 @@ fn print_task(task: &Task) {
             .as_deref()
             .unwrap_or("(queued / unassigned)")
     );
+    if let Some(resource) = &task.resource_name {
+        println!("resource: {resource}");
+    }
+    if let Some(model) = &task.model {
+        println!("model: {model}");
+    }
+    if let Some(uid) = &task.job_uid {
+        println!("kubernetes_uid: {uid}");
+    }
+    if let Some(generation) = task.job_generation {
+        println!("kubernetes_generation: {generation}");
+    }
     if let Some(runtime_estimate_ms) = task.runtime_estimate_ms {
         println!("runtime_estimate_ms: {runtime_estimate_ms}");
     }
@@ -2711,11 +2982,6 @@ fn print_task(task: &Task) {
 #[derive(Deserialize)]
 struct TaskResponse {
     task: Task,
-}
-
-#[derive(Deserialize)]
-struct OverviewResponse {
-    tasks: Vec<Task>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3479,17 +3745,92 @@ impl ApiClient {
 
     async fn task_status(&self, cluster: &str, id: Uuid) -> CliResult<Task> {
         let url = format!(
-            "{}/api/v1/clusters/{}/overview",
+            "{}/api/v1/clusters/{}/tasks/{}",
+            self.base,
+            encode_path(cluster),
+            id,
+        );
+        let response = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let body = checked_json::<serde_json::Value>(response).await?;
+        serde_json::from_value(
+            body.get("task")
+                .cloned()
+                .ok_or("任务详情响应缺少 task 字段。")?,
+        )
+        .map_err(Into::into)
+    }
+
+    async fn list_tasks(
+        &self,
+        cluster: &str,
+        query: &TaskListQuery,
+    ) -> CliResult<(serde_json::Value, Vec<Task>, Option<String>)> {
+        let mut params = vec![
+            ("sort", query.sort.as_str().to_owned()),
+            ("order", query.order.as_str().to_owned()),
+            ("limit", query.limit.to_string()),
+        ];
+        for (name, value) in [
+            ("status", query.status.as_deref().map(str::to_owned)),
+            ("name", query.name.clone()),
+            ("node_id", query.node_id.clone()),
+            ("resource_name", query.resource_name.clone()),
+            ("model", query.model.clone()),
+            (
+                "created_after",
+                query
+                    .created_after_ms
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|time| time.to_rfc3339()),
+            ),
+            (
+                "created_before",
+                query
+                    .created_before_ms
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|time| time.to_rfc3339()),
+            ),
+            ("cursor", query.cursor.clone()),
+        ] {
+            if let Some(value) = value {
+                params.push((name, value));
+            }
+        }
+        let url = format!(
+            "{}/api/v1/clusters/{}/tasks",
             self.base,
             encode_path(cluster)
         );
+        let response = self
+            .http
+            .get(url)
+            .query(&params)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let value = checked_json::<serde_json::Value>(response).await?;
+        let items = serde_json::from_value(
+            value
+                .get("items")
+                .cloned()
+                .ok_or("任务列表响应缺少 items 字段。")?,
+        )?;
+        let cursor = value
+            .get("next_cursor")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        Ok((value, items, cursor))
+    }
+
+    async fn task_detail(&self, cluster: &str, id: Uuid) -> CliResult<serde_json::Value> {
+        let url = format!(
+            "{}/api/v1/clusters/{}/tasks/{}",
+            self.base,
+            encode_path(cluster),
+            id
+        );
         let response = self.http.get(url).bearer_auth(&self.token).send().await?;
-        let overview = checked_json::<OverviewResponse>(response).await?;
-        overview
-            .tasks
-            .into_iter()
-            .find(|task| task.id == id.to_string())
-            .ok_or_else(|| format!("任务 {id} 不存在，或不属于当前用户。").into())
+        checked_json(response).await
     }
 }
 
@@ -4743,13 +5084,83 @@ mod tests {
 
     use super::{
         ApiResourceView, Command, RemoteCommandMode, ResourceColumnView, RolloutRevision,
-        apply_priority_class_yaml, copy_manifest_yaml, cpu_quantity_millicores,
-        cronjob_job_manifest, editable_manifest_yaml, editor_argv, find_resource,
-        memory_quantity_bytes, parse_args, parse_port_mapping, port_forward_url,
+        TaskSortField, TaskSortOrder, apply_priority_class_yaml, copy_manifest_yaml,
+        cpu_quantity_millicores, cronjob_job_manifest, editable_manifest_yaml, editor_argv,
+        find_resource, memory_quantity_bytes, parse_args, parse_port_mapping, port_forward_url,
         remote_command_url, render_resource, render_resource_table, restart_manifest, rfc3339_now,
         rollout_revisions, rollout_undo_manifest, scale_manifest, select_rollout_undo_revision,
         sum_container_quantities, triggered_job_name,
     };
+
+    #[test]
+    fn task_list_parser_carries_filters_and_bounded_cursor_options() {
+        let command = parse_args([
+            "tasks",
+            "list",
+            "--cluster",
+            "prod",
+            "--status",
+            "running",
+            "--name",
+            "trainer",
+            "--node-id",
+            "gpu-2",
+            "--resource-name",
+            "nvidia.com/gpu",
+            "--model",
+            "A100",
+            "--created-after",
+            "2026-12-20T00:00:00Z",
+            "--created-before",
+            "2026-12-22T00:00:00Z",
+            "--sort",
+            "priority",
+            "--order",
+            "asc",
+            "--limit",
+            "7",
+            "--json",
+        ])
+        .unwrap();
+        assert!(
+            matches!(command, Command::TaskList { cluster, query, json: true }
+            if cluster == "prod" && query.status.as_deref() == Some("RUNNING")
+            && query.name.as_deref() == Some("trainer") && query.node_id.as_deref() == Some("gpu-2")
+            && query.resource_name.as_deref() == Some("nvidia.com/gpu") && query.model.as_deref() == Some("A100")
+            && query.sort == TaskSortField::Priority && query.order == TaskSortOrder::Asc && query.limit == 7
+            && query.created_after_ms.is_some() && query.created_before_ms.is_some())
+        );
+    }
+
+    #[test]
+    fn task_list_parser_rejects_invalid_sort_range_and_cursor() {
+        assert!(parse_args(["tasks", "list", "--cluster", "prod", "--sort", "sql"]).is_err());
+        assert!(parse_args(["tasks", "list", "--cluster", "prod", "--limit", "101"]).is_err());
+        assert!(
+            parse_args([
+                "tasks",
+                "list",
+                "--cluster",
+                "prod",
+                "--created-after",
+                "2026-12-23T00:00:00Z",
+                "--created-before",
+                "2026-12-22T00:00:00Z"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["tasks", "list", "--cluster", "prod", "--cursor", "broken"]).is_err());
+    }
+
+    #[test]
+    fn task_describe_parser_requires_uuid_and_supports_json() {
+        let id = "8d85a735-c266-4f51-8a20-1fc30027c7af";
+        assert!(
+            matches!(parse_args(["tasks", "describe", id, "--cluster", "prod", "--json"]).unwrap(),
+            Command::TaskDescribe { cluster, task, json: true } if cluster == "prod" && task.to_string() == id)
+        );
+        assert!(parse_args(["tasks", "describe", "bad", "--cluster", "prod"]).is_err());
+    }
 
     #[test]
     fn parses_yaml_submission_with_cluster_and_request_id() {

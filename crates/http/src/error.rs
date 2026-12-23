@@ -33,6 +33,7 @@ pub(super) enum ApiErrorCode {
     InvalidGpuCount,
     InvalidPriority,
     InvalidRuntimeEstimate,
+    InvalidTaskQuery,
     InvalidManifest,
     GpuRequestExceedsNode,
     ServiceUnavailable,
@@ -117,6 +118,13 @@ impl From<InputError> for ApiError {
 
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
+        if matches!(error, StoreError::InvalidTaskQuery) {
+            return Self::new(
+                StatusCode::BAD_REQUEST,
+                ApiErrorCode::InvalidTaskQuery,
+                "任务筛选、排序、时间范围、分页大小或游标无效。",
+            );
+        }
         match error {
             StoreError::InvalidSubmission(error) => return error.into(),
             StoreError::InvalidSubmissionJson => return Self::invalid_json(),

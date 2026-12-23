@@ -17,6 +17,10 @@ async fn enqueue_create(jobs: &PgJobs, request_id: Uuid) -> Uuid {
         gpu_count: 2,
         kind: WorkloadKind::Job,
         manifest_yaml: None,
+        resource_name: Some("nvidia.com/gpu".into()),
+        model: None,
+        priority: 0,
+        priority_class_name: None,
     };
     let lock = jobs
         .reserve("gpu", "user", request_id, &spec)
@@ -37,6 +41,10 @@ async fn task_and_create_intent_commit_together() {
             gpu_count: 1,
             kind: WorkloadKind::Job,
             manifest_yaml: None,
+            resource_name: Some("nvidia.com/gpu".into()),
+            model: None,
+            priority: 0,
+            priority_class_name: None,
         };
         let lock = jobs
             .reserve("gpu", "user", Uuid::new_v4(), &spec)
@@ -110,6 +118,7 @@ async fn two_stateless_replicas_share_a_leased_outbox_and_reclaim_expired_work()
                     generation: 1,
                     status: JobStatus::Running,
                     deleting: false,
+                    current_node: None,
                 }),
             )
             .await
@@ -129,6 +138,7 @@ async fn two_stateless_replicas_share_a_leased_outbox_and_reclaim_expired_work()
                     generation: 7,
                     status: JobStatus::Running,
                     deleting: false,
+                    current_node: None,
                 }),
             )
             .await
@@ -271,6 +281,7 @@ async fn cancellation_intent_waits_until_create_intent_is_resolved() {
                 generation: 1,
                 status: JobStatus::Running,
                 deleting: false,
+                current_node: None,
             }),
         )
         .await
@@ -315,6 +326,7 @@ async fn observed_status_is_conditional_on_uid_and_terminal_states_do_not_regres
                 generation: 1,
                 status: JobStatus::Running,
                 deleting: false,
+                current_node: None,
             }),
         )
         .await
@@ -329,6 +341,7 @@ async fn observed_status_is_conditional_on_uid_and_terminal_states_do_not_regres
                 generation: 99,
                 status: JobStatus::Running,
                 deleting: false,
+                current_node: None,
             }),
         )
         .await
@@ -352,6 +365,7 @@ async fn observed_status_is_conditional_on_uid_and_terminal_states_do_not_regres
                 generation: 2,
                 status: JobStatus::Completed,
                 deleting: false,
+                current_node: None,
             }),
         )
         .await
@@ -365,6 +379,7 @@ async fn observed_status_is_conditional_on_uid_and_terminal_states_do_not_regres
                 generation: 3,
                 status: JobStatus::Running,
                 deleting: false,
+                current_node: None,
             }),
         )
         .await
@@ -422,7 +437,7 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
             cluster: "kind-console",
             owner: "kind-test-user",
         };
-        let manifest = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: outbox-proof\nspec:\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n      - name: worker\n        image: busybox:1.37.0\n        command: [\"sh\", \"-c\", \"sleep 300\"]\n        resources:\n          limits:\n            example.test/mock-gpu: 1\n";
+        let manifest = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: outbox-proof\nspec:\n  template:\n    spec:\n      restartPolicy: Never\n      terminationGracePeriodSeconds: 0\n      containers:\n      - name: worker\n        image: busybox:1.37.0\n        command: [\"sh\", \"-c\", \"sleep 300\"]\n        resources:\n          limits:\n            example.test/mock-gpu: 1\n";
         let (submitted, fresh) = submitter
             .submit_yaml(manifest, Uuid::new_v4())
             .await
@@ -443,6 +458,10 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
             gpu_count: crashed_worker.record.gpu_count,
             kind: crashed_worker.record.kind,
             manifest_yaml: crashed_worker.record.manifest_yaml.clone(),
+            resource_name: crashed_worker.record.resource_name.clone(),
+            model: crashed_worker.record.model.clone(),
+            priority: crashed_worker.record.priority,
+            priority_class_name: crashed_worker.record.priority_class_name.clone(),
         };
         let accepted = backend.create(submitted.id, &spec).await.unwrap();
         sqlx::query("UPDATE kubernetes_outbox SET lease_until = now() - interval '1 second' WHERE id = $1")
@@ -516,7 +535,7 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match worker.reconcile_once(quick_retry).await {
                     Ok(true) => {

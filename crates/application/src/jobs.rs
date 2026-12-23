@@ -8,6 +8,7 @@ use platform_domain::{
 use uuid::Uuid;
 
 use crate::StoreError;
+use crate::task_queries::{TaskCursorValue, TaskListQuery};
 
 #[derive(Clone)]
 pub struct JobRecord {
@@ -23,6 +24,13 @@ pub struct JobRecord {
     pub observed_status: String,
     pub last_error: Option<String>,
     pub outbox_dead: bool,
+    pub created_at_ms: i64,
+    pub current_node: Option<String>,
+    pub resource_name: Option<String>,
+    pub model: Option<String>,
+    pub priority: i32,
+    pub priority_class_name: Option<String>,
+    pub attempt_count: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +54,10 @@ pub struct WorkloadSpec {
     pub gpu_count: u16,
     pub kind: WorkloadKind,
     pub manifest_yaml: Option<String>,
+    pub resource_name: Option<String>,
+    pub model: Option<String>,
+    pub priority: i32,
+    pub priority_class_name: Option<String>,
 }
 
 impl WorkloadSpec {
@@ -55,6 +67,10 @@ impl WorkloadSpec {
             gpu_count,
             kind: WorkloadKind::Job,
             manifest_yaml: None,
+            resource_name: None,
+            model: None,
+            priority: 0,
+            priority_class_name: None,
         }
     }
 }
@@ -116,6 +132,18 @@ pub trait LockedJob: Send {
 #[async_trait]
 pub trait JobStore: Send + Sync {
     async fn list(&self, cluster: &str, owner: &str) -> Result<Vec<JobRecord>, StoreError>;
+    async fn list_tasks(
+        &self,
+        cluster: &str,
+        owner: &str,
+        query: TaskListQuery,
+    ) -> Result<JobListPage, StoreError>;
+    async fn task_detail(
+        &self,
+        cluster: &str,
+        owner: &str,
+        id: Uuid,
+    ) -> Result<JobTaskDetail, StoreError>;
     async fn reserve(
         &self,
         cluster: &str,
@@ -183,6 +211,7 @@ pub struct LiveJob {
     pub generation: i64,
     pub status: JobStatus,
     pub deleting: bool,
+    pub current_node: Option<String>,
 }
 
 #[derive(Debug)]
@@ -205,6 +234,12 @@ pub trait JobBackend: Send + Sync {
         kind: WorkloadKind,
     ) -> Result<(), BackendUnavailable>;
     fn prepare_manifest(&self, yaml: &str) -> Result<WorkloadSpec, ManifestError>;
+    fn default_gpu_resource(&self) -> Option<String> {
+        None
+    }
+    async fn priority_class_value(&self, _name: &str) -> Result<Option<i32>, BackendUnavailable> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,6 +279,48 @@ pub struct JobView {
     pub priority_class_name: Option<String>,
     pub last_error: Option<String>,
     pub reconciliation_dead: bool,
+    pub created_at_ms: i64,
+    pub resource_name: Option<String>,
+    pub model: Option<String>,
+    pub current_node: Option<String>,
+    pub priority: i32,
+    pub job_uid: Option<String>,
+    pub job_generation: Option<i64>,
+    pub attempt_count: u16,
+}
+
+pub struct JobListItem {
+    pub task: JobView,
+    pub cursor_value: TaskCursorValue,
+}
+
+pub struct JobListPage {
+    pub items: Vec<JobListItem>,
+    pub next_cursor: Option<String>,
+}
+
+pub struct JobTaskAttempt {
+    pub attempt: u16,
+    pub node_id: Option<String>,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    pub status: JobStatus,
+}
+
+pub struct JobTaskTransition {
+    pub from_status: Option<JobStatus>,
+    pub to_status: JobStatus,
+    pub changed_at_ms: i64,
+    pub node_id: Option<String>,
+    pub attempt: u16,
+    pub job_uid: Option<String>,
+    pub job_generation: Option<i64>,
+}
+
+pub struct JobTaskDetail {
+    pub task: JobView,
+    pub attempts: Vec<JobTaskAttempt>,
+    pub transitions: Vec<JobTaskTransition>,
 }
 
 pub struct Overview {
@@ -290,11 +367,9 @@ impl Workloads<'_> {
     ) -> Result<(JobView, bool), JobError> {
         let request =
             validate_submit(name, gpu_count, MAX_GPU_COUNT).map_err(JobError::InvalidInput)?;
-        self.submit_spec(
-            WorkloadSpec::form_job(request.name, request.gpu_count),
-            request_id,
-        )
-        .await
+        let mut spec = WorkloadSpec::form_job(request.name, request.gpu_count);
+        spec.resource_name = self.backend.default_gpu_resource();
+        self.submit_spec(spec, request_id).await
     }
 
     pub async fn submit_yaml(
@@ -302,10 +377,17 @@ impl Workloads<'_> {
         yaml: &str,
         request_id: Uuid,
     ) -> Result<(JobView, bool), JobError> {
-        let request = self
+        let mut request = self
             .backend
             .prepare_manifest(yaml)
             .map_err(|_| JobError::InvalidManifest)?;
+        if let Some(class_name) = request.priority_class_name.as_deref() {
+            request.priority = self
+                .backend
+                .priority_class_value(class_name)
+                .await?
+                .ok_or(JobError::InvalidManifest)?;
+        }
         self.submit_spec(request, request_id).await
     }
 
@@ -323,6 +405,10 @@ impl Workloads<'_> {
             || record.gpu_count != request.gpu_count
             || record.kind != request.kind
             || record.manifest_yaml != request.manifest_yaml
+            || record.resource_name != request.resource_name
+            || record.model != request.model
+            || record.priority != request.priority
+            || record.priority_class_name != request.priority_class_name
         {
             return Err(JobError::RequestConflict);
         }
@@ -389,6 +475,10 @@ impl Workloads<'_> {
                                 gpu_count: record.gpu_count,
                                 kind: record.kind,
                                 manifest_yaml: record.manifest_yaml.clone(),
+                                resource_name: record.resource_name.clone(),
+                                model: record.model.clone(),
+                                priority: record.priority,
+                                priority_class_name: record.priority_class_name.clone(),
                             };
                             self.backend.create(record.id, &spec).await?
                         }
@@ -493,16 +583,24 @@ fn view(record: JobRecord, job: Option<&LiveJob>) -> JobView {
         gpu_count: record.gpu_count,
         kind: record.kind,
         status,
-        priority_class_name: record.manifest_yaml.as_deref().and_then(|yaml| {
-            let parsed: yaml_serde::Value = yaml_serde::from_str(yaml).ok()?;
-            let value = serde_json::to_value(parsed).ok()?;
-            value["spec"]["template"]["spec"]["priorityClassName"]
-                .as_str()
-                .map(str::to_owned)
-        }),
+        priority_class_name: record.priority_class_name,
         last_error: record.last_error,
         reconciliation_dead: record.outbox_dead,
+        created_at_ms: record.created_at_ms,
+        resource_name: record.resource_name,
+        model: record.model,
+        current_node: job
+            .and_then(|live| live.current_node.clone())
+            .or(record.current_node),
+        priority: record.priority,
+        job_uid: job.map(|live| live.uid.clone()).or(record.job_uid),
+        job_generation: job.map(|live| live.generation).or(record.job_generation),
+        attempt_count: record.attempt_count,
     }
+}
+
+pub fn job_view(record: JobRecord, job: Option<&LiveJob>) -> JobView {
+    view(record, job)
 }
 
 fn parse_status(status: &str) -> JobStatus {
@@ -554,6 +652,13 @@ mod tests {
                 observed_status: "RUNNING".into(),
                 last_error: None,
                 outbox_dead: false,
+                created_at_ms: 0,
+                current_node: None,
+                resource_name: None,
+                model: None,
+                priority: 0,
+                priority_class_name: Some("high-priority".into()),
+                attempt_count: 1,
             },
             None,
         );
@@ -618,6 +723,78 @@ mod tests {
             Ok(self.saved.lock().unwrap().clone().into_iter().collect())
         }
 
+        async fn list_tasks(
+            &self,
+            _: &str,
+            _: &str,
+            query: TaskListQuery,
+        ) -> Result<JobListPage, StoreError> {
+            let mut records = self
+                .saved
+                .lock()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if let Some(status) = query.status.as_deref() {
+                records.retain(|record| {
+                    format!("{:?}", parse_status(&record.observed_status)).to_ascii_uppercase()
+                        == status
+                });
+            }
+            records.truncate(usize::from(query.limit));
+            let items = records
+                .into_iter()
+                .map(|record| {
+                    let cursor_value = match query.sort {
+                        crate::task_queries::TaskSortField::CreatedAt => {
+                            TaskCursorValue::TimestampMicros(record.created_at_ms * 1000)
+                        }
+                        crate::task_queries::TaskSortField::Priority => {
+                            TaskCursorValue::Integer(i64::from(record.priority))
+                        }
+                        crate::task_queries::TaskSortField::GpuCount => {
+                            TaskCursorValue::Integer(i64::from(record.gpu_count))
+                        }
+                        crate::task_queries::TaskSortField::Status => {
+                            TaskCursorValue::Text(record.observed_status.clone())
+                        }
+                        crate::task_queries::TaskSortField::Name => {
+                            TaskCursorValue::Text(record.name.clone())
+                        }
+                    };
+                    JobListItem {
+                        task: view(record, None),
+                        cursor_value,
+                    }
+                })
+                .collect();
+            Ok(JobListPage {
+                items,
+                next_cursor: None,
+            })
+        }
+
+        async fn task_detail(
+            &self,
+            _: &str,
+            _: &str,
+            id: Uuid,
+        ) -> Result<JobTaskDetail, StoreError> {
+            let record = self
+                .saved
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|record| record.id == id)
+                .ok_or(StoreError::NotFound)?;
+            Ok(JobTaskDetail {
+                task: view(record, None),
+                attempts: Vec::new(),
+                transitions: Vec::new(),
+            })
+        }
+
         async fn reserve(
             &self,
             _: &str,
@@ -641,6 +818,13 @@ mod tests {
                     observed_status: "UNCONFIRMED".into(),
                     last_error: None,
                     outbox_dead: false,
+                    created_at_ms: 0,
+                    current_node: None,
+                    resource_name: request.resource_name.clone(),
+                    model: request.model.clone(),
+                    priority: request.priority,
+                    priority_class_name: request.priority_class_name.clone(),
+                    attempt_count: 0,
                 })
                 .clone();
             drop(saved);
@@ -788,6 +972,7 @@ mod tests {
                 generation: job.generation,
                 status: job.status,
                 deleting: job.deleting,
+                current_node: job.current_node.clone(),
             }))
         }
 
@@ -805,6 +990,7 @@ mod tests {
                     generation: 1,
                     status: JobStatus::Running,
                     deleting: false,
+                    current_node: None,
                 });
                 if self.lose_create_response.swap(false, Ordering::Relaxed) {
                     return Err(BackendUnavailable);
@@ -837,6 +1023,13 @@ mod tests {
             Ok(())
         }
 
+        async fn priority_class_value(
+            &self,
+            name: &str,
+        ) -> Result<Option<i32>, BackendUnavailable> {
+            Ok((name == "test-priority").then_some(10))
+        }
+
         fn prepare_manifest(&self, yaml: &str) -> Result<WorkloadSpec, ManifestError> {
             matches!(yaml, "deployment-yaml" | "deployment-yaml-changed")
                 .then(|| WorkloadSpec {
@@ -844,6 +1037,10 @@ mod tests {
                     gpu_count: 2,
                     kind: WorkloadKind::Deployment,
                     manifest_yaml: Some(yaml.to_owned()),
+                    resource_name: Some("nvidia.com/gpu".into()),
+                    model: None,
+                    priority: 0,
+                    priority_class_name: Some("test-priority".into()),
                 })
                 .ok_or(ManifestError)
         }

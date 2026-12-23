@@ -169,11 +169,11 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 **Contract:** add `GET /api/v1/tasks` with validated filters `status`, `name`, `node_id`, `resource_name`, `model`, `created_after`, `created_before`; allowlisted sorts `created_at`, `priority`, `gpu_count`, `status`, `name`, and bounded cursor pagination. Add `GET /api/v1/tasks/{id}` for task attempts, queue reason/ETA, allocation, observed Kubernetes UID/generation, and transition history. Web supplies filter controls, sortable headers, paginated results, and a detail drawer. CLI supplies `tasks list` and `tasks describe`. Existing `/overview` remains bounded/backward compatible.
 
-- [ ] Add failing HTTP/SQL tests for each filter, sort allowlist, stable cursor under inserts, empty pages, invalid cursors, authorization, and detail 404.
-- [ ] Implement indexes and parameterized query construction; never interpolate untrusted sort fields.
-- [ ] Implement Web filters, sort state, page navigation, and detail drawer with refresh-race handling.
-- [ ] Implement matching CLI commands and machine-readable JSON output.
-- [ ] Run Web component tests, HTTP integration tests, browser E2E, CLI parser/integration tests, and verify query plans for indexed common filters.
+- [x] Add failing HTTP/SQL tests for each filter, sort allowlist, stable cursor under inserts, empty pages, invalid cursors, authorization, and detail 404.
+- [x] Implement indexes and parameterized query construction; never interpolate untrusted sort fields.
+- [x] Implement Web filters, sort state, page navigation, and detail drawer with refresh-race handling.
+- [x] Implement matching CLI commands and machine-readable JSON output.
+- [x] Run Web component tests, HTTP integration tests, browser E2E, CLI parser/integration tests, and verify query plans for indexed common filters.
 - [ ] Commit M17 and await approval.
 
 ### Task 8: M18 — Operational health and Prometheus metrics

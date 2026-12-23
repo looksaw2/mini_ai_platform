@@ -47,7 +47,8 @@ fn simulated_routes(
     resource: Option<String>,
 ) -> Router<ConsoleState> {
     Router::new()
-        .route("/tasks", post(tasks::submit))
+        .route("/tasks", post(tasks::submit).get(tasks::list))
+        .route("/tasks/{id}", get(tasks::detail))
         .route("/tasks/{id}/complete", post(tasks::complete))
         .route("/tasks/{id}/cancel", post(tasks::cancel))
         .route("/overview", get(overview::get))
@@ -139,7 +140,14 @@ pub fn router(config: RouterConfig) -> Router {
                 .patch(kubernetes_console::port_forward_http)
                 .delete(kubernetes_console::port_forward_http),
         )
-        .route("/api/v1/clusters/{id}/tasks", post(kubernetes::submit))
+        .route(
+            "/api/v1/clusters/{id}/tasks",
+            get(kubernetes::list_tasks).post(kubernetes::submit),
+        )
+        .route(
+            "/api/v1/clusters/{id}/tasks/{job}",
+            get(kubernetes::task_detail),
+        )
         .route(
             "/api/v1/clusters/{id}/tasks/{job}/cancel",
             post(kubernetes::cancel),

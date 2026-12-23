@@ -28,6 +28,8 @@ platform-scheduler = { path = "crates/scheduler" }
 
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22.1"
+chrono = "0.4.46"
 bytes = "1"
 crossterm = "0.29"
 dotenvy = "0.15.7"
@@ -50,4 +52,4 @@ tokio = { version = "1" }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 url = "2"
 yaml_serde = "0.10.7"
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["serde", "v4"] }

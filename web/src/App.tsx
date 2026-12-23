@@ -9,7 +9,7 @@ import { NodeEditor } from "./components/NodeEditor";
 import { NodeUsage } from "./components/NodeUsage";
 import { OperationFeedback, shouldRefresh, type Operation, type OperationResult } from "./components/OperationFeedback";
 import { SubmitForm } from "./components/SubmitForm";
-import { TaskTable } from "./components/TaskTable";
+import { TaskBrowser } from "./components/TaskBrowser";
 import { KubernetesConsole } from "./components/KubernetesConsole";
 import { beginRead, initialReadState, settleRead } from "./overview-state";
 
@@ -80,11 +80,13 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
 }) {
   const [read, setRead] = useState(initialReadState);
   const [busy, setBusy] = useState(false);
+  const [taskRefreshVersion, setTaskRefreshVersion] = useState(0);
   const [feedback, setFeedback] = useState<{ operation: Operation; result: OperationResult } | null>(null);
   const [view, setView] = useState<"overview" | "resources">("overview");
   const readSeq = useRef(0);
   const writing = useRef(false);
   const mounted = useRef(false);
+  const hasSuccessfulOverview = useRef(false);
 
   const refresh = useCallback(async () => {
     const seq = ++readSeq.current;
@@ -92,6 +94,8 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
     const result = await readOverview(cluster.id);
     if (seq === readSeq.current && mounted.current) {
       setRead((state) => settleRead(state, seq, result));
+      if (result && hasSuccessfulOverview.current) setTaskRefreshVersion((version) => version + 1);
+      if (result) hasSuccessfulOverview.current = true;
       setFeedback((previous) => {
         if (!result || previous?.result.kind !== "accepted") return previous;
         const submitted = previous.result.task;
@@ -216,8 +220,8 @@ function Dashboard({ cluster, admin, onBusy, hasKubernetesCluster, onSelectKuber
           <ListTodo aria-hidden="true" className="size-4 text-forest" />任务列表
         </h2>
         {feedback && feedback.operation !== "submit" && <OperationFeedback {...feedback} />}
-        {snapshot && <TaskTable tasks={snapshot.tasks} busy={busy} readOnly={cluster.kind === "kubernetes" && cluster.read_only === true} allowComplete={simulation}
-          onAction={(id, action) => void write({ kind: action, id })} />}
+        <TaskBrowser cluster={cluster.id} busy={busy} readOnly={cluster.kind === "kubernetes" && cluster.read_only === true} allowComplete={simulation}
+          refreshToken={taskRefreshVersion} onAction={(id, action) => void write({ kind: action, id })} />
       </section>
       </>}
     </>

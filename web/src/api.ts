@@ -1,4 +1,4 @@
-import type { AccessReviewResponse, AccessRulesResponse, ApiResource, KubernetesWatchEvent, NodeLocation, Overview, PodLogView, PulseResponse, ResourcePage, TaskView, XRayResponse } from "./api-types";
+import type { AccessReviewResponse, AccessRulesResponse, ApiResource, KubernetesWatchEvent, NodeLocation, Overview, PodLogView, PulseResponse, ResourcePage, TaskDetail, TaskListQuery, TaskPage, TaskView, XRayResponse } from "./api-types";
 import type { ApiErrorBody, OperationResult } from "./components/OperationFeedback";
 import type { SubmitInput } from "./components/SubmitForm";
 import type { FinishAction } from "./components/TaskActions";
@@ -28,6 +28,19 @@ async function read<T>(path: string): Promise<T> {
 }
 export function readSession() { return read<ConsoleSession>("/auth/session"); }
 export function readClusters() { return read<Cluster[]>("/clusters"); }
+
+export function readTasks(cluster: string, query: TaskListQuery = {}): Promise<TaskPage> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  const suffix = params.size ? `?${params.toString()}` : "";
+  return read<TaskPage>(`${clusterPrefix(cluster)}/tasks${suffix}`);
+}
+
+export function readTaskDetail(cluster: string, id: string): Promise<TaskDetail> {
+  return read<TaskDetail>(`${clusterPrefix(cluster)}/tasks/${encodeURIComponent(id)}`);
+}
 
 export function readKubeResources(cluster: string): Promise<ApiResource[]> {
   return read<ApiResource[]>(`${clusterPrefix(cluster)}/resources`);

@@ -1,13 +1,20 @@
 use serde::Deserialize;
-use sqlx::FromRow;
 use sqlx::types::Json;
+use sqlx::{FromRow, Postgres, QueryBuilder};
 use std::collections::BTreeMap;
 
 use crate::mutations::SchedulerSettings;
-use platform_application::{StoreError, simulation::Snapshot};
+use platform_application::{
+    StoreError,
+    simulation::Snapshot,
+    task_queries::{
+        TaskAllocation, TaskAttempt, TaskCursorValue, TaskDetail, TaskListItem, TaskListPage,
+        TaskListQuery, TaskSortField, TaskSortOrder, TaskTransition,
+    },
+};
 use platform_domain::{
     cluster::{AcceleratorCapacity, NodeCapacity, NodeLocation},
-    task::{QueueEstimate, TaskId},
+    task::{QueueEstimate, Task, TaskId},
 };
 use platform_scheduler::{
     estimator::{EstimatorSettings, RunningTaskPrediction, RuntimeSample, estimate_start_time},
@@ -152,6 +159,420 @@ pub(crate) async fn snapshot(
         nodes,
         queue_estimates,
     })
+}
+
+#[derive(FromRow)]
+struct TaskListRow {
+    task: Json<TaskRow>,
+    created_at_ms: i64,
+    created_at_micros: i64,
+}
+
+pub(crate) async fn list_tasks(
+    pool: &PgPool,
+    settings: SchedulerSettings,
+    query: TaskListQuery,
+) -> Result<TaskListPage, StoreError> {
+    if !(1..=100).contains(&query.limit)
+        || query.status.as_deref().is_some_and(|status| {
+            !matches!(
+                status,
+                "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELED" | "FAILED"
+            )
+        })
+    {
+        return Err(StoreError::InvalidTaskQuery);
+    }
+    let cursor = query
+        .decode_cursor()
+        .map_err(|_| StoreError::InvalidTaskQuery)?;
+    let mut sql = QueryBuilder::<Postgres>::new(
+        "SELECT to_jsonb(t) AS task,
+                floor(extract(epoch FROM t.created_at) * 1000)::BIGINT AS created_at_ms,
+                floor(extract(epoch FROM t.created_at) * 1000000)::BIGINT AS created_at_micros
+         FROM tasks t WHERE TRUE",
+    );
+    if let Some(status) = &query.status {
+        sql.push(" AND t.status = ").push_bind(status);
+    }
+    if let Some(name) = &query.name {
+        sql.push(" AND POSITION(lower(")
+            .push_bind(name.trim())
+            .push(" ) IN lower(t.name)) > 0");
+    }
+    if let Some(node_id) = &query.node_id {
+        sql.push(" AND t.assigned_node_id = ").push_bind(node_id);
+    }
+    if let Some(resource_name) = &query.resource_name {
+        sql.push(" AND COALESCE(t.allocated_resource_name, t.resource_name) = ")
+            .push_bind(resource_name);
+    }
+    if let Some(model) = &query.model {
+        sql.push(" AND COALESCE(t.allocated_model, t.accelerator_model) = ")
+            .push_bind(model);
+    }
+    if let Some(created_after_ms) = query.created_after_ms {
+        sql.push(" AND t.created_at >= TIMESTAMPTZ 'epoch' + ")
+            .push_bind(created_after_ms)
+            .push("::BIGINT * interval '1 millisecond'");
+    }
+    if let Some(created_before_ms) = query.created_before_ms {
+        sql.push(" AND t.created_at <= TIMESTAMPTZ 'epoch' + ")
+            .push_bind(created_before_ms)
+            .push("::BIGINT * interval '1 millisecond'");
+    }
+    if let Some(cursor) = cursor {
+        let operator = query.order.comparison();
+        match (&cursor.value, query.sort) {
+            (TaskCursorValue::TimestampMicros(value), TaskSortField::CreatedAt) => {
+                sql.push(" AND (t.created_at, t.id) ")
+                    .push(operator)
+                    .push(" (TIMESTAMPTZ 'epoch' + ")
+                    .push_bind(*value)
+                    .push("::BIGINT * interval '1 microsecond', ")
+                    .push_bind(cursor.id)
+                    .push(")");
+            }
+            (TaskCursorValue::Integer(value), TaskSortField::Priority) => {
+                sql.push(" AND (t.priority, t.id) ")
+                    .push(operator)
+                    .push(" (")
+                    .push_bind(*value)
+                    .push("::SMALLINT, ")
+                    .push_bind(cursor.id)
+                    .push(")");
+            }
+            (TaskCursorValue::Integer(value), TaskSortField::GpuCount) => {
+                sql.push(" AND (t.gpu_count, t.id) ")
+                    .push(operator)
+                    .push(" (")
+                    .push_bind(*value)
+                    .push("::SMALLINT, ")
+                    .push_bind(cursor.id)
+                    .push(")");
+            }
+            (TaskCursorValue::Text(value), TaskSortField::Status) => {
+                sql.push(" AND (t.status, t.id) ")
+                    .push(operator)
+                    .push(" (")
+                    .push_bind(value.clone())
+                    .push("::TEXT, ")
+                    .push_bind(cursor.id)
+                    .push(")");
+            }
+            (TaskCursorValue::Text(value), TaskSortField::Name) => {
+                sql.push(" AND (t.name, t.id) ")
+                    .push(operator)
+                    .push(" (")
+                    .push_bind(value.clone())
+                    .push("::TEXT, ")
+                    .push_bind(cursor.id)
+                    .push(")");
+            }
+            _ => return Err(StoreError::InvalidTaskQuery),
+        }
+    }
+    let column = match query.sort {
+        TaskSortField::CreatedAt => "t.created_at",
+        TaskSortField::Priority => "t.priority",
+        TaskSortField::GpuCount => "t.gpu_count",
+        TaskSortField::Status => "t.status",
+        TaskSortField::Name => "t.name",
+    };
+    let direction = match query.order {
+        TaskSortOrder::Asc => "ASC",
+        TaskSortOrder::Desc => "DESC",
+    };
+    sql.push(" ORDER BY ")
+        .push(column)
+        .push(" ")
+        .push(direction)
+        .push(", t.id ")
+        .push(direction)
+        .push(" LIMIT ")
+        .push_bind(i64::from(query.limit) + 1);
+
+    let rows = sql
+        .build_query_as::<TaskListRow>()
+        .fetch_all(pool)
+        .await
+        .map_err(database_error)?;
+    let mut items = rows
+        .into_iter()
+        .map(|row| {
+            Ok((
+                TaskListItem {
+                    task: Task::try_from(row.task.0)?,
+                    created_at_ms: row.created_at_ms,
+                    queue_estimate: None,
+                },
+                row.created_at_micros,
+            ))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let has_more = items.len() > usize::from(query.limit);
+    if has_more {
+        items.pop();
+    }
+    let next_cursor = if has_more {
+        items.last().map(|(item, created_at_micros)| {
+            let value = match query.sort {
+                TaskSortField::CreatedAt => TaskCursorValue::TimestampMicros(*created_at_micros),
+                TaskSortField::Priority => TaskCursorValue::Integer(i64::from(item.task.priority)),
+                TaskSortField::GpuCount => TaskCursorValue::Integer(i64::from(item.task.gpu_count)),
+                TaskSortField::Status => {
+                    TaskCursorValue::Text(status_name(item.task.status).into())
+                }
+                TaskSortField::Name => TaskCursorValue::Text(item.task.name.clone()),
+            };
+            query.encode_cursor(value, item.task.id.as_uuid())
+        })
+    } else {
+        None
+    };
+
+    let target_ids = items
+        .iter()
+        .filter(|(item, _)| item.task.status == platform_domain::task::TaskStatus::Queued)
+        .map(|(item, _)| item.task.id)
+        .collect::<std::collections::HashSet<_>>();
+    if !target_ids.is_empty() {
+        let nodes = node_capacities(pool).await?;
+        let estimates = estimate_queue_for(pool, settings, &nodes, &target_ids).await?;
+        for (item, _) in &mut items {
+            item.queue_estimate = estimates.get(&item.task.id.to_string()).copied();
+        }
+    }
+    Ok(TaskListPage {
+        items: items.into_iter().map(|(item, _)| item).collect(),
+        next_cursor,
+    })
+}
+
+#[derive(FromRow)]
+struct TaskDetailHead {
+    task: Json<TaskRow>,
+    created_at_ms: i64,
+    node_id: Option<String>,
+    resource_name: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(FromRow)]
+struct AllocationRow {
+    gpu_index: i16,
+}
+
+#[derive(FromRow)]
+struct TransitionRow {
+    from_status: Option<String>,
+    to_status: String,
+    changed_at_ms: i64,
+    node_id: Option<String>,
+    attempt_count: i32,
+    failure_reason: Option<String>,
+}
+
+#[derive(FromRow)]
+struct AttemptRow {
+    attempt: i32,
+    node_id: Option<String>,
+    started_at_ms: i64,
+    ended_at_ms: Option<i64>,
+    status: String,
+}
+
+pub(crate) async fn task_detail(
+    pool: &PgPool,
+    settings: SchedulerSettings,
+    id: TaskId,
+) -> Result<TaskDetail, StoreError> {
+    let head = sqlx::query_as::<_, TaskDetailHead>(
+        "SELECT to_jsonb(t) AS task,
+                floor(extract(epoch FROM t.created_at) * 1000)::BIGINT AS created_at_ms,
+                t.assigned_node_id AS node_id,
+                COALESCE(t.allocated_resource_name, t.resource_name) AS resource_name,
+                COALESCE(t.allocated_model, t.accelerator_model) AS model
+         FROM tasks t WHERE t.id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_optional(pool)
+    .await
+    .map_err(database_error)?
+    .ok_or(StoreError::NotFound)?;
+    let task = Task::try_from(head.task.0)?;
+    let allocations = sqlx::query_as::<_, AllocationRow>(
+        "SELECT gpu_index FROM simulated_gpus WHERE task_id = $1 ORDER BY gpu_index",
+    )
+    .bind(id.as_uuid())
+    .fetch_all(pool)
+    .await
+    .map_err(database_error)?
+    .into_iter()
+    .map(|row| u16::try_from(row.gpu_index).map_err(|_| StoreError::Invariant))
+    .collect::<Result<Vec<_>, _>>()?;
+    let transitions = sqlx::query_as::<_, TransitionRow>(
+        "SELECT from_status, to_status,
+                floor(extract(epoch FROM changed_at) * 1000)::BIGINT AS changed_at_ms,
+                node_id, attempt_count, failure_reason
+         FROM task_transitions WHERE task_id = $1 ORDER BY sequence",
+    )
+    .bind(id.as_uuid())
+    .fetch_all(pool)
+    .await
+    .map_err(database_error)?
+    .into_iter()
+    .map(|row| {
+        Ok(TaskTransition {
+            from_status: row.from_status.as_deref().map(parse_status).transpose()?,
+            to_status: parse_status(&row.to_status)?,
+            changed_at_ms: row.changed_at_ms,
+            node_id: row.node_id,
+            attempt: u16::try_from(row.attempt_count).map_err(|_| StoreError::Invariant)?,
+            failure_reason: row.failure_reason,
+        })
+    })
+    .collect::<Result<Vec<_>, StoreError>>()?;
+    let attempts = sqlx::query_as::<_, AttemptRow>(
+        "WITH history AS (
+             SELECT sequence, to_status, attempt_count, node_id, changed_at,
+                    lead(changed_at) OVER (ORDER BY sequence) AS ended_at,
+                    lead(to_status) OVER (ORDER BY sequence) AS next_status
+             FROM task_transitions WHERE task_id = $1
+         )
+         SELECT attempt_count AS attempt, node_id,
+                floor(extract(epoch FROM changed_at) * 1000)::BIGINT AS started_at_ms,
+                floor(extract(epoch FROM ended_at) * 1000)::BIGINT AS ended_at_ms,
+                COALESCE(next_status, 'RUNNING') AS status
+         FROM history WHERE to_status = 'RUNNING' ORDER BY sequence",
+    )
+    .bind(id.as_uuid())
+    .fetch_all(pool)
+    .await
+    .map_err(database_error)?
+    .into_iter()
+    .map(|row| {
+        Ok(TaskAttempt {
+            attempt: u16::try_from(row.attempt).map_err(|_| StoreError::Invariant)?,
+            node_id: row.node_id,
+            started_at_ms: row.started_at_ms,
+            ended_at_ms: row.ended_at_ms,
+            status: parse_status(&row.status)?,
+        })
+    })
+    .collect::<Result<Vec<_>, StoreError>>()?;
+
+    let queue_estimate = if task.status == platform_domain::task::TaskStatus::Queued {
+        let nodes = node_capacities(pool).await?;
+        let estimates =
+            estimate_queue_for(pool, settings, &nodes, &[task.id].into_iter().collect()).await?;
+        estimates.get(&task.id.to_string()).copied()
+    } else {
+        None
+    };
+    Ok(TaskDetail {
+        item: TaskListItem {
+            task,
+            created_at_ms: head.created_at_ms,
+            queue_estimate,
+        },
+        allocation: TaskAllocation {
+            node_id: head.node_id,
+            resource_name: head.resource_name,
+            model: head.model,
+            gpu_indices: allocations,
+        },
+        attempts,
+        transitions,
+    })
+}
+
+fn parse_status(value: &str) -> Result<platform_domain::task::TaskStatus, StoreError> {
+    use platform_domain::task::TaskStatus;
+    match value {
+        "QUEUED" => Ok(TaskStatus::Queued),
+        "RUNNING" => Ok(TaskStatus::Running),
+        "COMPLETED" => Ok(TaskStatus::Completed),
+        "CANCELED" => Ok(TaskStatus::Canceled),
+        "FAILED" => Ok(TaskStatus::Failed),
+        _ => Err(StoreError::Invariant),
+    }
+}
+
+fn status_name(status: platform_domain::task::TaskStatus) -> &'static str {
+    match status {
+        platform_domain::task::TaskStatus::Queued => "QUEUED",
+        platform_domain::task::TaskStatus::Running => "RUNNING",
+        platform_domain::task::TaskStatus::Completed => "COMPLETED",
+        platform_domain::task::TaskStatus::Canceled => "CANCELED",
+        platform_domain::task::TaskStatus::Failed => "FAILED",
+    }
+}
+
+async fn node_capacities(pool: &PgPool) -> Result<Vec<NodeCapacity>, StoreError> {
+    let (Json(rows),): (Json<Vec<NodeUsage>>,) = sqlx::query_as(
+        "WITH usage_by_node AS (
+             SELECT assigned_node_id, sum(gpu_count) AS allocated
+             FROM tasks WHERE status = 'RUNNING' GROUP BY assigned_node_id
+         ), node_usage AS (
+             SELECT nodes.id, nodes.active, nodes.capacity, coalesce(usage_by_node.allocated, 0) AS allocated,
+                    nodes.labels,
+                    coalesce((
+                      SELECT jsonb_agg(to_jsonb(pool) ORDER BY pool.resource_name, pool.model, pool.memory_mib)
+                      FROM (
+                        SELECT resource_name, model, memory_mib,
+                               count(*)::SMALLINT AS total,
+                               count(*) FILTER (WHERE task_id IS NOT NULL)::SMALLINT AS allocated,
+                               count(*) FILTER (WHERE task_id IS NULL)::SMALLINT AS free
+                        FROM simulated_gpus WHERE node_id = nodes.id
+                        GROUP BY resource_name, model, memory_mib
+                      ) pool
+                    ), '[]'::jsonb) AS accelerators,
+                    nodes.location_label, nodes.location_region, nodes.location_zone,
+                    nodes.latitude_microdegrees, nodes.longitude_microdegrees
+             FROM nodes LEFT JOIN usage_by_node ON usage_by_node.assigned_node_id = nodes.id
+             WHERE NOT nodes.removed
+         )
+         SELECT coalesce(jsonb_agg(to_jsonb(node_usage) ORDER BY id), '[]'::jsonb) FROM node_usage",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(database_error)?;
+    rows.into_iter()
+        .map(NodeCapacity::try_from)
+        .collect::<Result<Vec<_>, _>>()
+}
+
+async fn estimate_queue_for(
+    pool: &PgPool,
+    settings: SchedulerSettings,
+    nodes: &[NodeCapacity],
+    target_ids: &std::collections::HashSet<TaskId>,
+) -> Result<std::collections::HashMap<String, QueueEstimate>, StoreError> {
+    let (queue, running, history) = estimate_inputs(pool, settings).await?;
+    let estimate_settings = EstimatorSettings {
+        min_history_samples: usize::from(settings.queue_eta_min_history),
+        history_limit: usize::from(settings.queue_eta_history_limit),
+        fallback_runtime_ms: u64::from(settings.queue_eta_fallback_runtime_ms),
+        timed_execution_ms: settings.task_duration_ms.map(u64::from),
+    };
+    queue
+        .iter()
+        .filter(|task| target_ids.contains(&task.id))
+        .map(|task| {
+            let estimate = estimate_start_time(
+                task.id,
+                &queue,
+                nodes,
+                &running,
+                &history,
+                settings.policy,
+                estimate_settings,
+            )
+            .map_err(|_| StoreError::Invariant)?;
+            Ok((task.id.to_string(), estimate))
+        })
+        .collect()
 }
 
 #[derive(FromRow)]

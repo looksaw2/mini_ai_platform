@@ -8,6 +8,9 @@ export type TaskTableProps = {
   allowComplete?: boolean;
   readOnly?: boolean;
   onAction: (id: string, action: FinishAction) => void;
+  onDetail?: (id: string) => void;
+  sort?: { field: "created_at" | "priority" | "gpu_count" | "status" | "name"; order: "asc" | "desc" };
+  onSort?: (field: "created_at" | "priority" | "gpu_count" | "status" | "name") => void;
 };
 
 export const statusLabel = {
@@ -47,7 +50,7 @@ function formatEta(milliseconds: number | null): string {
   return `预计约 ${Math.ceil(milliseconds / 60_000)} 分钟后开始`;
 }
 
-export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnly = false }: TaskTableProps) {
+export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnly = false, onDetail, sort, onSort }: TaskTableProps) {
   if (tasks.length === 0) {
     return (
       <div className="rounded-xl border border-dashed border-line bg-canvas/50 py-9 text-center text-sm text-muted">
@@ -56,18 +59,24 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnl
     );
   }
   const cell = "px-4 py-3";
+  const heading = (label: string, field: NonNullable<TaskTableProps["sort"]>["field"]) => onSort ? (
+    <button type="button" className="inline-flex items-center gap-1 text-left hover:text-ink" aria-label={`按${label}排序`} onClick={() => onSort(field)}>
+      {label}{sort?.field === field ? (sort.order === "asc" ? " ↑" : " ↓") : ""}
+    </button>
+  ) : label;
   return (
     <div className="overflow-x-auto rounded-xl border border-line" tabIndex={0} role="region" aria-label="任务表格">
-      <table className="w-full min-w-[36rem] table-fixed text-left text-sm" aria-label="任务列表">
+      <table className="w-full min-w-[44rem] table-fixed text-left text-sm" aria-label="任务列表">
         <thead className="border-b border-line bg-canvas text-xs whitespace-nowrap text-muted">
           <tr>
-            <th className={`${cell} w-[32%]`}>任务名称</th>
+            <th className={`${cell} w-[32%]`}>{heading("任务名称", "name")}</th>
             <th className={cell}>类型</th>
-            <th className={cell}>GPU 卡数</th>
-            <th className={cell}>优先级</th>
-            <th className={cell}>状态</th>
+            <th className={cell}>{heading("GPU 卡数", "gpu_count")}</th>
+            <th className={cell}>{heading("优先级", "priority")}</th>
+            <th className={cell}>{heading("状态", "status")}</th>
             {allowComplete && <th className={cell}>当前节点</th>}
-            <th className={`${cell} w-28 text-right`}>操作</th>
+            <th className={cell}>{heading("创建时间", "created_at")}</th>
+            <th className={`${cell} w-40 text-right`}>操作</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-line">
@@ -96,7 +105,11 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnl
                 {task.last_reconciliation_error && <p className="mt-1 max-w-56 text-xs text-rose-700" title={task.last_reconciliation_error}>{task.last_reconciliation_error}</p>}
               </td>
               {allowComplete && <td className={`${cell} font-mono text-xs text-muted wrap-anywhere`}>{task.current_node ?? "未分配"}</td>}
-              <td className={cell}><TaskActions task={task} busy={busy} readOnly={readOnly} allowComplete={allowComplete} onAction={onAction} /></td>
+              <td className={`${cell} whitespace-nowrap text-xs text-muted`}>{task.created_at_ms === undefined ? "—" : new Date(task.created_at_ms).toLocaleString()}</td>
+              <td className={cell}><div className="flex items-center justify-end gap-1">
+                {onDetail && <button type="button" className="rounded-lg px-2 py-1 text-xs text-muted hover:bg-canvas hover:text-ink" aria-label="查看任务详情" onClick={() => onDetail(task.id)}>详情</button>}
+                <TaskActions task={task} busy={busy} readOnly={readOnly} allowComplete={allowComplete} onAction={onAction} />
+              </div></td>
             </tr>
           ))}
         </tbody>

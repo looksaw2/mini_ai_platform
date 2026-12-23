@@ -6,6 +6,7 @@ use platform_domain::{
 use std::collections::HashMap;
 
 use crate::StoreError;
+use crate::task_queries::{TaskDetail, TaskListPage, TaskListQuery};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndResult {
@@ -28,6 +29,8 @@ pub struct Snapshot {
 #[async_trait]
 pub trait SimulationStore: Send + Sync {
     async fn snapshot(&self) -> Result<Snapshot, StoreError>;
+    async fn list_tasks(&self, query: TaskListQuery) -> Result<TaskListPage, StoreError>;
+    async fn task_detail(&self, id: TaskId) -> Result<TaskDetail, StoreError>;
     async fn submit(&self, request: ValidatedSubmit) -> Result<Task, StoreError>;
     async fn submit_with_key(
         &self,

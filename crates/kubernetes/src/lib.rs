@@ -167,6 +167,44 @@ impl Kubernetes {
             )
             .bearer_auth(&self.token)
     }
+
+    async fn current_nodes(&self) -> Result<BTreeMap<Uuid, String>, BackendUnavailable> {
+        let path = format!("api/v1/namespaces/{}/pods", self.config.namespace);
+        let selector = "app.kubernetes.io/managed-by=mini-ai-platform";
+        let data = response_json(
+            self.request(Method::GET, &path)
+                .query(&[("labelSelector", selector)])
+                .send()
+                .await,
+        )
+        .await?;
+        let mut nodes = BTreeMap::<Uuid, std::collections::BTreeSet<String>>::new();
+        for pod in items(&data)? {
+            let id = pod["metadata"]["labels"]["mini-ai-platform-task"]
+                .as_str()
+                .and_then(|value| value.parse::<Uuid>().ok());
+            let node = pod["spec"]["nodeName"].as_str();
+            if let (Some(id), Some(node)) = (id, node) {
+                nodes.entry(id).or_default().insert(node.to_owned());
+            }
+        }
+        Ok(nodes
+            .into_iter()
+            .map(|(id, names)| (id, names.into_iter().collect::<Vec<_>>().join(",")))
+            .collect())
+    }
+}
+
+fn with_nodes(
+    mut jobs: BTreeMap<Uuid, LiveJob>,
+    nodes: BTreeMap<Uuid, String>,
+) -> BTreeMap<Uuid, LiveJob> {
+    for (id, node) in nodes {
+        if let Some(job) = jobs.get_mut(&id) {
+            job.current_node = Some(node);
+        }
+    }
+    jobs
 }
 
 #[async_trait]
@@ -269,7 +307,13 @@ impl JobBackend for Kubernetes {
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
-            return parse_gpu_workload(&response_json(Ok(response)).await?, id, kind).map(Some);
+            let mut live = parse_gpu_workload(&response_json(Ok(response)).await?, id, kind)?;
+            live.current_node = self
+                .current_nodes()
+                .await
+                .ok()
+                .and_then(|nodes| nodes.get(&id).cloned());
+            return Ok(Some(live));
         }
         let response = self
             .request(
@@ -283,7 +327,13 @@ impl JobBackend for Kubernetes {
             return Ok(None);
         }
         let job = response_json(Ok(response)).await?;
-        Ok(Some(parse_workload(&job, id, kind)?))
+        let mut live = parse_workload(&job, id, kind)?;
+        live.current_node = self
+            .current_nodes()
+            .await
+            .ok()
+            .and_then(|nodes| nodes.get(&id).cloned());
+        Ok(Some(live))
     }
 
     async fn create(&self, id: Uuid, spec: &WorkloadSpec) -> Result<LiveJob, BackendUnavailable> {
@@ -358,7 +408,8 @@ impl JobBackend for Kubernetes {
                     }
                 }
             }
-            return Ok(jobs);
+            let nodes = self.current_nodes().await.unwrap_or_default();
+            return Ok(with_nodes(jobs, nodes));
         }
         for kind in [WorkloadKind::Job, WorkloadKind::Deployment] {
             let manifest = response_json(
@@ -382,7 +433,8 @@ impl JobBackend for Kubernetes {
                 }
             }
         }
-        Ok(jobs)
+        let nodes = self.current_nodes().await.unwrap_or_default();
+        Ok(with_nodes(jobs, nodes))
     }
 
     async fn delete(
@@ -436,6 +488,28 @@ impl JobBackend for Kubernetes {
 
     fn prepare_manifest(&self, yaml: &str) -> Result<WorkloadSpec, ManifestError> {
         parse_manifest(yaml, &self.config.gpu_resource)
+    }
+
+    fn default_gpu_resource(&self) -> Option<String> {
+        Some(self.config.gpu_resource.clone())
+    }
+
+    async fn priority_class_value(&self, name: &str) -> Result<Option<i32>, BackendUnavailable> {
+        if !valid_resource_name(name) {
+            return Err(BackendUnavailable);
+        }
+        let response = self
+            .request(
+                Method::GET,
+                &format!("apis/scheduling.k8s.io/v1/priorityclasses/{name}"),
+            )
+            .send()
+            .await
+            .map_err(|_| BackendUnavailable)?;
+        let class = response_json(Ok(response)).await?;
+        Ok(class["value"]
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok()))
     }
 }
 
@@ -2098,6 +2172,7 @@ fn parse_workload(
         generation: resource["metadata"]["generation"].as_i64().unwrap_or(0),
         status: workload_status(resource, kind),
         deleting: !resource["metadata"]["deletionTimestamp"].is_null(),
+        current_node: None,
     })
 }
 
@@ -2159,6 +2234,7 @@ fn parse_gpu_workload(
             .unwrap_or_default(),
         status,
         deleting: !resource["metadata"]["deletionTimestamp"].is_null(),
+        current_node: None,
     })
 }
 
@@ -2269,11 +2345,22 @@ fn parse_manifest(yaml: &str, gpu_resource: &str) -> Result<WorkloadSpec, Manife
         .checked_mul(replicas)
         .filter(|count| *count <= i16::MAX as u64)
         .ok_or(ManifestError)? as u16;
+    let model = [
+        "nvidia.com/gpu.product",
+        "amd.com/gpu.model",
+        "accelerator-model",
+    ]
+    .iter()
+    .find_map(|key| pod_spec["nodeSelector"][*key].as_str().map(str::to_owned));
     Ok(WorkloadSpec {
         name: name.to_owned(),
         gpu_count,
         kind,
         manifest_yaml: Some(yaml.to_owned()),
+        resource_name: Some(gpu_resource.to_owned()),
+        model,
+        priority: 0,
+        priority_class_name: pod_spec["priorityClassName"].as_str().map(str::to_owned),
     })
 }
 
@@ -2576,6 +2663,54 @@ mod manifest_tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn priority_class_value_is_read_from_the_configured_cluster() {
+        use axum::{Json, Router, routing::get};
+        use std::future::IntoFuture;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/apis/scheduling.k8s.io/v1/priorityclasses/batch-high",
+            get(|| async { Json(json!({"value": 900})) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let backend = Kubernetes::new(
+            KubernetesConfig {
+                api_url: format!("http://{address}/").parse().unwrap(),
+                namespace: "training".into(),
+                gpu_resource: "nvidia.com/gpu".into(),
+                scheduler_name: None,
+                job_image: "trainer:v1".into(),
+                job_command: None,
+                job_args: None,
+                job_backoff_limit: 0,
+                gpu_workload_controller: false,
+                read_only: false,
+                node_locations: BTreeMap::new(),
+                resource_aliases: BTreeMap::new(),
+                resource_columns: BTreeMap::new(),
+                request_timeout: Duration::from_secs(2),
+            },
+            "test-token".into(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            backend.priority_class_value("batch-high").await.unwrap(),
+            Some(900)
+        );
+        assert!(
+            backend
+                .priority_class_value("not a valid name")
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
     #[test]
     fn cluster_scheduler_applies_to_forms_and_uploaded_workloads() {
         let config = |name: Option<&str>| KubernetesConfig {
@@ -2602,6 +2737,10 @@ mod manifest_tests {
             gpu_count: 1,
             kind: WorkloadKind::Job,
             manifest_yaml: None,
+            resource_name: Some("nvidia.com/gpu".into()),
+            model: None,
+            priority: 0,
+            priority_class_name: None,
         };
         let path = "/spec/template/spec/schedulerName";
         for name in [None, Some("batch.gpu-scheduler")] {
@@ -2611,11 +2750,17 @@ mod manifest_tests {
             for (version, kind) in [("batch/v1", "Job"), ("apps/v1", "Deployment")] {
                 let yaml = json!({
                     "apiVersion":version, "kind": kind, "metadata":{"name":"test"},
-                    "spec":{"template":{"spec":{"schedulerName":"submitted", "priorityClassName":"submitted-priority", "containers":[{
+                    "spec":{"template":{"spec":{"schedulerName":"submitted", "priorityClassName":"submitted-priority", "nodeSelector":{"nvidia.com/gpu.product":"A100"}, "containers":[{
                         "image":"trainer:v1", "name":"test", "resources":{"limits":{"nvidia.com/gpu":1}}
                     }]}}}
                 }).to_string();
                 let spec = backend.prepare_manifest(&yaml).unwrap();
+                assert_eq!(spec.resource_name.as_deref(), Some("nvidia.com/gpu"));
+                assert_eq!(spec.model.as_deref(), Some("A100"));
+                assert_eq!(
+                    spec.priority_class_name.as_deref(),
+                    Some("submitted-priority")
+                );
                 let managed = backend.workload_manifest(Uuid::nil(), &spec).unwrap();
                 assert_eq!(managed.pointer(path).unwrap(), name.unwrap_or("submitted"));
                 assert_eq!(
@@ -2856,6 +3001,10 @@ mod gpu_workload_api_tests {
             gpu_count: 2,
             kind: WorkloadKind::Job,
             manifest_yaml: Some(include_str!("../../../examples/kubernetes/gpu-job.yaml").into()),
+            resource_name: Some("nvidia.com/gpu".into()),
+            model: None,
+            priority: 0,
+            priority_class_name: None,
         }
     }
 

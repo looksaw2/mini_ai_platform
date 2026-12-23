@@ -25,6 +25,55 @@ export interface TaskView {
     confidence: "LOW" | "MEDIUM" | "HIGH";
     fallback_runtime_used: boolean;
   };
+  created_at_ms?: number;
+}
+
+export interface TaskListQuery {
+  status?: ApiTaskStatus;
+  name?: string;
+  node_id?: string;
+  resource_name?: string;
+  model?: string;
+  created_after?: string;
+  created_before?: string;
+  sort?: "created_at" | "priority" | "gpu_count" | "status" | "name";
+  order?: "asc" | "desc";
+  limit?: number;
+  cursor?: string;
+}
+
+export interface TaskPage {
+  items: TaskView[];
+  next_cursor: string | null;
+}
+
+export interface TaskDetail {
+  task: TaskView;
+  allocation: {
+    node_id: string | null;
+    resource_name: string | null;
+    model: string | null;
+    gpu_indices: number[];
+  };
+  attempts: {
+    attempt: number;
+    node_id: string | null;
+    started_at_ms: number;
+    ended_at_ms: number | null;
+    status: ApiTaskStatus;
+  }[];
+  transitions: {
+    from_status: ApiTaskStatus | null;
+    to_status: ApiTaskStatus;
+    changed_at_ms: number;
+    node_id: string | null;
+    attempt: number;
+    failure_reason: string | null;
+  }[];
+  kubernetes?: {
+    uid: string | null;
+    generation: number | null;
+  };
 }
 
 export interface NodeLocation {
