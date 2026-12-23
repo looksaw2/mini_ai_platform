@@ -3,12 +3,15 @@ use platform_domain::{
     cluster::{NodeCapacity, NodeId},
     task::TaskId,
 };
+use std::cmp::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueuedTask {
     pub id: TaskId,
     pub queue_seq: i64,
     pub gpu_count: u16,
+    pub priority: i16,
+    pub waited_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,14 +25,20 @@ pub fn plan_queue(queue: &[QueuedTask], nodes: &[NodeCapacity]) -> Vec<Placement
 }
 
 impl QueuePolicy {
-    pub fn sort(self, queue: &mut [QueuedTask]) {
-        queue.sort_unstable_by_key(|task| {
-            let priority = match self {
-                Self::StrictFifo | Self::Backfill => 0,
-                Self::SmallestFirst => task.gpu_count,
-                Self::LargestFirst => u16::MAX - task.gpu_count,
+    pub fn sort(self, queue: &mut [QueuedTask], aging_interval_ms: u64) {
+        debug_assert!(aging_interval_ms > 0);
+        queue.sort_unstable_by(|left, right| {
+            let effective = |task: &QueuedTask| {
+                i128::from(task.priority) + i128::from(task.waited_ms / aging_interval_ms)
             };
-            (priority, task.queue_seq)
+            effective(right)
+                .cmp(&effective(left))
+                .then_with(|| match self {
+                    Self::SmallestFirst => left.gpu_count.cmp(&right.gpu_count),
+                    Self::LargestFirst => right.gpu_count.cmp(&left.gpu_count),
+                    Self::Backfill | Self::StrictFifo => Ordering::Equal,
+                })
+                .then_with(|| left.queue_seq.cmp(&right.queue_seq))
         });
     }
 }
@@ -37,18 +46,41 @@ impl QueuePolicy {
 impl SchedulingPolicy {
     pub fn plan_queue(self, queue: &[QueuedTask], nodes: &[NodeCapacity]) -> Vec<Placement> {
         let mut order = queue.to_vec();
-        self.queue.sort(&mut order);
+        self.queue.sort(&mut order, self.priority_aging_interval_ms);
         let mut capacity = nodes.to_vec();
         let mut placements = Vec::new();
+        let mut reserved_nodes = Vec::<NodeId>::new();
 
         for task in order {
+            let unreserved = capacity
+                .iter()
+                .filter(|node| !reserved_nodes.contains(&node.id))
+                .cloned()
+                .collect::<Vec<_>>();
             let Some(node_id) = self
-                .candidates(&capacity, task.gpu_count)
+                .candidates(&unreserved, task.gpu_count)
                 .into_iter()
                 .next()
             else {
                 if self.queue == QueuePolicy::StrictFifo {
                     break;
+                }
+                if task.waited_ms >= self.max_backfill_wait_ms {
+                    let potential = unreserved
+                        .iter()
+                        .map(|node| NodeCapacity {
+                            allocated: 0,
+                            free: node.total,
+                            ..node.clone()
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(node_id) = self
+                        .candidates(&potential, task.gpu_count)
+                        .into_iter()
+                        .next()
+                    {
+                        reserved_nodes.push(node_id);
+                    }
                 }
                 continue;
             };
@@ -96,6 +128,8 @@ mod tests {
             id: TaskId::new(),
             queue_seq,
             gpu_count,
+            priority: 0,
+            waited_ms: 0,
         }
     }
 
@@ -120,6 +154,7 @@ mod tests {
                             queue,
                             tie_break,
                             gpu_order,
+                            ..SchedulingPolicy::default()
                         };
                         let plan = policy.plan_queue(
                             &[third, fragmented, second, first],
@@ -209,6 +244,72 @@ mod tests {
                     node_id: "node-b".parse().unwrap()
                 },
             ],
+        );
+    }
+
+    #[test]
+    fn aging_promotes_old_task_over_new_arrivals() {
+        let mut old = item(1, 1);
+        old.priority = -5;
+        old.waited_ms = 360_000;
+        let new = item(2, 1);
+        let mut queue = [new, old];
+        QueuePolicy::Backfill.sort(&mut queue, 60_000);
+        assert_eq!(
+            queue.iter().map(|task| task.id).collect::<Vec<_>>(),
+            [old.id, new.id]
+        );
+    }
+
+    #[test]
+    fn priority_ties_keep_queue_sequence() {
+        let mut later = item(8, 1);
+        later.priority = 2;
+        let mut earlier = item(3, 1);
+        earlier.priority = 1;
+        earlier.waited_ms = 60_000;
+        let mut queue = [later, earlier];
+        QueuePolicy::Backfill.sort(&mut queue, 60_000);
+        assert_eq!(
+            queue.iter().map(|task| task.id).collect::<Vec<_>>(),
+            [earlier.id, later.id]
+        );
+    }
+
+    #[test]
+    fn strict_fifo_respects_priority_then_stops() {
+        let blocked = item(1, 4);
+        let mut first = item(2, 1);
+        first.priority = 5;
+        let plan = SchedulingPolicy {
+            queue: QueuePolicy::StrictFifo,
+            ..SchedulingPolicy::default()
+        }
+        .plan_queue(&[blocked, first], &[empty_b()]);
+        assert_eq!(
+            plan.iter().map(|item| item.task_id).collect::<Vec<_>>(),
+            [first.id]
+        );
+    }
+
+    #[test]
+    fn aged_backfill_reserves_one_node_without_blocking_other_nodes() {
+        let mut aged = item(1, 4);
+        aged.waited_ms = 300_000;
+        let younger = item(2, 1);
+        let partial_a = NodeCapacity {
+            allocated: 2,
+            free: 2,
+            ..full_a()
+        };
+        let plan =
+            SchedulingPolicy::default().plan_queue(&[aged, younger], &[partial_a, empty_b()]);
+        assert_eq!(
+            plan,
+            [Placement {
+                task_id: younger.id,
+                node_id: "node-b".parse().unwrap()
+            }]
         );
     }
 }

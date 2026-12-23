@@ -17,8 +17,10 @@ cargo run --locked -p mini_ai_platform
 |---|---|---|
 | `SCHEDULER_PLACEMENT_STRATEGY` | `best_fit` | `best_fit` 优先空闲卡最少且足够的节点，保留大块空闲容量。 `first_fit` 按节点名选首个可用节点。 `worst_fit` 优先空闲卡最多的节点，可分散请求，也容易留下碎片。 |
 | `SCHEDULER_TIE_BREAK` | `name_asc` | `name_asc` 或 `name_desc`。决定同分节点的名字顺序，也决定 First Fit 的扫描顺序。 |
-| `SCHEDULER_QUEUE_POLICY` | `backfill` | `backfill` 按受理序号扫描，放不下的留在原位，继续后面的任务。 `strict_fifo` 遇到阻塞即停。 `smallest_first`、`largest_first` 先按卡数升序或降序，再按受理序号，允许跳过放不下的任务。 |
+| `SCHEDULER_QUEUE_POLICY` | `backfill` | 所有策略先按有效优先级降序。优先级相同时，`backfill` 按受理序号扫描，放不下的任务保留并继续检查后续任务；`strict_fifo` 遇到首个不适配任务就停止；`smallest_first`、`largest_first` 再按卡数升序或降序。每种策略最后都按受理序号稳定打破平局。 |
 | `SCHEDULER_GPU_ORDER` | `lowest_first` | `lowest_first` 或 `highest_first`，决定模拟卡索引的分配和节点调整后的重排顺序。 |
+| `SCHEDULER_PRIORITY_AGING_INTERVAL_MS` | `60000` | 正整数毫秒。任务每等待一个间隔，有效优先级增加 1；有效优先级相同再应用队列策略，最后按 `queue_seq` 保持先来先服务。 |
+| `SCHEDULER_MAX_BACKFILL_WAIT_MS` | `300000` | 正整数毫秒。backfill/大小优先队列中的任务达到该等待时间仍无法放置时，调度器为它保留一个可满足整卡数的节点；后续任务仍可使用其他节点。 |
 | `SCHEDULER_CONCURRENCY_STRATEGY` | `node` | `global`、`node`、`gpu` 分别按集群、节点、GPU 槽位协调。详见[并发方案](scheduler-concurrency.md)。 |
 | `SCHEDULER_RECONCILE_INTERVAL_MS` | `100` | 正整数毫秒。控制锁竞争后的队列重试及到期检查。全局锁配合手动完成时只需启动和写入时调度。 |
 | `SIM_EXECUTION_MODE` | `manual` | `manual` 手动完成或取消。 `timed` 还会自动完成到期任务。模拟 Job 和 Deployment 都遵循这一约定。 |
@@ -31,7 +33,9 @@ cargo run --locked -p mini_ai_platform
 ## 一致性与取舍
 
 - 多个副本必须使用一致的配置。变更政策时先暂停写入并停止旧副本，统一配置后启动新副本。不要让两套不同的调度器同时处理一个 schema。启动会重新扫描等待任务，已运行任务不因策略变更而迁移或抢占。
-- 严格 FIFO 通过独占 `scheduler_guard` 协调受理和调度，包括 `node` 与 `gpu` 模式。这样后来的事务无法越过一个已取得受理序号、尚未提交的任务。代价是同一模拟集群内的写入串行，而且即使后面的任务放得下也可能闲置 GPU。其他策略在细粒度模式下按当前可见的队列和可锁定的槽位选点，锁争用时可能延迟或改变选点。持续的小任务或大任务可能让另一类任务等待很久，尚无等待时间上限。
+- 有效优先级按 `priority + floor(wait_ms / SCHEDULER_PRIORITY_AGING_INTERVAL_MS)` 计算。例：priority `-5` 的任务等了 6 分钟，在默认 1 分钟 aging 下有效优先级为 `1`，会排在刚提交、priority 为 `0` 的任务之前；同分仍按 `queue_seq`。
+- 超龄 backfill 轨迹（由 `aged_backfill_reserves_a_node_for_an_older_large_task` 集成测试验证）：`node-a` 的 4 卡和 `node-b` 的 2 卡先被运行任务占满；一个 3 卡任务等待超过 5 分钟，后面又来了一个 1 卡任务。释放 `node-b` 后，3 卡任务暂时放不下并保留 `node-a`，1 卡任务分到 `node-b`；释放 `node-a` 后，3 卡任务可在单节点运行。小任务没有占掉大任务唯一可满足的节点。
+- 严格 FIFO 通过独占 `scheduler_guard` 协调受理和调度，包括 `node` 与 `gpu` 模式。这样后来的事务无法越过一个已取得受理序号、尚未提交的任务。代价是同一模拟集群内的写入串行，而且即使后面的任务放得下也可能闲置 GPU。其他策略在细粒度模式下按当前可见的队列和可锁定的槽位选点，锁争用时可能延迟或改变选点。优先级老化会逐步提升等待任务的队列顺序，超龄 backfill 会为任务保留一个可满足整卡需求的节点；这些机制无法保证在没有整卡容量释放或任务申请超过所有单节点容量时启动。
 - 定时模式用 PostgreSQL 的时间记录 `tasks.auto_complete_at`，副本重启不会重置它。各副本用同一套任务行锁和终态检查执行到期操作，状态变化、清除截止时间、释放槽位和补位在同一个事务中提交。改为手动模式会停止检查已有截止时间，切回定时模式时恢复检查。修改时长只影响之后开始运行的任务。手动模式下已运行且没有截止时间的任务仍需人工结束。
 - 模拟任务把每 Pod 卡数乘以并行数作为单节点整卡需求。单节点足额、不超分、非法输入拒绝、终态不可反转、幂等重放和权限检查始终生效。真实 Kubernetes 按 Pod 调度，管理员可通过 `KUBE_CLUSTERS_JSON` 中的 `scheduler_name` 指定现有调度器，见[集群接入](kubernetes.md)。真实 GPU 使用情况不能从模拟槽位推算。
 

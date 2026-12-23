@@ -65,6 +65,7 @@ impl AppConfig {
                 variable: "SCHEDULER_CONCURRENCY_STRATEGY",
                 reason: "expected global, node or gpu",
             })?;
+        let number = |name, default| numeric_setting(read(name), name, default);
         let policy = platform_scheduler::SchedulingPolicy {
             placement: policy_setting(
                 &read,
@@ -86,8 +87,15 @@ impl AppConfig {
                 "SCHEDULER_GPU_ORDER",
                 "expected lowest_first or highest_first",
             )?,
+            priority_aging_interval_ms: u64::from(number(
+                "SCHEDULER_PRIORITY_AGING_INTERVAL_MS",
+                platform_scheduler::DEFAULT_PRIORITY_AGING_INTERVAL_MS as u32,
+            )?),
+            max_backfill_wait_ms: u64::from(number(
+                "SCHEDULER_MAX_BACKFILL_WAIT_MS",
+                platform_scheduler::DEFAULT_MAX_BACKFILL_WAIT_MS as u32,
+            )?),
         };
-        let number = |name, default| numeric_setting(read(name), name, default);
         let duration_ms = number("SIM_TASK_DURATION_MS", 60_000)?;
         let task_duration_ms = match read("SIM_EXECUTION_MODE").as_deref() {
             None | Some("manual") => None,
@@ -391,6 +399,31 @@ mod tests {
         assert_eq!(
             load(Some("unknown")).err().unwrap().to_string(),
             "SCHEDULER_CONCURRENCY_STRATEGY: expected global, node or gpu"
+        );
+    }
+
+    #[test]
+    fn priority_aging_settings_are_positive_environment_values() {
+        let load = |interval: &str, maximum_wait: &str| {
+            AppConfig::load(|name| match name {
+                "DATABASE_URL" => Some("postgres://user@db.example:5432/demo".into()),
+                "DB_SCHEMA" => Some("example".into()),
+                "BIND_ADDR" => Some("127.0.0.1:0".into()),
+                "SCHEDULER_PRIORITY_AGING_INTERVAL_MS" => Some(interval.into()),
+                "SCHEDULER_MAX_BACKFILL_WAIT_MS" => Some(maximum_wait.into()),
+                _ => None,
+            })
+        };
+        let config = load("12000", "90000").unwrap();
+        assert_eq!(config.scheduler.policy.priority_aging_interval_ms, 12_000);
+        assert_eq!(config.scheduler.policy.max_backfill_wait_ms, 90_000);
+        assert_eq!(
+            load("0", "90000").err().unwrap().to_string(),
+            "SCHEDULER_PRIORITY_AGING_INTERVAL_MS: expected a positive integer"
+        );
+        assert_eq!(
+            load("12000", "0").err().unwrap().to_string(),
+            "SCHEDULER_MAX_BACKFILL_WAIT_MS: expected a positive integer"
         );
     }
 }

@@ -77,11 +77,19 @@ it("selects configured clusters from the sidebar and isolates displayed snapshot
     { ...simulation, id: "local-lab", label: "实验室模拟" },
     { id: "eks-prod", label: "训练 EKS", kind: "kubernetes", provider: "aws", region: "us-east-1" },
   ];
-  const fetch = vi.fn()
-    .mockResolvedValueOnce(Response.json({ enabled: true, user: { username: "tester", admin: true } }))
-    .mockResolvedValueOnce(Response.json(configured))
-    .mockResolvedValueOnce(Response.json(overview(original)))
-    .mockResolvedValueOnce(Response.json({ nodes: [{ name: "eks-worker", total: 8 }], tasks: [] }));
+  const fetch = vi.fn((input: RequestInfo | URL) => {
+    const path = String(input);
+    if (path === "/api/v1/auth/session") {
+      return Promise.resolve(Response.json({ enabled: true, user: { username: "tester", admin: true } }));
+    }
+    if (path === "/api/v1/clusters") return Promise.resolve(Response.json(configured));
+    if (path === "/api/v1/clusters/local-lab/overview") return Promise.resolve(Response.json(overview(original)));
+    if (path === "/api/v1/clusters/eks-prod/resources") return Promise.resolve(Response.json([]));
+    if (path === "/api/v1/clusters/eks-prod/overview") {
+      return Promise.resolve(Response.json({ nodes: [{ name: "eks-worker", total: 8 }], tasks: [] }));
+    }
+    return Promise.reject(new Error(`Unexpected request: ${path}`));
+  });
   vi.stubGlobal("fetch", fetch);
   render(<App />);
   await screen.findByText("训练甲");
@@ -91,7 +99,8 @@ it("selects configured clusters from the sidebar and isolates displayed snapshot
   expect(screen.queryByText("管理模拟节点")).toBeNull();
   expect(screen.getByText("AWS / us-east-1")).toBeTruthy();
   expect(fetch.mock.calls.map(([path]) => path)).toEqual([
-    "/api/v1/auth/session", "/api/v1/clusters", "/api/v1/clusters/local-lab/overview", "/api/v1/clusters/eks-prod/overview",
+    "/api/v1/auth/session", "/api/v1/clusters", "/api/v1/clusters/local-lab/overview",
+    "/api/v1/clusters/eks-prod/resources", "/api/v1/clusters/eks-prod/overview",
   ]);
 });
 

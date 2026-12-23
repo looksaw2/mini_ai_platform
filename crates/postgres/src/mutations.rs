@@ -110,7 +110,12 @@ impl PgStore {
         let schedulable: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1 FROM tasks WHERE status = 'QUEUED'
-                   AND (NOT $1 OR queue_seq = (SELECT min(queue_seq) FROM tasks WHERE status = 'QUEUED'))
+                   AND (NOT $1 OR id = (
+                       SELECT id FROM tasks WHERE status = 'QUEUED'
+                       ORDER BY priority + floor(
+                           extract(epoch FROM (statement_timestamp() - queued_at)) * 1000 / $2
+                       ) DESC, queue_seq ASC LIMIT 1
+                   ))
                    AND gpu_count <= (
                       SELECT count(*) FROM simulated_gpus g JOIN nodes n ON g.node_id = n.id
                       WHERE n.active AND g.task_id IS NULL
@@ -119,6 +124,7 @@ impl PgStore {
              )",
         )
         .bind(self.settings.policy.queue == QueuePolicy::StrictFifo)
+        .bind(self.settings.policy.priority_aging_interval_ms as i64)
         .fetch_one(&self.pool)
         .await
         .map_err(database_error)?;
@@ -465,10 +471,11 @@ async fn insert_task(
         ));
     }
     let id = TaskId::new();
-    sqlx::query("INSERT INTO tasks (id, name, gpu_count, status) VALUES ($1, $2, $3, 'QUEUED')")
+    sqlx::query("INSERT INTO tasks (id, name, gpu_count, priority, status) VALUES ($1, $2, $3, $4, 'QUEUED')")
         .bind(id.as_uuid())
         .bind(request.name)
         .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
+        .bind(request.priority)
         .execute(&mut *connection)
         .await
         .map_err(database_error)?;
@@ -506,6 +513,7 @@ pub(super) struct TaskRow {
     id: Uuid,
     name: String,
     gpu_count: i16,
+    priority: i16,
     queue_seq: i64,
     status: String,
     assigned_node_id: Option<String>,
@@ -529,6 +537,7 @@ impl TryFrom<TaskRow> for Task {
                 .gpu_count
                 .try_into()
                 .map_err(|_| StoreError::Invariant)?,
+            priority: row.priority,
             queue_seq: row.queue_seq,
             status,
             assigned_node_id: row
@@ -546,7 +555,7 @@ impl TryFrom<TaskRow> for Task {
 
 async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
     sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1",
+        "SELECT id, name, gpu_count, priority, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1",
     )
     .bind(id.as_uuid())
     .fetch_optional(connection)
@@ -558,7 +567,7 @@ async fn read_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, St
 
 async fn lock_task(connection: &mut PgConnection, id: TaskId) -> Result<Task, StoreError> {
     sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1 FOR UPDATE",
+        "SELECT id, name, gpu_count, priority, queue_seq, status, assigned_node_id FROM tasks WHERE id = $1 FOR UPDATE",
     )
     .bind(id.as_uuid())
     .fetch_optional(&mut *connection)
@@ -589,7 +598,7 @@ async fn schedule_pending(
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
     let tasks = sqlx::query_as::<_, TaskRow>(
-        "SELECT id, name, gpu_count, queue_seq, status, assigned_node_id
+        "SELECT id, name, gpu_count, priority, queue_seq, status, assigned_node_id
          FROM tasks WHERE status IN ('QUEUED', 'RUNNING')",
     )
     .fetch_all(&mut *connection)
@@ -598,15 +607,7 @@ async fn schedule_pending(
     .into_iter()
     .map(Task::try_from)
     .collect::<Result<Vec<_>, _>>()?;
-    let queue = tasks
-        .iter()
-        .filter(|task| task.status == TaskStatus::Queued)
-        .map(|task| QueuedTask {
-            id: task.id,
-            queue_seq: task.queue_seq,
-            gpu_count: task.gpu_count,
-        })
-        .collect::<Vec<_>>();
+    let queue = pending_tasks(connection, settings.policy).await?;
     let capacities = node_capacities(&nodes, &tasks).map_err(|_| StoreError::Invariant)?;
 
     for placement in settings.policy.plan_queue(&queue, &capacities) {
@@ -626,40 +627,95 @@ async fn schedule_pending_fine_grained(
     connection: &mut PgConnection,
     settings: SchedulerSettings,
 ) -> Result<(), StoreError> {
-    let rows: Vec<(Uuid, i16, i64)> =
-        sqlx::query_as("SELECT id, gpu_count, queue_seq FROM tasks WHERE status = 'QUEUED'")
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(database_error)?;
-    let mut queue = rows
-        .into_iter()
-        .map(|(id, count, queue_seq)| {
-            Ok(QueuedTask {
-                id: id.into(),
-                gpu_count: count.try_into().map_err(|_| StoreError::Invariant)?,
-                queue_seq,
-            })
-        })
-        .collect::<Result<Vec<_>, StoreError>>()?;
-    settings.policy.queue.sort(&mut queue);
+    let queue = pending_tasks(connection, settings.policy).await?;
+    let mut capacities = available_capacities(connection).await?;
+    let mut reserved_nodes = Vec::<NodeId>::new();
     for task in queue {
-        let capacities = available_capacities(connection).await?;
         let mut placed = false;
-        for node_id in settings.policy.candidates(&capacities, task.gpu_count) {
+        let unreserved = capacities
+            .iter()
+            .filter(|node| !reserved_nodes.contains(&node.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        for node_id in settings.policy.candidates(&unreserved, task.gpu_count) {
             let placement = Placement {
                 task_id: task.id,
                 node_id,
             };
             if place_task(connection, placement, task.gpu_count, settings).await? {
                 placed = true;
+                capacities = available_capacities(connection).await?;
                 break;
             }
         }
         if !placed && settings.policy.queue == QueuePolicy::StrictFifo {
             break;
         }
+        if !placed && task.waited_ms >= settings.policy.max_backfill_wait_ms {
+            let potential = unreserved
+                .iter()
+                .map(|node| NodeCapacity {
+                    allocated: 0,
+                    free: node.total,
+                    ..node.clone()
+                })
+                .collect::<Vec<_>>();
+            if let Some(node_id) = settings
+                .policy
+                .candidates(&potential, task.gpu_count)
+                .into_iter()
+                .next()
+            {
+                reserved_nodes.push(node_id);
+            }
+        }
     }
     Ok(())
+}
+
+#[derive(FromRow)]
+struct PendingTaskRow {
+    id: Uuid,
+    gpu_count: i16,
+    queue_seq: i64,
+    priority: i16,
+    waited_ms: i64,
+}
+
+async fn pending_tasks(
+    connection: &mut PgConnection,
+    policy: SchedulingPolicy,
+) -> Result<Vec<QueuedTask>, StoreError> {
+    let rows = sqlx::query_as::<_, PendingTaskRow>(
+        "SELECT id, gpu_count, queue_seq, priority,
+                GREATEST(0, floor(extract(epoch FROM (statement_timestamp() - queued_at)) * 1000))::BIGINT AS waited_ms
+         FROM tasks WHERE status = 'QUEUED'",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(database_error)?;
+    let mut queue = rows
+        .into_iter()
+        .map(|row| {
+            Ok(QueuedTask {
+                id: row.id.into(),
+                gpu_count: row
+                    .gpu_count
+                    .try_into()
+                    .map_err(|_| StoreError::Invariant)?,
+                queue_seq: row.queue_seq,
+                priority: row.priority,
+                waited_ms: row
+                    .waited_ms
+                    .try_into()
+                    .map_err(|_| StoreError::Invariant)?,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    policy
+        .queue
+        .sort(&mut queue, policy.priority_aging_interval_ms);
+    Ok(queue)
 }
 
 async fn available_capacities(

@@ -149,6 +149,7 @@ mod capacity_tests {
             id: TaskId::new(),
             name: "任务".into(),
             gpu_count,
+            priority: 0,
             queue_seq: 1,
             status,
             assigned_node_id: node,

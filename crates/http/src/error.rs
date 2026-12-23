@@ -31,6 +31,7 @@ pub(super) enum ApiErrorCode {
     ResourceNotFound,
     InvalidName,
     InvalidGpuCount,
+    InvalidPriority,
     InvalidManifest,
     GpuRequestExceedsNode,
     ServiceUnavailable,
@@ -92,6 +93,10 @@ impl From<InputError> for ApiError {
             InputError::InvalidGpuCount => {
                 (ApiErrorCode::InvalidGpuCount, "GPU 卡数必须为正整数。")
             }
+            InputError::InvalidPriority => (
+                ApiErrorCode::InvalidPriority,
+                "任务优先级必须是 -100 到 100 之间的整数。",
+            ),
             InputError::GpuRequestExceedsNode => (
                 ApiErrorCode::GpuRequestExceedsNode,
                 "申请的 GPU 卡数超过单节点容量。",

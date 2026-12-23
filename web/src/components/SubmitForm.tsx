@@ -1,10 +1,11 @@
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { ArrowRight } from "lucide-react";
+import { readKubePriorityClasses } from "../api";
 import { Button, fieldClass } from "./ui/Controls";
 import { Notice } from "./ui/Notice";
 
-export type SubmitInput = { name: string; gpu_count: number } | { manifest_yaml: string };
+export type SubmitInput = { name: string; gpu_count: number; priority: number } | { manifest_yaml: string; priority_class_name?: string };
 
 const exampleJob = `apiVersion: batch/v1
 kind: Job
@@ -43,8 +44,9 @@ spec:
             limits:
               nvidia.com/gpu: 1`;
 
-export function SubmitForm({ busy, readOnly = false, gpuResource = "nvidia.com/gpu", workloadMode = "simulation", hasKubernetesCluster = false, onSelectKubernetes, onSubmit }: {
+export function SubmitForm({ busy, cluster, readOnly = false, gpuResource = "nvidia.com/gpu", workloadMode = "simulation", hasKubernetesCluster = false, onSelectKubernetes, onSubmit }: {
   busy: boolean;
+  cluster?: string;
   readOnly?: boolean;
   gpuResource?: string;
   workloadMode?: "simulation" | "kubernetes";
@@ -56,12 +58,31 @@ export function SubmitForm({ busy, readOnly = false, gpuResource = "nvidia.com/g
   const countId = useId();
   const [name, setName] = useState("");
   const [count, setCount] = useState("1");
+  const [priority, setPriority] = useState("0");
+  const [priorityClasses, setPriorityClasses] = useState<string[]>([]);
+  const [priorityClassesLoading, setPriorityClassesLoading] = useState(false);
+  const [priorityClassName, setPriorityClassName] = useState("");
   const [yaml, setYaml] = useState("");
   const [yamlFileName, setYamlFileName] = useState("");
   const [mode, setMode] = useState<"form" | "yaml">("form");
   const [error, setError] = useState("");
   const yamlFileInput = useRef<HTMLInputElement>(null);
   const disabled = busy || readOnly;
+
+  useEffect(() => {
+    if (workloadMode !== "kubernetes" || !cluster) {
+      setPriorityClasses([]);
+      setPriorityClassName("");
+      return;
+    }
+    let active = true;
+    setPriorityClassesLoading(true);
+    void readKubePriorityClasses(cluster)
+      .then((classes) => { if (active) setPriorityClasses(classes); })
+      .catch(() => { if (active) setPriorityClasses([]); })
+      .finally(() => { if (active) setPriorityClassesLoading(false); });
+    return () => { active = false; };
+  }, [cluster, workloadMode]);
 
   async function loadYamlFile(file?: File) {
     if (!file) return;
@@ -100,11 +121,12 @@ export function SubmitForm({ busy, readOnly = false, gpuResource = "nvidia.com/g
         return;
       }
       setError("");
-      onSubmit({ manifest_yaml: yaml });
+      onSubmit({ manifest_yaml: yaml, ...(priorityClassName ? { priority_class_name: priorityClassName } : {}) });
       return;
     }
     const label = name.trim();
     const cards = Number(count);
+    const taskPriority = Number(priority);
     if (!label) {
       setError("请输入任务名称。");
       return;
@@ -113,8 +135,12 @@ export function SubmitForm({ busy, readOnly = false, gpuResource = "nvidia.com/g
       setError("GPU 卡数必须为正整数。");
       return;
     }
+    if (!Number.isInteger(taskPriority) || taskPriority < -100 || taskPriority > 100) {
+      setError("优先级必须是 -100 到 100 之间的整数。");
+      return;
+    }
     setError("");
-    onSubmit({ name: label, gpu_count: cards });
+    onSubmit({ name: label, gpu_count: cards, priority: taskPriority });
   }
 
   return (
@@ -144,6 +170,14 @@ export function SubmitForm({ busy, readOnly = false, gpuResource = "nvidia.com/g
       </div>
       {mode === "yaml" ? (
         <div className="space-y-3">
+          {workloadMode === "kubernetes" && <label className="grid gap-1.5 text-sm font-medium">
+            PriorityClass
+            <select aria-label="PriorityClass" className={fieldClass} value={priorityClassName} onChange={(event) => setPriorityClassName(event.target.value)} disabled={disabled || priorityClassesLoading}>
+              <option value="">使用 YAML 中的设置 / 集群默认值</option>
+              {priorityClasses.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+            <span className="text-xs font-normal text-muted">{priorityClassesLoading ? "正在读取目标集群的 PriorityClass…" : priorityClasses.length ? "选择后会写入 Pod 模板的 priorityClassName。" : "集群未发现可列出的 PriorityClass；可在 YAML 中自行指定。"}</span>
+          </label>}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-canvas/65 p-3">
             <div className="min-w-0">
               <p className="text-sm font-medium">上传 YAML 文件，或粘贴到下方</p>
@@ -191,6 +225,12 @@ export function SubmitForm({ busy, readOnly = false, gpuResource = "nvidia.com/g
         <input className={fieldClass} id={countId} type="number" min={1} step={1} value={count}
           onChange={(event) => setCount(event.target.value)} required />
       </label>
+      {workloadMode === "simulation" && <label className="grid gap-1.5 text-sm font-medium" htmlFor={nameId + "-priority"}>
+        优先级
+        <input aria-label="优先级" className={fieldClass} id={nameId + "-priority"} type="number" min={-100} max={100} step={1} value={priority}
+          onChange={(event) => setPriority(event.target.value)} />
+        <span className="text-xs font-normal text-muted">范围 -100 到 100；等待越久，有效优先级逐步提高。</span>
+      </label>}
         </>
       )}
       <Button type="submit" disabled={disabled} className="w-full">{mode === "yaml" ? "提交 YAML" : "提交任务"} <ArrowRight aria-hidden="true" className="size-4" /></Button>

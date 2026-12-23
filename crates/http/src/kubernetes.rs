@@ -78,6 +78,8 @@ struct Task {
     kind: &'static str,
     status: &'static str,
     current_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority_class_name: Option<String>,
 }
 
 impl From<JobView> for Task {
@@ -101,6 +103,7 @@ impl From<JobView> for Task {
             },
             status,
             current_node: None,
+            priority_class_name: job.priority_class_name,
         }
     }
 }
@@ -172,6 +175,7 @@ pub(super) struct Submission {
     name: Option<String>,
     gpu_count: Option<i64>,
     manifest_yaml: Option<String>,
+    priority_class_name: Option<String>,
     request_id: Uuid,
 }
 
@@ -194,8 +198,14 @@ pub(super) async fn submit(
     super::kubernetes_console::ensure_writable(read_only)?;
     let workloads = workloads(&state, &id, &user)?;
     let (task, created) = match (input.manifest_yaml, input.name, input.gpu_count) {
-        (Some(yaml), None, None) => workloads.submit_yaml(&yaml, input.request_id).await?,
-        (None, name, gpu_count) => {
+        (Some(yaml), None, None) => {
+            let yaml = match input.priority_class_name.as_deref() {
+                Some(priority_class_name) => apply_priority_class(&yaml, priority_class_name)?,
+                None => yaml,
+            };
+            workloads.submit_yaml(&yaml, input.request_id).await?
+        }
+        (None, name, gpu_count) if input.priority_class_name.is_none() => {
             workloads
                 .submit(
                     &name.unwrap_or_default(),
@@ -212,6 +222,39 @@ pub(super) async fn submit(
         StatusCode::OK
     };
     Ok((status, Json(Submitted { task: task.into() })))
+}
+
+fn apply_priority_class(yaml: &str, priority_class_name: &str) -> Result<String, ApiError> {
+    if priority_class_name.is_empty()
+        || priority_class_name.len() > 253
+        || !priority_class_name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
+        || !priority_class_name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !priority_class_name
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return Err(JobError::InvalidManifest.into());
+    }
+    let value: yaml_serde::Value =
+        yaml_serde::from_str(yaml).map_err(|_| JobError::InvalidManifest)?;
+    let mut manifest = serde_json::to_value(value).map_err(|_| JobError::InvalidManifest)?;
+    let pod_spec = manifest
+        .get_mut("spec")
+        .and_then(|spec| spec.get_mut("template"))
+        .and_then(|template| template.get_mut("spec"))
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(JobError::InvalidManifest)?;
+    pod_spec.insert(
+        "priorityClassName".into(),
+        serde_json::Value::String(priority_class_name.to_owned()),
+    );
+    yaml_serde::to_string(&manifest).map_err(|_| JobError::InvalidManifest.into())
 }
 
 #[derive(Serialize)]
@@ -241,4 +284,31 @@ pub(super) async fn cancel(
         task: task.into(),
         outcome,
     }))
+}
+
+#[cfg(test)]
+mod priority_class_tests {
+    use super::apply_priority_class;
+
+    #[test]
+    fn selected_priority_class_is_written_to_pod_template() {
+        let yaml = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: train\nspec:\n  template:\n    spec:\n      restartPolicy: Never\n      containers: []\n";
+        let rendered = match apply_priority_class(yaml, "high-priority") {
+            Ok(rendered) => rendered,
+            Err(_) => panic!("valid priority class should be inserted into a valid pod template"),
+        };
+        let value: yaml_serde::Value = yaml_serde::from_str(&rendered).unwrap();
+        let value = serde_json::to_value(value).unwrap();
+        assert_eq!(
+            value["spec"]["template"]["spec"]["priorityClassName"],
+            "high-priority"
+        );
+        assert!(value["metadata"]["priorityClassName"].is_null());
+    }
+
+    #[test]
+    fn selected_priority_class_rejects_invalid_name() {
+        let yaml = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: train\nspec:\n  template:\n    spec: {}\n";
+        assert!(apply_priority_class(yaml, "Bad Class").is_err());
+    }
 }

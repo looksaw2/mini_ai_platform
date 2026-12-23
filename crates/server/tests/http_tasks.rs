@@ -46,12 +46,258 @@ async fn submit_reports_running_or_queued() {
             assert!(uuid::Uuid::parse_str(task["id"].as_str().unwrap()).is_ok());
             assert_eq!(task["name"], "训练");
             assert_eq!(task["gpu_count"], count);
+            assert_eq!(task["priority"], 0);
             assert_eq!(task["status"], status);
             assert_eq!(task["current_node"], node);
         }
         server.abort();
     })
     .await;
+}
+
+#[tokio::test]
+async fn task_priority_schedules_higher_priority_first_after_capacity_release() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool).await;
+        let client = reqwest::Client::new();
+
+        let occupying_a = client
+            .post(&url)
+            .json(&json!({"name":"occupying A", "gpu_count":4}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let occupying_b = client
+            .post(&url)
+            .json(&json!({"name":"occupying B", "gpu_count":2}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(occupying_a["task"]["status"], "RUNNING");
+        assert_eq!(occupying_a["task"]["current_node"], "node-a");
+        let low = client
+            .post(&url)
+            .json(&json!({"name":"older low priority", "gpu_count":1, "priority":-5}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let high = client
+            .post(&url)
+            .json(&json!({"name":"newer high priority", "gpu_count":2, "priority":5}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(low["task"]["status"], "QUEUED");
+        assert_eq!(high["task"]["status"], "QUEUED");
+
+        let released = client
+            .post(format!(
+                "{url}/{}/complete",
+                occupying_b["task"]["id"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(released.status(), StatusCode::OK);
+
+        let snapshot = client
+            .get(format!("{}/overview", url.trim_end_matches("/tasks")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(snapshot.status(), StatusCode::OK);
+        let snapshot = snapshot.json::<Value>().await.unwrap();
+        let tasks = snapshot["tasks"].as_array().unwrap();
+        let low = tasks
+            .iter()
+            .find(|task| task["id"] == low["task"]["id"])
+            .unwrap();
+        let high = tasks
+            .iter()
+            .find(|task| task["id"] == high["task"]["id"])
+            .unwrap();
+        assert_eq!(high["status"], "RUNNING");
+        assert_eq!(high["current_node"], "node-b");
+        assert_eq!(low["status"], "QUEUED");
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cluster_scoped_simulation_submission_accepts_cli_priority_and_replays() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let cluster_tasks = format!(
+            "{}/clusters/simulation/tasks",
+            url.trim_end_matches("/tasks")
+        );
+        let client = reqwest::Client::new();
+        let first = client
+            .post(&cluster_tasks)
+            .header("Idempotency-Key", "cli-priority-submit")
+            .json(&json!({"name":"CLI task", "gpu_count":1, "priority":8}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = first.json::<Value>().await.unwrap();
+        assert_eq!(first["task"]["priority"], 8);
+        let replay = client
+            .post(&cluster_tasks)
+            .header("Idempotency-Key", "cli-priority-submit")
+            .json(&json!({"name":"CLI task", "gpu_count":1, "priority":8}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        assert_eq!(
+            replay.json::<Value>().await.unwrap()["task"]["id"],
+            first["task"]["id"]
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn submit_rejects_priority_outside_supported_range_without_writes() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let response = reqwest::Client::new()
+            .post(&url)
+            .json(&json!({"name":"invalid priority", "gpu_count":1, "priority":101}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_PRIORITY");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn priority_migration_defaults_existing_shape_and_enforces_database_range() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tasks (id, name, gpu_count, status) VALUES ($1, 'legacy task', 1, 'QUEUED')")
+            .bind(uuid::Uuid::new_v4())
+            .execute(&pool).await.unwrap();
+        let (priority, queued_at_present): (i16, bool) = sqlx::query_as(
+            "SELECT priority, queued_at IS NOT NULL FROM tasks WHERE name = 'legacy task'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(priority, 0);
+        assert!(queued_at_present);
+        let invalid = sqlx::query(
+            "INSERT INTO tasks (id, name, gpu_count, priority, status) VALUES ($1, 'invalid priority', 1, 101, 'QUEUED')",
+        ).bind(uuid::Uuid::new_v4()).execute(&pool).await;
+        assert!(invalid.is_err(), "PostgreSQL must reject priority outside -100..=100");
+    }).await;
+}
+
+#[tokio::test]
+async fn aged_backfill_reserves_a_node_for_an_older_large_task() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let occupying_b = client
+            .post(&url)
+            .json(&json!({"name":"occupying B", "gpu_count":2}))
+            .send().await.unwrap().json::<Value>().await.unwrap();
+        let occupying_a = client
+            .post(&url)
+            .json(&json!({"name":"occupying A", "gpu_count":4}))
+            .send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(occupying_b["task"]["current_node"], "node-b");
+        assert_eq!(occupying_a["task"]["current_node"], "node-a");
+        let aged = client.post(&url)
+            .json(&json!({"name":"aged three GPU task", "gpu_count":3}))
+            .send().await.unwrap().json::<Value>().await.unwrap();
+        let younger = client.post(&url)
+            .json(&json!({"name":"younger one GPU task", "gpu_count":1}))
+            .send().await.unwrap().json::<Value>().await.unwrap();
+        let aged_id = aged["task"]["id"].as_str().unwrap();
+        sqlx::query("UPDATE tasks SET queued_at = statement_timestamp() - interval '6 minutes' WHERE id = $1")
+            .bind(uuid::Uuid::parse_str(aged_id).unwrap())
+            .execute(&pool).await.unwrap();
+        let wait_ms: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM (statement_timestamp() - queued_at)) * 1000)::BIGINT FROM tasks WHERE id = $1")
+            .bind(uuid::Uuid::parse_str(aged_id).unwrap()).fetch_one(&pool).await.unwrap();
+        assert!(wait_ms >= 300_000, "queued age must exceed the backfill reservation limit: {wait_ms}");
+        let response = client.post(format!("{url}/{}/complete", occupying_b["task"]["id"].as_str().unwrap()))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let overview = client.get(format!("{}/overview", url.trim_end_matches("/tasks")))
+            .send().await.unwrap().json::<Value>().await.unwrap();
+        let tasks = overview["tasks"].as_array().unwrap();
+        let aged = tasks.iter().find(|task| task["id"] == aged["task"]["id"]).unwrap();
+        let younger = tasks.iter().find(|task| task["id"] == younger["task"]["id"]).unwrap();
+        assert_eq!(aged["status"], "QUEUED");
+        assert_eq!(younger["status"], "RUNNING");
+        assert_eq!(younger["current_node"], "node-b");
+        client
+            .post(format!(
+                "{url}/{}/complete",
+                occupying_a["task"]["id"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap();
+        let overview = client
+            .get(format!("{}/overview", url.trim_end_matches("/tasks")))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let aged = overview["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"] == aged["id"])
+            .unwrap();
+        assert_eq!(aged["status"], "RUNNING");
+        assert_eq!(aged["current_node"], "node-a");
+        server.abort();
+    }).await;
 }
 
 #[tokio::test]
@@ -95,6 +341,11 @@ async fn submit_reports_input_errors_without_writes() {
                 r#"{"name":"训练","gpu_count":5}"#,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "GPU_REQUEST_EXCEEDS_NODE",
+            ),
+            (
+                r#"{"name":"训练","gpu_count":1,"priority":1.5}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_PRIORITY",
             ),
         ] {
             let response = client
@@ -300,6 +551,44 @@ async fn idempotency_rejects_different_body_without_creating_task() {
             ids,
             [uuid::Uuid::parse_str(original["task"]["id"].as_str().unwrap()).unwrap()]
         );
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotency_key_conflicts_when_priority_changes() {
+    with_database(|database_url, schema| async move {
+        let pool = store::connect(database_url.parse().unwrap(), &schema)
+            .await
+            .unwrap();
+        let (url, server) = serve(pool.clone()).await;
+        let client = reqwest::Client::new();
+        let first = client
+            .post(&url)
+            .header("Idempotency-Key", "priority-change")
+            .json(&json!({"name":"train", "gpu_count":1, "priority":0}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let second = client
+            .post(&url)
+            .header("Idempotency-Key", "priority-change")
+            .json(&json!({"name":"train", "gpu_count":1, "priority":1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            second.json::<Value>().await.unwrap()["error"]["code"],
+            "IDEMPOTENCY_KEY_CONFLICT"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
         server.abort();
     })
     .await;

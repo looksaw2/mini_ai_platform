@@ -2312,13 +2312,19 @@ mod manifest_tests {
             for (version, kind) in [("batch/v1", "Job"), ("apps/v1", "Deployment")] {
                 let yaml = json!({
                     "apiVersion":version, "kind": kind, "metadata":{"name":"test"},
-                    "spec":{"template":{"spec":{"schedulerName":"submitted", "containers":[{
+                    "spec":{"template":{"spec":{"schedulerName":"submitted", "priorityClassName":"submitted-priority", "containers":[{
                         "image":"trainer:v1", "name":"test", "resources":{"limits":{"nvidia.com/gpu":1}}
                     }]}}}
                 }).to_string();
                 let spec = backend.prepare_manifest(&yaml).unwrap();
                 let managed = backend.workload_manifest(Uuid::nil(), &spec).unwrap();
                 assert_eq!(managed.pointer(path).unwrap(), name.unwrap_or("submitted"));
+                assert_eq!(
+                    managed
+                        .pointer("/spec/template/spec/priorityClassName")
+                        .unwrap(),
+                    "submitted-priority"
+                );
                 assert!(managed.pointer("/spec/template/spec/nodeName").is_none());
             }
         }

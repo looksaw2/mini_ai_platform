@@ -14,7 +14,7 @@ use platform_application::{
 };
 use platform_domain::task::{
     EndDecision, FinishAction, MAX_GPU_COUNT, Task, TaskId, TaskStatus, ValidatedSubmit,
-    validate_submit,
+    validate_submit_with_priority,
 };
 use std::sync::Arc;
 
@@ -32,6 +32,7 @@ pub(super) struct TaskView {
     id: String,
     name: String,
     gpu_count: u16,
+    priority: i16,
     status: ApiTaskStatus,
     current_node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,6 +46,7 @@ impl From<Task> for TaskView {
             id: task.id.to_string(),
             name: task.name,
             gpu_count: task.gpu_count,
+            priority: task.priority,
             status: match task.status {
                 TaskStatus::Queued => ApiTaskStatus::Queued,
                 TaskStatus::Running => ApiTaskStatus::Running,
@@ -118,13 +120,18 @@ fn submission_key(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
 
 fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSubmit, StoreError> {
     let object = value.as_object().ok_or(StoreError::InvalidSubmissionJson)?;
+    let priority = match object.get("priority") {
+        None => 0,
+        Some(value) => value.as_i64().unwrap_or(i64::MAX),
+    };
     if let Some(manifest) = object.get("manifest_yaml") {
         if object.contains_key("name") || object.contains_key("gpu_count") {
             return Err(StoreError::InvalidSubmissionJson);
         }
         let manifest = manifest.as_str().ok_or(StoreError::InvalidManifest)?;
         let (name, count) = parse_simulation_manifest(manifest, resource)?;
-        return validate_submit(&name, count, MAX_GPU_COUNT).map_err(StoreError::InvalidSubmission);
+        return validate_submit_with_priority(&name, count, MAX_GPU_COUNT, priority)
+            .map_err(StoreError::InvalidSubmission);
     }
     // Missing or wrongly typed fields use the domain's invalid empty/zero inputs.
     // This keeps the name-before-count validation order for malformed field pairs.
@@ -136,7 +143,8 @@ fn parse_submission(value: &Value, resource: Option<&str>) -> Result<ValidatedSu
         .get("gpu_count")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    validate_submit(name, count, MAX_GPU_COUNT).map_err(StoreError::InvalidSubmission)
+    validate_submit_with_priority(name, count, MAX_GPU_COUNT, priority)
+        .map_err(StoreError::InvalidSubmission)
 }
 
 fn parse_simulation_manifest(
