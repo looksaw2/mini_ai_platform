@@ -1,25 +1,22 @@
-# 本地候选与人工审批
+# 主线实现与 PR 状态
 
-各行是本地可复查的候选，不代表远端 PR 或人工批准。测试和提交归属见[实施证据索引](implementation-evidence.md)。
+当前实现以 GitHub `main` 为准。原题 M0–M9 基线已经在 M10 开始前进入主线；后续各项按 PR 独立验收并由用户逐 PR 审批。状态链接指向 GitHub 的最终记录。
 
-| 节点 | 本地分支 | 候选提交 | 直接前置 | 本节点验收证据 | 人工审批 |
-|---|---|---|---|---|---|
-| M0 | `codex/plan/baseline` | `98d75389417141327cc0045a81e97f54c8623fc3` | 初始主线 | v0.2、模块规格及审查样表 | 待审 |
-| M1 | `codex/feat/domain` | `fbe437e7deaa9961b3a0d696573da88febd85c46` | M0 | 领域校验与资源单测 | 待审 |
-| M2 | `codex/feat/job-service` | `14ca5ae2611efbb1f7e3a62f5cb2e1db69f291c9` | M1 | Best Fit、候选和队列单测 | 待审 |
-| M3 | `codex/feat/job-service` | `14ca5ae2611efbb1f7e3a62f5cb2e1db69f291c9` | M1 | SQL 约束、回滚、重放 | 待审 |
-| M4 | `codex/feat/job-service` | `14ca5ae2611efbb1f7e3a62f5cb2e1db69f291c9` | M1 | 真实 HTTP、T9a/T9b 双模式、后端 T12a 和 T12b | 待审 |
-| M5 | `codex/feat/console` | `4a263a4093a363a463278e1048afad8c036d7a34` | M2–M4 | Web T12a、组件与真实浏览器 | 待审 |
-| M6 | `codex/feat/console` | `4a263a4093a363a463278e1048afad8c036d7a34` | M2–M4 | 核心验收与跨模块复验 | 待审 |
-| M7 | `codex/docs/kubernetes` | `972352af2a93d269e113ed6633f2af1ea55d6c6e` | M0 | 设计五问、离线清单检查 | 待审 |
-| M10 | `codex/implement/m10-console-clusters` | `0cdc8a212727a654d5779ed8e269bbee4956afc3` | M2–M7（已在 main） | [PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)；Keycloak + kind 浏览器验收、CLI、Rust/Web 测试与构建，见[复验记录](verification.md#m10-用户追加范围复验) | 已随 `2c18d5a` 合入 `0f447a7` |
+| 范围 | PR | 状态与证据 |
+|---|---:|---|
+| M0–M9 原题基线 | — | 已在 M10 的基线 `471b321` 上；各阶段测试记录见[复验记录](verification.md)与[实施验收索引](implementation-evidence.md)。M8 原选做分支的测试已迁入当前 workspace，见 PR #15。 |
+| M10 YAML、CLI、集群和地点 | [#1](https://github.com/looksaw2/mini_ai_platform/pull/1) | 已合入 `main`；合并提交 `0f447a7`。 |
+| 并发策略与部署验收 | [#2](https://github.com/looksaw2/mini_ai_platform/pull/2) | 已合入 `main`；环境变量选择调度锁策略并补充 Compose、双进程和 kind 验收。 |
+| Kubernetes Web/CLI 核心控制台 | [#3](https://github.com/looksaw2/mini_ai_platform/pull/3) | 已合入 `main`；资源浏览、工作负载操作和 CLI 验收记录见 `verification.md`。 |
+| M11 优先级与老化 | [#4](https://github.com/looksaw2/mini_ai_platform/pull/4) | 已合入 `main`。 |
+| M12 异构 GPU 清单与调度策略 | [#5](https://github.com/looksaw2/mini_ai_platform/pull/5) | 已合入 `main`。 |
+| M13 PostgreSQL outbox 与多副本协调 | [#6](https://github.com/looksaw2/mini_ai_platform/pull/6) | 已合入 `main`。 |
+| M14 `GpuWorkload` CRD 与控制器 | [#7](https://github.com/looksaw2/mini_ai_platform/pull/7) | 已合入 `main`。 |
+| M15 节点故障恢复 | [#8](https://github.com/looksaw2/mini_ai_platform/pull/8) | 已合入 `main`。 |
+| M16 排队原因与 ETA | [#10](https://github.com/looksaw2/mini_ai_platform/pull/10) | 已合入 `main`。 |
+| M17 任务筛选、分页和详情 | [#11](https://github.com/looksaw2/mini_ai_platform/pull/11) | 已合入 `main`。 |
+| M18 健康检查与 Prometheus 指标 | [#13](https://github.com/looksaw2/mini_ai_platform/pull/13) | 已合入 `main`；Controller 的真实 kind Service scrape 在 M19 集成验收中通过。 |
+| M19 开放挑战集成验收 | [#14](https://github.com/looksaw2/mini_ai_platform/pull/14) | 已合入 `main`；该 PR head 的 GitHub Actions 5/5 检查通过，覆盖完整 Compose、kind、CLI/Web、Controller、节点故障和 Chaos Mesh 验收。 |
+| M8 进程重启与混合负载回归 | [#15](https://github.com/looksaw2/mini_ai_platform/pull/15) | 本 PR 迁入当前 workspace 并通过本地 PostgreSQL 验收；GitHub 合并状态和检查以链接为准。 |
 
-M9 的历史本地候选为 `codex/docs/handoff`，该分支的复验结果见[分支复验记录](verification.md#分支候选复验)。M8 在 M6 后由用户决定是否纳入。M10 由用户后来追加，独立分支从 `471b321` 的 main 基线创建，代码提交已推送至 `origin` 并建立[草稿 PR #1](https://github.com/looksaw2/mini_ai_platform/pull/1)。表中 SHA 保留原实现记录，后续修正和发布工作流已随 `2c18d5a` 合入 `main`。
-
-本轮候选 `codex/configurable-platform-policies` 包含已有并发方案 `094d552` 和部署清单 `8882b87`。选点和队列扩展沿用 M2–M6 的模块职责，Kubernetes 调度器配置沿用 M10。新候选的合并仍需逐 PR 人工审批。复验见[策略对比与浏览器流程](scheduling-policies.md)。
-
-## 审阅与签收记录
-
-每个 PR 提交审阅前填入实际远端链接、完整候选 SHA、直接前置的合并 SHA 和当前候选的验证记录。批准或退回由用户填写并绑定同一 SHA。若候选变更影响已审内容，重新运行受影响的用例并提交新候选审批。
-
-M9 至少等待 M5–M6 和 M7 的 PR 合入。用户选做 M8 时追加其合并 SHA 和证据；最终交付纳入 M10 时，还须核对 M10 当前候选。最终交付回读以交付 SHA 为准，历史 PR 的测试结果用于追溯。
+依赖关系保持原模块编号：M11 → M12 → M13 → M14 → M15 → M16 → M17 → M18 → M19；M8 是原题的独立 P1 验收，不重排 M0–M19。最终每项结果及剩余限制见[交付清单](handoff.md)。
