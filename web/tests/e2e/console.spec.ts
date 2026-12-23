@@ -117,7 +117,7 @@ test("simulated cluster uploads Deployment YAML, allocates GPUs and replays once
   const cluster = "simulation";
   await signIn(page, required("E2E_ADMIN_USERNAME"), required("E2E_ADMIN_PASSWORD"));
   await page.getByRole("combobox", { name: "集群", exact: true }).selectOption(cluster);
-  const yaml = `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: mock-deployment\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: server\n          image: ${required("CI_JOB_IMAGE")}\n          resources:\n            limits:\n              nvidia.com/gpu: 1\n`;
+  const yaml = `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: mock-deployment\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: server\n          image: ${required("CI_JOB_IMAGE")}\n          resources:\n            limits:\n              ${required("E2E_GPU_RESOURCE")}: 1\n`;
   await page.getByRole("tab", { name: "YAML" }).click();
   await uploadWorkload(page, "mock-deployment.yml", yaml);
   const submitted = page.waitForResponse(response =>
