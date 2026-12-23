@@ -9,13 +9,33 @@ use platform_application::{
     },
     task_queries::{TaskListQuery, TaskSortField, TaskSortOrder},
 };
-use platform_http::{Cluster, ClusterKind, RouterConfig};
+use platform_http::{
+    Cluster, ClusterKind, HealthConfig, MetricsSource, ReadinessProbe, RouterConfig,
+};
 use platform_kubernetes::{Kubernetes, KubernetesConfig};
 use platform_postgres::{self as store, PgJobs};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinHandle};
 use url::Url;
 use uuid::Uuid;
+
+struct AlwaysReady;
+
+#[async_trait::async_trait]
+impl ReadinessProbe for AlwaysReady {
+    async fn database_ready(&self) -> bool {
+        true
+    }
+}
+
+struct EmptyMetrics;
+
+#[async_trait::async_trait]
+impl MetricsSource for EmptyMetrics {
+    async fn snapshot(&self) -> Result<platform_application::metrics::PlatformMetricsSnapshot, ()> {
+        Ok(Default::default())
+    }
+}
 
 async fn serve(app: axum::Router) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind(std::env::var("TEST_BIND_ADDR").expect("set TEST_BIND_ADDR"))
@@ -249,6 +269,13 @@ async fn kubernetes_task_list_and_detail_routes_require_a_session() {
             }],
             legacy_cluster: None,
             simulation_resource: None,
+            health: HealthConfig::new(
+                Arc::new(AlwaysReady),
+                Arc::new(EmptyMetrics),
+                true,
+                "/metrics".into(),
+                32,
+            ),
         });
         let (base, server) = serve(app).await;
         let client = reqwest::Client::new();
