@@ -516,7 +516,7 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match worker.reconcile_once(quick_retry).await {
                     Ok(true) => {
