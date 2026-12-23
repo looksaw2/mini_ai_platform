@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::{env, future::Future};
+use std::{env, future::Future, time::Duration};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -20,6 +20,25 @@ where
         .await
         .expect("create unique test schema");
     let result = tokio::spawn(test(url, schema.clone())).await;
+    let application_name_prefix = format!("{schema}_");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE left(application_name, char_length($1)) = $1",
+            )
+            .bind(&application_name_prefix)
+            .fetch_one(&admin)
+            .await
+            .expect("check for remaining API test database sessions");
+            if active == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("API test database sessions should exit before dropping the test schema");
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&admin)
         .await
