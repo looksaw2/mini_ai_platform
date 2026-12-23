@@ -84,7 +84,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Add priority to simulated submission/read DTOs, CLI submit flags, and Web form; preserve idempotency conflict semantics when priority differs for a reused key. For Kubernetes, add a discovered `PriorityClass` selector to Web/CLI and test that YAML `priorityClassName` survives render, submit, and readback.
 - [x] Implement effective-priority ordering and aged-backfill node reservation with checked integer/time arithmetic and deterministic tie-breaking; reject zero aging/maximum-wait settings at startup.
 - [x] Run focused scheduler, acceptance, concurrency, CLI, and Web tests; then rerun `cargo test --locked --workspace -- --test-threads=1`, `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `npm --prefix web run test -- --run`, and `npm --prefix web run build`.
-- [x] Commit and open the M11 PR with queue-order examples and a starvation trace; do not merge before user approval.
+- [x] Commit and merge M11 through PR #4 after the user's manual approval; retain queue-order examples and starvation trace.
 
 ### Task 2: M12 — Heterogeneous GPU inventory, constraints, and scheduler comparison
 
@@ -100,7 +100,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Add Web node editor and task form controls for resource/model/labels; add matching CLI flags; show discovered real-cluster accelerator resources separately from simulated inventory.
 - [x] Extend seeded workload traces to homogeneous, heterogeneous, fragmented, and mixed-size arrivals. Report utilization, makespan, queue-wait p50/p95/max, starvation count, and write throughput for every placement/queue policy combination.
 - [x] Run Rust acceptance/concurrency, Web component/e2e tests, manifest parser tests, and the isolated 10-node/64-client benchmark with fixed seeds; store raw result files and environment metadata.
-- [ ] Commit and manually review M12 before M13 begins its dependent integration.
+- [x] Commit and merge M12 through PR #5 after manual review; M13 was based on that approved dependency.
 
 ### Task 3: M13 — Durable Kubernetes intents and restart-safe reconciliation
 
@@ -115,7 +115,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Route create/delete intents through the worker; preserve request idempotency, stable object names, and UID preconditions on every replay.
 - [x] Add a reconciler that observes Kubernetes UID/generation/status, applies conditional monotonic updates, and records observation time and actionable errors.
 - [x] Run PostgreSQL multi-worker/lease tests, the full Rust HTTP concurrency suite, and isolated kind acceptance with two independent worker instances and forced lease expiry at create/delete boundaries.
-- [x] Document eventual convergence and explicit uncertainty states, rather than distributed ACID; commit M13 and open a draft PR for manual review.
+- [x] Document eventual convergence and explicit uncertainty states, rather than distributed ACID; merge M13 through PR #6 after manual review.
 
 ### Task 4: M14 — `GpuWorkload` CRD and Kubernetes Controller
 
@@ -130,7 +130,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Implement a level-based reconcile loop with bounded retries, watch resourceVersion recovery, resync, and idempotent server-side apply. Keep external side effects behind the M13 outbox contract.
 - [x] Change real-cluster submit/cancel flows to create/update `GpuWorkload`; preserve simulated YAML execution paths without requiring a real cluster.
 - [x] Add clean-kind acceptance that applies the CRD, runs two controller replicas, submits one Job and one Deployment, restarts a controller, and checks CR status, child UID, task API state, cancellation, and duplicate absence.
-- [ ] Build controller image and manifests in CI; commit M14 and await approval.
+- [x] Build the controller image and manifests in CI; merge M14 through PR #7 after manual approval.
 
 ### Task 5: M15 — Node failure and workload recovery
 
@@ -144,7 +144,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Add `SIM_NODE_FAILURE_RETRY_COUNT` (0–10, default 1) and the per-task retry flag; expose non-default retry policy, attempt count, and failure reason through API/Web/CLI while keeping default task payloads compatible.
 - [x] Add kind worker failure acceptance: stop one worker container, verify Node NotReady and workload recovery on the other eligible worker where capacity permits, restore the worker, and compare Job/Pod UIDs and active GPU Pod count. PostgreSQL simulation state is checked in transaction/API integration tests.
 - [x] Run the PodChaos and PostgreSQL partition scenarios plus the node-failure scenario; record task IDs, SQL slots, pod UIDs, node conditions, and outcomes in `tests/chaos/node-failure-results.md`.
-- [ ] Commit M15 and await approval.
+- [x] Commit and merge M15 through PR #8 after manual approval.
 
 ### Task 6: M16 — Queue reason and wait-time estimate
 
@@ -159,7 +159,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Implement deterministic queue replay and history bucketing; calculate and cache no process-local values (derive on read or persist versioned snapshots).
 - [x] Add response fields and Web/CLI rendering with localized reason text, ETA, confidence, and a clear fallback explanation.
 - [x] Validate on deterministic timed workloads (including the exact forecast start within one reconcile tick) and a replay of saved scheduler traces; record observed forecast error by confidence bucket.
-- [x] Commit M16 and await approval (Draft PR #10 is open; merge remains pending manual approval).
+- [x] Commit and merge M16 through PR #10 after manual approval.
 
 ### Task 7: M17 — Task filtering, sorting, pagination, and detail
 
@@ -174,7 +174,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Implement Web filters, sort state, page navigation, and detail drawer with refresh-race handling.
 - [x] Implement matching CLI commands and machine-readable JSON output.
 - [x] Run Web component tests, HTTP integration tests, browser E2E, CLI parser/integration tests, and verify query plans for indexed common filters.
-- [x] Commit M17 and await approval (Draft PR #11 is open; merge remains pending manual approval).
+- [x] Commit and merge M17 through PR #11 after manual approval.
 
 ### Task 8: M18 — Operational health and Prometheus metrics
 
@@ -187,8 +187,8 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Add failing tests for startup-not-ready, DB unavailable, recovery, liveness independence, metric names/types, escaping, and label-cardinality allowlist.
 - [x] Implement probes and metrics without leaking database/Kubernetes errors or credentials.
 - [x] Add Compose and Kubernetes readiness/liveness/startup probes and a scrape example; keep API startup safe when metrics scraping is disabled if configured.
-- [x] Run Rust tests and scrape a live API test process; assert metrics match SQL/task/slot snapshots during concurrent submits and failure reconciliation. The controller scrape router is covered directly; live controller startup in kind remains unverified in this environment.
-- [x] Commit M18 and await approval (Draft PR #13 is based on M17 PR #11 at `83b4ac7`; merge remains pending manual approval).
+- [x] Run Rust tests and scrape a live API test process; assert metrics match SQL/task/slot snapshots during concurrent submits and failure reconciliation. M19 later closed the controller gap by scraping the live controller Service in kind.
+- [x] Commit and merge M18 through PR #13 after manual approval.
 
 ### Task 9: M19 — Full challenge audit and delivery evidence
 
@@ -200,13 +200,13 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace`, `npm --prefix web ci`, `npm --prefix web run test -- --run`, and `npm --prefix web run build` on the integrated candidate.
 - [x] Run the isolated PostgreSQL multi-process concurrency suite; run Docker Compose from a clean environment; deploy API/Web/CRD/controller to fresh kind; run Web/CLI E2E and Chaos Mesh Pod, PostgreSQL partition, and node failure scenarios.
 - [x] Run the seeded scheduler trace matrix on every policy and preserve raw output plus CPU/PostgreSQL/version metadata; do not use one local sample as a production throughput claim.
-- [x] Check every coverage-ledger row against the integrated M19 candidate commit and attach its exact local acceptance evidence. PR CI and dependency approvals remain open gates.
-- [x] Commit M19 evidence separately and open Draft PR #14 targeting M18 for final user review. PR CI and dependency approvals remain open gates; do not merge until the user approves each PR.
+- [x] Check every coverage-ledger row against the integrated M19 candidate commit and attach its exact local acceptance evidence.
+- [x] Commit M19 evidence separately and merge PR #14 after manual review; all five required GitHub Actions checks passed.
 
 ## Completion gate
 
-The objective is complete only when every row in the coverage ledger has a passing test or a reproducible kind/Compose acceptance record on the reviewed PR revision, all CI jobs pass, the API/controller restart and node-failure scenarios have matching DB/Kubernetes evidence, and every PR has been individually approved and merged by the user. A queued, skipped, documented-only, or inferred result does not count as completion.
+The M11–M19 objective passed this gate on PR #14: every coverage row has test or reproducible kind/Compose evidence, required CI jobs passed, API/controller restart and node-failure scenarios have matching database/Kubernetes evidence, and each PR was individually approved and merged. M8's standalone API-process restart and mixed-load tests were subsequently ported and verified through PR #16.
 
 ## Execution handoff
 
-Implementation is authorized and proceeds sequentially in this session. Each module remains a separate `codex/implement/mNN` PR, and each PR requires the user's manual approval before merge. Dependent modules start from the latest approved dependency branch; no PR is merged automatically.
+Implementation proceeded sequentially with separate `codex/implement/mNN` PRs and manual approval for each merge. The dependency chain is complete through PR #14; M8 remains separately numbered and is tracked by PR #16.

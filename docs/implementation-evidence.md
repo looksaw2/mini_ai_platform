@@ -12,6 +12,7 @@
 | Web 提交、操作、状态、两次乱序和配置注入 | C2 · M5 | `npm --prefix web run test -- --run`，`cargo test --test web_runtime t12a_web` |
 | 独立 HTTP 场景、真实浏览器、全量联调 | D1 · M6 | `cargo test --test acceptance --test web_runtime`，并复验 M4/M5 入口 |
 | 真实集群的五问和 GPU Job YAML | D2 · M7 | `cargo test --locked -p platform-kubernetes --lib`、`python3 tests/test_kubernetes_manifest.py` 与 Kubernetes 状态表走查 |
+| API 进程重启后保留状态并恢复补位；混合负载检查 4/2 GPU 容量和任务身份 | B2.2.2 · M8 | `cargo test --locked -p mini_ai_platform --test m8_recovery --test m8_concurrency` |
 | 复现、AI 使用说明、链接与签收 | E2 · M9 | 在干净副本运行文档命令；审批与访问核验由评审身份完成 |
 | 用户追加的节点 YAML、Job/Deployment YAML、CLI、集群来源及 GPU 位置 | M10 | Rust workspace、Web 单测、TypeScript、构建、清单校验；CI 脚本运行 Keycloak + kind 浏览器与 CLI 验收 |
 

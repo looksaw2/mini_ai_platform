@@ -39,7 +39,7 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 - **T12b** 两个独立进程的测试 PID 分别为 475539、475687，各自在不同空目录启动，共用同一隔离 schema。A 提交后启动 B。B 完成原 4 卡任务，两个进程读回同一结果。停止 A 后，B 能取消原 2 卡任务，最终 A 节点占 1 卡、B 节点空闲。
 - **浏览器** 从空库提交 4、2、1 卡，验证等待及补位，完成和取消后逐项与后端直连接口对照。独立会话改变任务状态后，陈旧页面收到真实 409 并刷新。
 - **M7** Job 清单结构、任务标签和两卡扩展资源通过离线检查。状态条件、断线重列和 Pending 场景按设计文档走查。
-- **M8 选做** 独立分支 `codex/feat/recovery` 的候选 `fc72ae23f9d702a3ef3bcc43b0620853e7d20258` 单独通过重启、压力和 P0 并发复验。固定种子 46675、8 个并发客户端完成 256 次写请求，其中 47 次预期冲突，未观测到约束违反。该候选与本 P0 交付分支分开审查。
+- **M8 历史候选** 独立分支 `codex/feat/recovery` 的候选 `fc72ae23f9d702a3ef3bcc43b0620853e7d20258` 曾通过重启、压力和 P0 并发复验。之后将两个验收用例迁移到当前 workspace，以本节的 M8 integrated verification 记录为准。
 
 最终交付绑定用户审定的远端版本，审批和访问核验见[交付清单](handoff.md)。
 
@@ -53,7 +53,21 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 | M2–M4 | `14ca5ae2611efbb1f7e3a62f5cb2e1db69f291c9` | `cargo test --locked` 51 项通过，Clippy 通过。包含 T9a、T9b 的单／双进程、后端 T12a 和 T12b。 |
 | M5–M6 | `4a263a4093a363a463278e1048afad8c036d7a34` | 60 项 Rust 测试通过，含真实 Chromium 和 Web T12a；24 项 Web 单测、Clippy、TypeScript 检查和静态构建通过。 |
 | M7 | `972352af2a93d269e113ed6633f2af1ea55d6c6e` | 两项离线 Kubernetes YAML 检查通过。 |
-| M8 选做 | `fc72ae23f9d702a3ef3bcc43b0620853e7d20258` | 重启、压力和两项 P0 并发测试通过，独立记录。 |
+| M8 历史候选 | `fc72ae23f9d702a3ef3bcc43b0620853e7d20258` | 原始重启/压力场景通过；当前主线复验见下面的 M8 集成记录。 |
+
+## M8 进程重启与混合负载复验
+
+将历史 M8 验收迁入当前 Rust workspace，避免它只存在于未合入的旧分支。测试使用隔离 PostgreSQL schema 和两个不同 API 子进程，不依赖进程内状态。改动在 [PR #16](https://github.com/looksaw2/mini_ai_platform/pull/16)；用例分别位于 `crates/server/tests/m8_recovery.rs` 与 `crates/server/tests/m8_concurrency.rs`。
+
+| 验收 | 实测结果 |
+|---|---|
+| `m8_process_restart_preserves_queue_and_resumes_backfill` | 提交 4、2、4、1 卡任务，确认两个等待项；杀掉 API 子进程并用同一 PostgreSQL schema 启动新 PID。任务 ID、状态、节点和占用恢复一致；完成首个任务后，等待中的 4 卡任务获得 node-a，1 卡任务仍等待。 |
+| `m8_mixed_load_preserves_gpu_capacity_and_task_identity` | 固定 seed `46675`，8 客户端各 32 次操作，共 256 次；152 次提交、57 次结束成功、47 次预期冲突。每次操作后核对任务 ID 唯一性、运行任务单节点归属、4/2 卡上限和 API 节点占用一致性；0 项不变量失败。 |
+| Rust workspace | `cargo test --locked --workspace -- --test-threads=1`：283 passed、0 failed、4 ignored（2 项需 kind controller，2 项手工基准）。 |
+| Rust 静态检查 | `cargo fmt --all -- --check` 与 `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` 通过。 |
+| Web 回归 | `npm --prefix web ci` 通过、0 vulnerabilities；Vitest 100/100、TypeScript 检查和生产构建通过。 |
+
+M8 是原 v0.2 的 P1 计划；该独立 PR 不改变 M0–M19 编号或依赖。
 
 ## M10 用户追加范围复验
 
@@ -68,7 +82,7 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 | `python3 tests/test_kubernetes_manifest.py` | 2 项检查通过。 |
 | `bash tests/ci/console-e2e.sh` | 隔离 PostgreSQL、Keycloak 26.8.3、kind v1.37.0、kubectl 和 BusyBox 下，6 项 Playwright 浏览器测试通过；CLI YAML 提交、同请求重放、状态查询和仅创建一个 Job 的验收通过。 |
 
-端到端验收以实际 API 和 PostgreSQL 记录核对同一请求重试未产生重复任务；kind 里的 GPU 是模拟 extended resource，用于验证 Kubernetes 工作流，不代表已连真实 GPU 或生产云集群。该限制已写入 PR 描述。PR 合并和最终交付仍待用户审批。
+端到端验收以实际 API 和 PostgreSQL 记录核对同一请求重试未产生重复任务；kind 里的 GPU 是模拟 extended resource，用于验证 Kubernetes 工作流，不代表已连真实 GPU 或生产云集群。PR #1 已经用户审批并合入主线。
 
 ## K9s Web/CLI 核心版复验
 
@@ -138,7 +152,7 @@ Web 与 CLI 现在通过数据库分页 API 查询任务历史；筛选支持状
 | `bash tests/ci/console-e2e.sh` | 隔离 kind/Keycloak/PostgreSQL：Playwright 11/11 通过；CLI 全套验收通过。浏览器实际提交并取消 Job 与 GPU Deployment YAML；CLI 对 Job 提交、相同 request ID 重放、`tasks list` 和 `tasks describe --json` 读取数据库记录，确认只有一个 Job。脚本退出码为 0，清理临时集群和 schema。 |
 | Kubernetes 查询计划检查 | 5,000 行合成任务数据上运行 `EXPLAIN` 并刷新统计信息，确认常见任务列表/筛选查询使用新增的状态、时间、资源、名称与节点索引。 |
 
-kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或生产集群验证。M17 代码与上述证据已准备好，PR 仍须用户单独审批合并。
+kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或生产集群验证。M17 已通过 PR #11 经用户审批并合入主线。
 
 ## M18 健康检查与 Prometheus 指标
 
@@ -152,11 +166,11 @@ kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或�
 | `python3 tests/test_kubernetes_manifest.py`；Kubernetes/Compose YAML 解析；`docker compose --env-file deployment/docker/compose.env.example -f deployment/docker/compose.yaml config --quiet` | 离线 manifest 检查 2/2 通过；全部清单解析和 Compose 展开通过。 |
 | PostgreSQL-backed HTTP metrics tests | 3/3 通过：startup false/true、数据库不可用及恢复、metrics 开关/自定义路径、模拟 GPU 6/4、提交期间抓取和最终 SQL/槽位一致性、远端任务/outbox backlog，以及不输出任务 ID/名称。 |
 
-当前环境没有可用的 Kubernetes context（`kubectl` 不在 PATH，备用 kubectl 也找不到 `kind-mini-ai-m13` context），所以本轮没有在 kind 中启动真实 controller Pod 并通过 Service 抓取；controller 路由、readiness、指标正文和自定义路径已由 Rust 测试覆盖。实际部署 scrape 仍需在 M19 的干净 kind 验收中确认。
+M18 原 PR 的环境没有可用 Kubernetes context，因此当时只覆盖了 controller scrape router。M19 后续通过 `tests/ci/controller-kind-acceptance.sh` 在干净 kind 集群部署两个 controller 副本，并从 controller Service 端口转发实际抓取 `/metrics`，断言 `mini_ai_controller_ready 1` 和 reconcile error counter；该遗漏已闭环。
 
 ## M19 开放挑战集成验收
 
-本节按 M19 候选（包含 M17 查询功能及 M18 健康/指标依赖）记录原题 A1–D5 全部 19 项开放挑战的复验。Draft PR #14（`codex/implement/m19` → M18 PR #13）已创建；依赖顺序为 PR #10（M16）→ #11（M17）→ #13（M18）→ #14（M19），所有 PR 仍须用户逐项审批。创建 PR 时 GitHub CI 有 3 项运行、2 项排队，尚无全绿结论。kind 集群仅模拟 GPU extended resource，不代表物理 GPU 或云生产集群。
+本节记录 M19 集成候选上原题 A1–D5 全部 19 项开放挑战的复验。PR #14（`codex/implement/m19`，以 M18 为前置）已逐项审查并合入 `main`，合并提交为 `c661525a46af985d59fbfec7c9a6a93fc0c914e6`。依赖顺序为 PR #10（M16）→ #11（M17）→ #13（M18）→ #14（M19）。PR #14 的 5 个 GitHub Actions 检查均通过。kind 集群仅模拟 GPU extended resource，不代表物理 GPU 或云生产集群。
 
 | 验收 | 实测结果 |
 |---|---|
@@ -170,6 +184,6 @@ kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或�
 | 调度算法 trace 比较 | 固定 seed `20261222` 的 10 节点/40 GPU、64 客户端矩阵完成全部 12 个 placement × queue policy 组合；无场景超过 5 秒饥饿阈值。CPU、kernel、Rust、PostgreSQL、等待分布和节点分配原始数据在 [`tests/results/scheduler-policy-matrix-2026-12-23.json`](../tests/results/scheduler-policy-matrix-2026-12-23.json)。 |
 | 并发策略吞吐 | 64 客户端、64 节点、每组 640 cycles / 1,280 writes：global 261.86 writes/s，node 584.94，gpu 620.53；p50/p95、等待时间及 PostgreSQL 17.11 在 [`tests/results/scheduler-throughput-2026-12-23.txt`](../tests/results/scheduler-throughput-2026-12-23.txt)。这是 AMD Ryzen 5 7500F/Linux 本地样本，不是生产容量承诺。 |
 | Manifest 与发布包 | Kubernetes manifest 检查 2/2、native release packaging 检查 4/4、Compose config 和 `kubectl kustomize deployment/kubernetes` 通过；CI 已增加 Web/Rust、干净 Compose E2E、三平台 release build 与隔离 Chaos Mesh jobs。 |
-| CI 冷 Docker 镜像预检 | PR #14 的首次干净 runner 运行暴露 `postgres:17-alpine` 未预拉取；新增镜像缺失模拟测试，修复后 `bash tests/chaos/test_deploy_lab_image_preflight.sh` 通过。含此修复的新 CI 结果待回报。 |
+| GitHub Actions | PR #14 head `379985aee0e32e0f17f3f228499df9343f9ecdb8` 的 Rust/Web/integration、Chaos Mesh、Windows、macOS x86-64 与 macOS arm64 检查 5/5 成功。最初 CI 暴露的冷 Docker 镜像预检问题已修复并包含在通过的候选中。 |
 
-以上证据覆盖本计划 A1–A4、B1–B5、C1–C5、D1–D5。PR 分支上的 CI 仍需完成；本地集成结果不代替 PR 检查，也不代表依赖 PR 已获人工批准或合并。
+以上证据覆盖本计划 A1–A4、B1–B5、C1–C5、D1–D5。PR #10、#11、#13、#14 已逐 PR 审批并合入 `main`；完整 PR 记录见[主线实现与 PR 状态](review-status.md)。

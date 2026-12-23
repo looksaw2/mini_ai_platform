@@ -159,6 +159,7 @@ export RESEARCH_K8S_TOKEN='set-this-in-your-local-secret-store'
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace  # 需要 TEST_DATABASE_URL 指向隔离测试数据库
+TEST_BIND_ADDR=127.0.0.1:0 cargo test --locked -p mini_ai_platform --test m8_recovery --test m8_concurrency
 npm --prefix web test -- --run
 (cd web && npx tsc --noEmit)
 npm --prefix web run build
@@ -321,6 +322,7 @@ The deployment environment provides network access and Kubernetes RBAC. Optional
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace  # requires TEST_DATABASE_URL for an isolated test database
+TEST_BIND_ADDR=127.0.0.1:0 cargo test --locked -p mini_ai_platform --test m8_recovery --test m8_concurrency
 npm --prefix web test -- --run
 (cd web && npx tsc --noEmit)
 npm --prefix web run build
