@@ -160,8 +160,9 @@ test("configured kind cluster creates one Kubernetes Job on replay and cancels i
   await expect(page.getByText("管理模拟节点")).toHaveCount(0);
   const route = `/api/v1/clusters/${cluster}/tasks`;
   const name = `kind-${randomUUID().slice(0, 8)}`;
-  await page.getByLabel("任务名称").fill(name);
-  await page.getByLabel("GPU 卡数").fill("2");
+  const submit = page.getByRole("region", { name: "新建任务" });
+  await submit.getByLabel("任务名称").fill(name);
+  await submit.getByLabel("GPU 卡数").fill("2");
   const submitted = page.waitForResponse(response =>
     response.url().endsWith(route) && response.request().method() === "POST");
   await page.getByRole("button", { name: "提交任务" }).click();
@@ -736,6 +737,11 @@ test("submits a GPU Deployment from YAML, replays without duplication and cancel
 
     await expect.poll(() => JSON.parse(kubectl("get", "deployment", deploymentName, "-o", "json")).status?.availableReplicas ?? 0,
       { timeout: 20_000 }).toBe(1);
+    await expect.poll(async () => {
+      const response = await page.request.get(`/api/v1/clusters/${cluster}/tasks?name=${encodeURIComponent(name)}&limit=100`);
+      const body = await response.json();
+      return body.items?.find((entry: { id: string }) => entry.id === task.id)?.status;
+    }, { timeout: 20_000 }).toBe("RUNNING");
     await page.getByRole("button", { name: "刷新状态" }).click();
     const row = page.getByRole("row").filter({ has: page.getByRole("rowheader", { name }) });
     await expect(row).toContainText("Deployment");

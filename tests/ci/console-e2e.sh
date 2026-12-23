@@ -908,6 +908,10 @@ if ! grep -q '^status: RUNNING$' <<<"$status_output"; then
   "${k[@]}" -n "$E2E_JOB_NAMESPACE" get jobs,pods -l "mini-ai-platform-task=$task_id" -o yaml >&2 || true
   exit 1
 fi
+task_list_json="$("$cli_binary" tasks list --cluster "$E2E_JOB_CLUSTER" --status RUNNING --name cli-workload --sort name --order asc --json)"
+python3 -c 'import json,sys; body=json.load(sys.stdin); matches=[task for task in body["items"] if task["id"] == sys.argv[1]]; assert len(matches) == 1 and matches[0]["status"] == "RUNNING"' "$task_id" <<<"$task_list_json"
+task_detail_json="$("$cli_binary" tasks describe "$task_id" --cluster "$E2E_JOB_CLUSTER" --json)"
+python3 -c 'import json,sys; body=json.load(sys.stdin); assert body["task"]["id"] == sys.argv[1]; assert body["task"]["job_uid"]; assert body["attempts"]; assert body["transitions"]' "$task_id" <<<"$task_detail_json"
 job_names="$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get jobs -l "mini-ai-platform-task=$task_id" -o name)"
 job_count="$(grep -c . <<<"$job_names" || true)"
 if [[ "$job_count" -ne 1 ]]; then
@@ -918,4 +922,4 @@ pod_name="$("${k[@]}" -n "$E2E_JOB_NAMESPACE" get pods -l "mini-ai-platform-task
 "$cli_binary" logs "$pod_name" --cluster "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --container workload --tail 10 >/dev/null
 all_container_logs="$("$cli_binary" logs "$pod_name" --cluster "$E2E_JOB_CLUSTER" -n "$E2E_JOB_NAMESPACE" --all-containers --tail 10)"
 grep -q -- '--- container: workload ---' <<<"$all_container_logs"
-printf 'CLI YAML submit, idempotent replay, status, single Job and single/all-container Pod logs checks passed.\n'
+printf 'CLI YAML submit, idempotent replay, status, paged task list, persisted task detail, single Job and single/all-container Pod logs checks passed.\n'

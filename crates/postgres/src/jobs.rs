@@ -2,11 +2,13 @@ use async_trait::async_trait;
 use platform_application::{
     StoreError,
     jobs::{
-        JobRecord, JobStore, JobUpdate, LiveJob, LockedJob, OutboxAction, OutboxItem,
-        OutboxOutcome, OutboxSettings, WorkloadKind, WorkloadSpec,
+        JobListItem, JobListPage, JobRecord, JobStatus, JobStore, JobTaskAttempt, JobTaskDetail,
+        JobTaskTransition, JobUpdate, LiveJob, LockedJob, OutboxAction, OutboxItem, OutboxOutcome,
+        OutboxSettings, WorkloadKind, WorkloadSpec, job_view,
     },
+    task_queries::{TaskCursorValue, TaskListQuery, TaskSortField, TaskSortOrder},
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use crate::{commit_error, database_error};
@@ -35,6 +37,14 @@ struct JobRow {
     observed_status: String,
     last_error: Option<String>,
     outbox_dead: bool,
+    created_at_ms: i64,
+    created_at_micros: i64,
+    current_node: Option<String>,
+    resource_name: Option<String>,
+    model: Option<String>,
+    priority_value: i32,
+    priority_class_name: Option<String>,
+    attempt_count: i16,
 }
 
 impl JobRow {
@@ -60,6 +70,16 @@ impl JobRow {
             observed_status: self.observed_status,
             last_error: self.last_error,
             outbox_dead: self.outbox_dead,
+            created_at_ms: self.created_at_ms,
+            current_node: self.current_node,
+            resource_name: self.resource_name,
+            model: self.model,
+            priority: self.priority_value,
+            priority_class_name: self.priority_class_name,
+            attempt_count: self
+                .attempt_count
+                .try_into()
+                .map_err(|_| StoreError::Invariant)?,
         })
     }
 }
@@ -124,7 +144,11 @@ impl JobStore for PgJobs {
     async fn list(&self, cluster: &str, owner: &str) -> Result<Vec<JobRecord>, StoreError> {
         let rows: Vec<JobRow> = sqlx::query_as(
             "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
-                    cancel_requested, job_generation, observed_status, last_error, outbox_dead FROM cluster_jobs
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead,
+                    (extract(epoch from created_at) * 1000)::bigint AS created_at_ms,
+                    (extract(epoch from created_at) * 1000000)::bigint AS created_at_micros,
+                    current_node, resource_name, model, priority_value, priority_class_name, attempt_count
+             FROM cluster_jobs
              WHERE cluster_id = $1 AND owner = $2 ORDER BY created_at, id",
         )
         .bind(cluster)
@@ -133,6 +157,229 @@ impl JobStore for PgJobs {
         .await
         .map_err(database_error)?;
         rows.into_iter().map(JobRow::record).collect()
+    }
+
+    async fn list_tasks(
+        &self,
+        cluster: &str,
+        owner: &str,
+        query: TaskListQuery,
+    ) -> Result<JobListPage, StoreError> {
+        let cursor = query
+            .decode_cursor()
+            .map_err(|_| StoreError::InvalidTaskQuery)?;
+        let status_expr = "CASE WHEN canceled THEN 'CANCELED' WHEN cancel_requested THEN 'CANCELING' ELSE observed_status END";
+        let sort_expr = match query.sort {
+            TaskSortField::CreatedAt => "created_at",
+            TaskSortField::Priority => "priority_value",
+            TaskSortField::GpuCount => "gpu_count",
+            TaskSortField::Status => status_expr,
+            TaskSortField::Name => "name",
+        };
+        let direction = match query.order {
+            TaskSortOrder::Asc => "ASC",
+            TaskSortOrder::Desc => "DESC",
+        };
+        let comparison = query.order.comparison();
+        let mut builder = QueryBuilder::<Postgres>::new(
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead,
+                    (extract(epoch from created_at) * 1000)::bigint AS created_at_ms,
+                    (extract(epoch from created_at) * 1000000)::bigint AS created_at_micros,
+                    current_node, resource_name, model, priority_value, priority_class_name, attempt_count
+             FROM cluster_jobs WHERE cluster_id = ",
+        );
+        builder
+            .push_bind(cluster)
+            .push(" AND owner = ")
+            .push_bind(owner);
+        if let Some(status) = query.status.as_deref() {
+            builder
+                .push(" AND ")
+                .push(status_expr)
+                .push(" = ")
+                .push_bind(status);
+        }
+        if let Some(name) = query.name.as_deref() {
+            builder
+                .push(" AND POSITION(lower(")
+                .push_bind(name)
+                .push("::text) IN lower(name)) > 0");
+        }
+        if let Some(node) = query.node_id.as_deref() {
+            builder
+                .push(" AND current_node IS NOT NULL AND string_to_array(current_node, ',') @> ARRAY[")
+                .push_bind(node)
+                .push("]::text[]");
+        }
+        if let Some(resource) = query.resource_name.as_deref() {
+            builder.push(" AND resource_name = ").push_bind(resource);
+        }
+        if let Some(model) = query.model.as_deref() {
+            builder.push(" AND model = ").push_bind(model);
+        }
+        if let Some(after) = query.created_after_ms {
+            builder
+                .push(" AND created_at >= to_timestamp(")
+                .push_bind(after as f64 / 1000.0)
+                .push(")");
+        }
+        if let Some(before) = query.created_before_ms {
+            builder
+                .push(" AND created_at <= to_timestamp(")
+                .push_bind(before as f64 / 1000.0)
+                .push(")");
+        }
+        if let Some(cursor) = cursor.as_ref() {
+            builder
+                .push(" AND (")
+                .push(sort_expr)
+                .push(", id) ")
+                .push(comparison)
+                .push(" (");
+            match (&query.sort, &cursor.value) {
+                (TaskSortField::CreatedAt, TaskCursorValue::TimestampMicros(value)) => {
+                    builder
+                        .push("to_timestamp(")
+                        .push_bind(*value as f64 / 1_000_000.0)
+                        .push("), ")
+                        .push_bind(cursor.id);
+                }
+                (TaskSortField::Priority, TaskCursorValue::Integer(value)) => {
+                    builder
+                        .push_bind(i32::try_from(*value).map_err(|_| StoreError::InvalidTaskQuery)?)
+                        .push(", ")
+                        .push_bind(cursor.id);
+                }
+                (TaskSortField::GpuCount, TaskCursorValue::Integer(value)) => {
+                    builder
+                        .push_bind(i16::try_from(*value).map_err(|_| StoreError::InvalidTaskQuery)?)
+                        .push(", ")
+                        .push_bind(cursor.id);
+                }
+                (TaskSortField::Status | TaskSortField::Name, TaskCursorValue::Text(value)) => {
+                    builder.push_bind(value).push(", ").push_bind(cursor.id);
+                }
+                _ => return Err(StoreError::InvalidTaskQuery),
+            }
+            builder.push(")");
+        }
+        builder
+            .push(" ORDER BY ")
+            .push(sort_expr)
+            .push(" ")
+            .push(direction)
+            .push(", id ")
+            .push(direction);
+        let fetch_limit = i64::from(query.limit) + 1;
+        builder.push(" LIMIT ").push_bind(fetch_limit);
+        let mut rows = builder
+            .build_query_as::<JobRow>()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database_error)?;
+        let has_more = rows.len() > usize::from(query.limit);
+        rows.truncate(usize::from(query.limit));
+        let mut items = Vec::with_capacity(rows.len());
+        let mut last_id = None;
+        for row in rows {
+            let cursor_value = match query.sort {
+                TaskSortField::CreatedAt => TaskCursorValue::TimestampMicros(row.created_at_micros),
+                TaskSortField::Priority => TaskCursorValue::Integer(i64::from(row.priority_value)),
+                TaskSortField::GpuCount => TaskCursorValue::Integer(i64::from(row.gpu_count)),
+                TaskSortField::Status => TaskCursorValue::Text(
+                    effective_status(row.canceled, row.cancel_requested, &row.observed_status)
+                        .to_owned(),
+                ),
+                TaskSortField::Name => TaskCursorValue::Text(row.name.clone()),
+            };
+            let id = row.id;
+            let record = row.record()?;
+            items.push(JobListItem {
+                task: job_view(record, None),
+                cursor_value,
+            });
+            last_id = Some(id);
+        }
+        let next_cursor = if has_more {
+            let last = items.last().ok_or(StoreError::Invariant)?;
+            Some(query.encode_cursor(
+                last.cursor_value.clone(),
+                last_id.ok_or(StoreError::Invariant)?,
+            ))
+        } else {
+            None
+        };
+        Ok(JobListPage { items, next_cursor })
+    }
+
+    async fn task_detail(
+        &self,
+        cluster: &str,
+        owner: &str,
+        id: Uuid,
+    ) -> Result<JobTaskDetail, StoreError> {
+        let row: Option<JobRow> = sqlx::query_as(
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead,
+                    (extract(epoch from created_at) * 1000)::bigint AS created_at_ms,
+                    (extract(epoch from created_at) * 1000000)::bigint AS created_at_micros,
+                    current_node, resource_name, model, priority_value, priority_class_name, attempt_count
+             FROM cluster_jobs WHERE id = $1 AND cluster_id = $2 AND owner = $3",
+        ).bind(id).bind(cluster).bind(owner).fetch_optional(&self.pool).await.map_err(database_error)?;
+        let record = row.ok_or(StoreError::NotFound)?.record()?;
+        let transitions: Vec<JobTransitionRow> = sqlx::query_as(
+            "SELECT from_status, to_status, (extract(epoch from changed_at) * 1000)::bigint AS changed_at_ms,
+                    node_id, attempt, job_uid, job_generation
+             FROM cluster_job_transitions WHERE job_id = $1 ORDER BY sequence",
+        ).bind(id).fetch_all(&self.pool).await.map_err(database_error)?;
+        let transitions = transitions
+            .into_iter()
+            .map(|transition| -> Result<_, StoreError> {
+                Ok(JobTaskTransition {
+                    from_status: transition
+                        .from_status
+                        .as_deref()
+                        .map(parse_job_status)
+                        .transpose()?,
+                    to_status: parse_job_status(&transition.to_status)?,
+                    changed_at_ms: transition.changed_at_ms,
+                    node_id: transition.node_id,
+                    attempt: transition
+                        .attempt
+                        .try_into()
+                        .map_err(|_| StoreError::Invariant)?,
+                    job_uid: transition.job_uid,
+                    job_generation: transition.job_generation,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let mut attempts = Vec::new();
+        for (index, transition) in transitions.iter().enumerate() {
+            if transition.to_status != JobStatus::Running
+                || attempts
+                    .last()
+                    .is_some_and(|last: &JobTaskAttempt| last.attempt == transition.attempt)
+            {
+                continue;
+            }
+            let end = transitions
+                .iter()
+                .skip(index + 1)
+                .find(|next| next.to_status != JobStatus::Running);
+            attempts.push(JobTaskAttempt {
+                attempt: transition.attempt,
+                node_id: transition.node_id.clone(),
+                started_at_ms: transition.changed_at_ms,
+                ended_at_ms: end.map(|next| next.changed_at_ms),
+                status: end.map_or(JobStatus::Running, |next| next.to_status),
+            });
+        }
+        Ok(JobTaskDetail {
+            task: job_view(record, None),
+            attempts,
+            transitions,
+        })
     }
 
     async fn reserve(
@@ -145,8 +392,9 @@ impl JobStore for PgJobs {
         // Persist the stable ID before talking to Kubernetes so retries can recover it.
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let inserted = sqlx::query(
-            "INSERT INTO cluster_jobs (id, cluster_id, owner, request_id, name, gpu_count, workload_kind, manifest_yaml)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "INSERT INTO cluster_jobs (id, cluster_id, owner, request_id, name, gpu_count, workload_kind, manifest_yaml,
+                 resource_name, model, priority_value, priority_class_name)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (cluster_id, owner, request_id) DO NOTHING",
         )
         .bind(Uuid::new_v4())
@@ -157,11 +405,19 @@ impl JobStore for PgJobs {
         .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
         .bind(request.kind.as_str())
         .bind(&request.manifest_yaml)
+        .bind(&request.resource_name)
+        .bind(&request.model)
+        .bind(request.priority)
+        .bind(&request.priority_class_name)
         .execute(&mut *tx)
         .await.map_err(database_error)?;
         let row: JobRow = sqlx::query_as(
             "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
-                    cancel_requested, job_generation, observed_status, last_error, outbox_dead FROM cluster_jobs
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead,
+                    (extract(epoch from created_at) * 1000)::bigint AS created_at_ms,
+                    (extract(epoch from created_at) * 1000000)::bigint AS created_at_micros,
+                    current_node, resource_name, model, priority_value, priority_class_name, attempt_count
+             FROM cluster_jobs
              WHERE cluster_id = $1 AND owner = $2 AND request_id = $3 FOR UPDATE",
         )
         .bind(cluster)
@@ -186,7 +442,11 @@ impl JobStore for PgJobs {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let row: Option<JobRow> = sqlx::query_as(
             "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
-                    cancel_requested, job_generation, observed_status, last_error, outbox_dead FROM cluster_jobs
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead,
+                    (extract(epoch from created_at) * 1000)::bigint AS created_at_ms,
+                    (extract(epoch from created_at) * 1000000)::bigint AS created_at_micros,
+                    current_node, resource_name, model, priority_value, priority_class_name, attempt_count
+             FROM cluster_jobs
              WHERE id = $1 AND cluster_id = $2 AND owner = $3 FOR UPDATE",
         )
         .bind(id)
@@ -258,7 +518,11 @@ impl JobStore for PgJobs {
              RETURNING outbox.id, outbox.job_id, outbox.action, outbox.attempts,
                        job.name, job.gpu_count, job.workload_kind, job.manifest_yaml,
                        job.job_uid, job.canceled, job.cancel_requested,
-                       job.job_generation, job.observed_status, job.last_error, job.outbox_dead",
+                       job.job_generation, job.observed_status, job.last_error, job.outbox_dead,
+                       (extract(epoch from job.created_at) * 1000)::bigint AS created_at_ms,
+                       (extract(epoch from job.created_at) * 1000000)::bigint AS created_at_micros,
+                       job.current_node, job.resource_name, job.model, job.priority_value,
+                       job.priority_class_name, job.attempt_count",
         )
         .bind(cluster)
         .bind(i64::from(settings.max_attempts))
@@ -287,6 +551,14 @@ impl JobStore for PgJobs {
                 observed_status: row.observed_status,
                 last_error: row.last_error,
                 outbox_dead: row.outbox_dead,
+                created_at_ms: row.created_at_ms,
+                created_at_micros: row.created_at_micros,
+                current_node: row.current_node,
+                resource_name: row.resource_name,
+                model: row.model,
+                priority_value: row.priority_value,
+                priority_class_name: row.priority_class_name,
+                attempt_count: row.attempt_count,
             }
             .record()?;
             Ok(OutboxItem {
@@ -319,13 +591,14 @@ impl JobStore for PgJobs {
             OutboxOutcome::Observed(job) => {
                 sqlx::query(
                     "UPDATE cluster_jobs SET job_uid = $2, job_generation = $3,
-                     observed_status = $4, last_observed_at = now(), last_error = NULL,
+                     observed_status = $4, current_node = $5, last_observed_at = now(), last_error = NULL,
                      outbox_dead = FALSE WHERE id = $1",
                 )
                 .bind(item.record.id)
                 .bind(job.uid)
                 .bind(job.generation)
                 .bind(status_name(job.status))
+                .bind(job.current_node)
                 .execute(&mut *tx)
                 .await
                 .map_err(database_error)?;
@@ -434,7 +707,10 @@ impl JobStore for PgJobs {
     async fn list_cluster(&self, cluster: &str) -> Result<Vec<JobRecord>, StoreError> {
         let rows: Vec<JobRow> = sqlx::query_as(
             "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
-                    cancel_requested, job_generation, observed_status, last_error, outbox_dead
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead,
+                    (extract(epoch from created_at) * 1000)::bigint AS created_at_ms,
+                    (extract(epoch from created_at) * 1000000)::bigint AS created_at_micros,
+                    current_node, resource_name, model, priority_value, priority_class_name, attempt_count
              FROM cluster_jobs WHERE cluster_id = $1 ORDER BY created_at, id",
         )
         .bind(cluster)
@@ -467,7 +743,7 @@ impl JobStore for PgJobs {
                          WHEN observed_status IN ('RUNNING', 'CANCELING') AND $4 IN ('QUEUED', 'UNCONFIRMED') THEN observed_status
                          ELSE $4 END,
                        job_generation = GREATEST(COALESCE(job_generation, $5), $5),
-                       last_observed_at = now(), last_error = NULL
+                       current_node = $6, last_observed_at = now(), last_error = NULL
                      WHERE id = $1 AND cluster_id = $2 AND job_uid = $3 AND NOT canceled",
                 )
                 .bind(record.id)
@@ -475,6 +751,7 @@ impl JobStore for PgJobs {
                 .bind(expected_uid)
                 .bind(status)
                 .bind(job.generation)
+                .bind(job.current_node)
                 .execute(&self.pool)
                 .await
                 .map_err(database_error)?;
@@ -531,6 +808,58 @@ struct OutboxRow {
     last_error: Option<String>,
     outbox_dead: bool,
     observed_status: String,
+    created_at_ms: i64,
+    created_at_micros: i64,
+    current_node: Option<String>,
+    resource_name: Option<String>,
+    model: Option<String>,
+    priority_value: i32,
+    priority_class_name: Option<String>,
+    attempt_count: i16,
+}
+
+#[derive(sqlx::FromRow)]
+struct JobTransitionRow {
+    from_status: Option<String>,
+    to_status: String,
+    changed_at_ms: i64,
+    node_id: Option<String>,
+    attempt: i16,
+    job_uid: Option<String>,
+    job_generation: Option<i64>,
+}
+
+fn effective_status(canceled: bool, cancel_requested: bool, observed: &str) -> &'static str {
+    if canceled {
+        "CANCELED"
+    } else if cancel_requested {
+        "CANCELING"
+    } else {
+        match observed {
+            "QUEUED" => "QUEUED",
+            "RUNNING" => "RUNNING",
+            "COMPLETED" => "COMPLETED",
+            "FAILED" => "FAILED",
+            "CANCELED" => "CANCELED",
+            "UNKNOWN" => "UNKNOWN",
+            "CANCELING" => "CANCELING",
+            _ => "UNCONFIRMED",
+        }
+    }
+}
+
+fn parse_job_status(status: &str) -> Result<JobStatus, StoreError> {
+    match status {
+        "QUEUED" => Ok(JobStatus::Queued),
+        "RUNNING" => Ok(JobStatus::Running),
+        "COMPLETED" => Ok(JobStatus::Completed),
+        "FAILED" => Ok(JobStatus::Failed),
+        "CANCELED" => Ok(JobStatus::Canceled),
+        "UNKNOWN" => Ok(JobStatus::Unknown),
+        "UNCONFIRMED" => Ok(JobStatus::Unconfirmed),
+        "CANCELING" => Ok(JobStatus::Canceling),
+        _ => Err(StoreError::Invariant),
+    }
 }
 
 fn status_name(status: platform_application::jobs::JobStatus) -> &'static str {

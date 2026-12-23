@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use platform_application::{
     StoreError,
     simulation::{EndResult, SimulationStore, Snapshot, SubmitResult},
+    task_queries::{TaskDetail, TaskListPage, TaskListQuery},
 };
 use platform_domain::{
     cluster::{AcceleratorCapacity, AcceleratorSpec, NodeCapacity, NodeId, NodeLocation, NodeSpec},
@@ -280,6 +281,14 @@ impl PgStore {
 impl SimulationStore for PgStore {
     async fn snapshot(&self) -> Result<Snapshot, StoreError> {
         overview::snapshot(&self.pool, self.settings).await
+    }
+
+    async fn list_tasks(&self, query: TaskListQuery) -> Result<TaskListPage, StoreError> {
+        overview::list_tasks(&self.pool, self.settings, query).await
+    }
+
+    async fn task_detail(&self, id: TaskId) -> Result<TaskDetail, StoreError> {
+        overview::task_detail(&self.pool, self.settings, id).await
     }
 
     async fn submit(&self, request: ValidatedSubmit) -> Result<Task, StoreError> {

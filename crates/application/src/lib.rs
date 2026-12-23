@@ -4,6 +4,7 @@ pub mod identity;
 pub mod jobs;
 pub mod kubernetes_console;
 pub mod simulation;
+pub mod task_queries;
 
 use platform_domain::task::InputError;
 
@@ -17,6 +18,7 @@ pub enum StoreError {
     InvalidSubmissionJson,
     InvalidManifest,
     InvalidSubmission(InputError),
+    InvalidTaskQuery,
     IdempotencyKeyConflict,
     NotFound,
     NodeNotFound,

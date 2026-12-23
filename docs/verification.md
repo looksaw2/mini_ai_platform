@@ -125,3 +125,17 @@ Web 与 CLI 通过同一无状态 API 查询被资源引用的 Pod。支持 Secr
 | 保存 workload trace 重复 5 次 | HIGH 定时场景绝对误差 34–40 ms（验收上限 100 ms + 25 ms reconcile tick）；LOW 手动完成/fallback 场景误差 8–15 ms（上限 75 ms + 10 ms tick）。两档置信度的观测均在验收窗口内。 |
 
 完整命令、PostgreSQL 测试环境和剩余回归结果随 M16 PR 一并列出。这里的 ETA 是按当前状态反复计算的估计点，不构成完成时限保证。
+
+## M17 任务筛选、分页和详情
+
+Web 与 CLI 现在通过数据库分页 API 查询任务历史；筛选支持状态、名称、节点、GPU 资源、型号和创建时间，排序字段使用服务端白名单，游标按排序值与任务 ID 稳定续页。详情包括 GPU 分配、排队原因/ETA、Kubernetes UID 与 generation、执行尝试和状态变更。列表读 PostgreSQL 中最近确认的状态，因此 Kubernetes 提交和取消期间会如实短暂显示“等待中”或“取消中”，待后台观测确认后刷新为最终状态。
+
+| 验收 | 实际结果 |
+|---|---|
+| `TEST_DATABASE_URL=... TEST_BIND_ADDR=127.0.0.1:0 cargo test --locked --workspace` | 全部启用的 Rust workspace 测试通过；4 项按设计忽略（2 项需要专用 kind controller 环境，2 项是手工基准）。涵盖模拟与 Kubernetes 的各项过滤、排序白名单、插入期间的游标连续性、空结果、无效游标、无会话拒绝、详情 404 和状态历史。 |
+| `cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | 通过。 |
+| Web `npm test -- --run`、`npx tsc --noEmit`、`npm run build` | 13 个测试文件、100 项通过；类型检查和生产构建通过。 |
+| `bash tests/ci/console-e2e.sh` | 隔离 kind/Keycloak/PostgreSQL：Playwright 11/11 通过；CLI 全套验收通过。浏览器实际提交并取消 Job 与 GPU Deployment YAML；CLI 对 Job 提交、相同 request ID 重放、`tasks list` 和 `tasks describe --json` 读取数据库记录，确认只有一个 Job。脚本退出码为 0，清理临时集群和 schema。 |
+| Kubernetes 查询计划检查 | 5,000 行合成任务数据上运行 `EXPLAIN` 并刷新统计信息，确认常见任务列表/筛选查询使用新增的状态、时间、资源、名称与节点索引。 |
+
+kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或生产集群验证。M17 代码与上述证据已准备好，PR 仍须用户单独审批合并。

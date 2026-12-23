@@ -1,16 +1,18 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State, rejection::BytesRejection},
+    extract::{Path, Query, State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::error::{ApiError, ApiErrorCode};
+use chrono::DateTime;
 use platform_application::{
     StoreError,
     simulation::{SimulationStore, SubmitResult},
+    task_queries::{TaskDetail, TaskListItem, TaskListQuery, TaskSortField, TaskSortOrder},
 };
 use platform_domain::task::{
     AcceleratorRequest, EndDecision, FailureReason, FinishAction, InputError, MAX_GPU_COUNT,
@@ -54,6 +56,8 @@ pub(super) struct TaskView {
     runtime_estimate_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     queue_estimate: Option<QueueEstimateView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -106,7 +110,230 @@ impl TaskView {
                 confidence: estimate.confidence.as_str(),
                 fallback_runtime_used: estimate.fallback_runtime_used,
             }),
+            created_at_ms: None,
         }
+    }
+
+    fn from_list_item(item: TaskListItem) -> Self {
+        let mut task = Self::with_estimate(item.task, item.queue_estimate);
+        task.created_at_ms = Some(item.created_at_ms);
+        task
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct TaskListParams {
+    status: Option<String>,
+    name: Option<String>,
+    node_id: Option<String>,
+    resource_name: Option<String>,
+    model: Option<String>,
+    created_after: Option<String>,
+    created_before: Option<String>,
+    sort: Option<String>,
+    order: Option<String>,
+    limit: Option<u16>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct TaskListResponse {
+    items: Vec<TaskView>,
+    next_cursor: Option<String>,
+}
+
+pub(super) async fn list(
+    State(store): State<Arc<dyn SimulationStore>>,
+    Query(params): Query<TaskListParams>,
+) -> Result<Json<TaskListResponse>, ApiError> {
+    let query = parse_task_query(params)?;
+    let page = store.list_tasks(query).await?;
+    Ok(Json(TaskListResponse {
+        items: page
+            .items
+            .into_iter()
+            .map(TaskView::from_list_item)
+            .collect(),
+        next_cursor: page.next_cursor,
+    }))
+}
+
+pub(super) fn parse_task_query(params: TaskListParams) -> Result<TaskListQuery, ApiError> {
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidTaskQuery,
+            "任务筛选、排序、时间范围、分页大小或游标无效。",
+        )
+    };
+    let status = params.status.map(|value| value.to_ascii_uppercase());
+    if status.as_deref().is_some_and(|value| {
+        !matches!(
+            value,
+            "QUEUED"
+                | "RUNNING"
+                | "COMPLETED"
+                | "CANCELED"
+                | "FAILED"
+                | "CANCELING"
+                | "UNKNOWN"
+                | "UNCONFIRMED"
+        )
+    }) {
+        return Err(invalid());
+    }
+    for value in [
+        params.name.as_deref(),
+        params.node_id.as_deref(),
+        params.resource_name.as_deref(),
+        params.model.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if value.trim().is_empty() || value.len() > 256 {
+            return Err(invalid());
+        }
+    }
+    let parse_time = |value: Option<String>| -> Result<Option<i64>, ApiError> {
+        value
+            .map(|value| {
+                DateTime::parse_from_rfc3339(&value)
+                    .map(|time| time.timestamp_millis())
+                    .map_err(|_| invalid())
+            })
+            .transpose()
+    };
+    let created_after_ms = parse_time(params.created_after)?;
+    let created_before_ms = parse_time(params.created_before)?;
+    if created_after_ms
+        .zip(created_before_ms)
+        .is_some_and(|(a, b)| a > b)
+    {
+        return Err(invalid());
+    }
+    let sort =
+        TaskSortField::parse(params.sort.as_deref().unwrap_or("created_at")).ok_or_else(invalid)?;
+    let order =
+        TaskSortOrder::parse(params.order.as_deref().unwrap_or("desc")).ok_or_else(invalid)?;
+    let limit = params.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit)
+        || params
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.len() > 1024)
+    {
+        return Err(invalid());
+    }
+    let query = TaskListQuery {
+        status,
+        name: params.name,
+        node_id: params.node_id,
+        resource_name: params.resource_name,
+        model: params.model,
+        created_after_ms,
+        created_before_ms,
+        sort,
+        order,
+        limit,
+        cursor: params.cursor,
+    };
+    query.decode_cursor().map_err(|_| invalid())?;
+    Ok(query)
+}
+
+#[derive(Serialize)]
+struct TaskAllocationView {
+    node_id: Option<String>,
+    resource_name: Option<String>,
+    model: Option<String>,
+    gpu_indices: Vec<u16>,
+}
+
+#[derive(Serialize)]
+struct TaskAttemptView {
+    attempt: u16,
+    node_id: Option<String>,
+    started_at_ms: i64,
+    ended_at_ms: Option<i64>,
+    status: ApiTaskStatus,
+}
+
+#[derive(Serialize)]
+struct TaskTransitionView {
+    from_status: Option<ApiTaskStatus>,
+    to_status: ApiTaskStatus,
+    changed_at_ms: i64,
+    node_id: Option<String>,
+    attempt: u16,
+    failure_reason: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct TaskDetailView {
+    task: TaskView,
+    allocation: TaskAllocationView,
+    attempts: Vec<TaskAttemptView>,
+    transitions: Vec<TaskTransitionView>,
+}
+
+pub(super) async fn detail(
+    State(store): State<Arc<dyn SimulationStore>>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<TaskDetailView>, ApiError> {
+    let id: TaskId = raw_id.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidTaskId,
+            "任务 ID 格式无效。",
+        )
+    })?;
+    let detail = store.task_detail(id).await?;
+    Ok(Json(task_detail_view(detail)))
+}
+
+fn task_detail_view(detail: TaskDetail) -> TaskDetailView {
+    TaskDetailView {
+        task: TaskView::from_list_item(detail.item),
+        allocation: TaskAllocationView {
+            node_id: detail.allocation.node_id,
+            resource_name: detail.allocation.resource_name,
+            model: detail.allocation.model,
+            gpu_indices: detail.allocation.gpu_indices,
+        },
+        attempts: detail
+            .attempts
+            .into_iter()
+            .map(|attempt| TaskAttemptView {
+                attempt: attempt.attempt,
+                node_id: attempt.node_id,
+                started_at_ms: attempt.started_at_ms,
+                ended_at_ms: attempt.ended_at_ms,
+                status: status_view(attempt.status),
+            })
+            .collect(),
+        transitions: detail
+            .transitions
+            .into_iter()
+            .map(|transition| TaskTransitionView {
+                from_status: transition.from_status.map(status_view),
+                to_status: status_view(transition.to_status),
+                changed_at_ms: transition.changed_at_ms,
+                node_id: transition.node_id,
+                attempt: transition.attempt,
+                failure_reason: transition.failure_reason,
+            })
+            .collect(),
+    }
+}
+
+fn status_view(status: TaskStatus) -> ApiTaskStatus {
+    match status {
+        TaskStatus::Queued => ApiTaskStatus::Queued,
+        TaskStatus::Running => ApiTaskStatus::Running,
+        TaskStatus::Completed => ApiTaskStatus::Completed,
+        TaskStatus::Canceled => ApiTaskStatus::Canceled,
+        TaskStatus::Failed => ApiTaskStatus::Failed,
     }
 }
 
