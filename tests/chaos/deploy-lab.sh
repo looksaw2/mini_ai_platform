@@ -2,8 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${KUBECONFIG:?Set an explicit kubeconfig for the isolated kind cluster}"
-context="$(kubectl config current-context)"
-k=(kubectl --context "$context")
+kubectl_bin="${KUBECTL:-kubectl}"
+context="$("$kubectl_bin" --kubeconfig "$KUBECONFIG" config current-context)"
+k=("$kubectl_bin" --kubeconfig "$KUBECONFIG" --context "$context")
 namespace=mini-ai-chaos
 archive="$(mktemp)"
 trap 'unlink "$archive"' EXIT

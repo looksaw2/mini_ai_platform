@@ -169,13 +169,17 @@ async fn scheduler_submit_complete_throughput() {
                     (SELECT count(*) FROM simulated_gpus WHERE task_id IS NOT NULL)"
         ).fetch_one(&pool).await.unwrap();
         assert_eq!(results,(total as i64,0));
+        let postgres_version: String = sqlx::query_scalar("SHOW server_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         let mut submission_p50 = submission_ms.clone();
         let mut submission_p95 = submission_ms.clone();
         let mut completion_p50 = completion_ms.clone();
         let mut completion_p95 = completion_ms.clone();
         let mut queue_wait_p95 = queue_wait_ms.clone();
         println!(
-            "scheduler_benchmark strategy={strategy} concurrency={clients} nodes={node_count} cycles={total} writes={} elapsed_ms={} cycles_per_second={:.2} writes_per_second={:.2} submit_p50_ms={} submit_p95_ms={} queue_wait_p95_ms={} complete_p50_ms={} complete_p95_ms={}",
+            "scheduler_benchmark strategy={strategy} concurrency={clients} nodes={node_count} cycles={total} writes={} elapsed_ms={} cycles_per_second={:.2} writes_per_second={:.2} submit_p50_ms={} submit_p95_ms={} queue_wait_p95_ms={} complete_p50_ms={} complete_p95_ms={} postgres_version={}",
             total * 2,
             elapsed.as_millis(),
             total as f64 / elapsed.as_secs_f64(),
@@ -185,6 +189,7 @@ async fn scheduler_submit_complete_throughput() {
             percentile(&mut queue_wait_p95, 95),
             percentile(&mut completion_p50, 50),
             percentile(&mut completion_p95, 95),
+            postgres_version,
         );
     })
     .await;
@@ -295,11 +300,26 @@ async fn scheduler_seeded_policy_matrix() {
                                 .send()
                                 .await
                                 .unwrap();
-                            assert_eq!(response.status(), StatusCode::CREATED);
-                            let body: serde_json::Value = response.json().await.unwrap();
+                            let status = response.status();
+                            let response_body = response.text().await.unwrap();
+                            assert_eq!(
+                                status,
+                                StatusCode::CREATED,
+                                "seeded request worker={worker} operation={operation}: {response_body}"
+                            );
+                            let body: serde_json::Value =
+                                serde_json::from_str(&response_body).unwrap();
                             let task_id = body["task"]["id"].as_str().unwrap();
-                            let (wait_ms, running_at) = if body["task"]["status"] == "RUNNING" {
-                                (0, Instant::now())
+                            let (wait_ms, running_at, node_id) =
+                                if body["task"]["status"] == "RUNNING" {
+                                    (
+                                        0,
+                                        Instant::now(),
+                                        body["task"]["current_node"]
+                                            .as_str()
+                                            .unwrap()
+                                            .to_owned(),
+                                    )
                             } else {
                                 assert_eq!(body["task"]["status"], "QUEUED");
                                 let wait = wait_until_running(
@@ -307,7 +327,14 @@ async fn scheduler_seeded_policy_matrix() {
                                     uuid::Uuid::parse_str(task_id).unwrap(),
                                 )
                                 .await;
-                                (wait, Instant::now())
+                                let node_id: String = sqlx::query_scalar(
+                                    "SELECT assigned_node_id FROM tasks WHERE id = $1",
+                                )
+                                .bind(uuid::Uuid::parse_str(task_id).unwrap())
+                                .fetch_one(&query_pool)
+                                .await
+                                .unwrap();
+                                (wait, Instant::now(), node_id)
                             };
                             let occupied: i64 = sqlx::query_scalar(
                                 "SELECT count(*) FROM simulated_gpus WHERE task_id IS NOT NULL",
@@ -331,6 +358,7 @@ async fn scheduler_seeded_policy_matrix() {
                                 finish_at.elapsed().as_millis(),
                                 gpu_count,
                                 occupied,
+                                node_id,
                             ));
                         }
                         samples
@@ -349,20 +377,28 @@ async fn scheduler_seeded_policy_matrix() {
                     .sum::<u128>();
                 let max_occupied = samples.iter().map(|sample| sample.6).max().unwrap_or(0);
                 let mut scenarios = BTreeMap::<String, Vec<u128>>::new();
+                let mut placements = BTreeMap::<String, BTreeMap<String, usize>>::new();
                 for sample in &samples {
                     scenarios.entry(sample.0.clone()).or_default().push(sample.1);
+                    *placements
+                        .entry(sample.0.clone())
+                        .or_default()
+                        .entry(sample.7.clone())
+                        .or_default() += 1;
                 }
                 let scenario_results = scenarios
                     .into_iter()
                     .map(|(name, values)| {
                         let max = values.iter().copied().max().unwrap_or(0);
                         let starved = values.iter().filter(|value| **value > starvation_threshold_ms).count();
+                        let placements_by_node = placements.get(&name).cloned().unwrap_or_default();
                         (name, json!({
                             "tasks": values.len(),
                             "queue_wait_p50_ms": percentile(&mut values.clone(), 50),
                             "queue_wait_p95_ms": percentile(&mut values.clone(), 95),
                             "queue_wait_max_ms": max,
                             "starvation_count": starved,
+                            "placements_by_node": placements_by_node,
                         }))
                     })
                     .collect::<serde_json::Map<_, _>>();
@@ -420,9 +456,15 @@ async fn scheduler_seeded_policy_matrix() {
     }
     let output = serde_json::to_vec_pretty(&json!({
         "benchmark": "m12_seeded_policy_matrix",
+        "run_at_utc": env::var("SCHEDULER_BENCH_RUN_AT").unwrap_or_default(),
         "runtime": {
             "os": env::consts::OS,
             "architecture": env::consts::ARCH,
+            "kernel": std::process::Command::new("uname").args(["-srvo"]).output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()).unwrap_or_default(),
+            "cpu_model": std::fs::read_to_string("/proc/cpuinfo").ok()
+                .and_then(|contents| contents.lines().find_map(|line| line.strip_prefix("model name\t: ").map(str::to_owned)))
+                .unwrap_or_default(),
             "available_parallelism": std::thread::available_parallelism().map(|count| count.get()).unwrap_or(0),
             "rustc": std::process::Command::new("rustc").arg("--version").output()
                 .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()).unwrap_or_default(),

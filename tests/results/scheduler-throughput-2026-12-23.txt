@@ -1,0 +1,9 @@
+run_at_utc=2026-12-23T02:06:23Z
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-2)
+kernel=Linux 7.3.9-arch1-1 #1 SMP PREEMPT_DYNAMIC Mon, 14 Dec 2026 17:35:41 +0000 GNU/Linux
+cpu_model=AMD Ryzen 5 7500F 6-Core Processor
+available_parallelism=12
+clients=64 operations_per_client=10 node_count=64
+scheduler_benchmark strategy=global concurrency=64 nodes=64 cycles=640 writes=1280 elapsed_ms=4888 cycles_per_second=130.93 writes_per_second=261.86 submit_p50_ms=314 submit_p95_ms=434 queue_wait_p95_ms=0 complete_p50_ms=163 complete_p95_ms=208 postgres_version=17.11
+scheduler_benchmark strategy=node concurrency=64 nodes=64 cycles=640 writes=1280 elapsed_ms=2188 cycles_per_second=292.47 writes_per_second=584.94 submit_p50_ms=155 submit_p95_ms=220 queue_wait_p95_ms=0 complete_p50_ms=51 complete_p95_ms=88 postgres_version=17.11
+scheduler_benchmark strategy=gpu concurrency=64 nodes=64 cycles=640 writes=1280 elapsed_ms=2062 cycles_per_second=310.27 writes_per_second=620.53 submit_p50_ms=142 submit_p95_ms=207 queue_wait_p95_ms=0 complete_p50_ms=46 complete_p95_ms=84 postgres_version=17.11

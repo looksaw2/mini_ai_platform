@@ -1,6 +1,7 @@
 """Exercise real post-commit response loss. Exit 1 if any retry breaks the contract."""
 from contextlib import contextmanager
 import json
+import os
 import subprocess
 import sys
 from time import monotonic
@@ -193,7 +194,8 @@ def control_case(lab, writer, other, base):
 
 
 def reset(lab):
-    lab.sql("TRUNCATE TABLE public.task_submission_keys, public.tasks RESTART IDENTITY")
+    # DELETE keeps the simulated GPU inventory intact while cascading task history and keys.
+    lab.sql("DELETE FROM public.tasks")
 
 
 def concurrent_case(lab, writer, other, base):
@@ -235,7 +237,14 @@ def concurrent_case(lab, writer, other, base):
                       "rows": relevant(rows), "occupancy": occupancy}), flush=True)
 
 def run(concurrent_only=False):
-    lab = RetryLab("kubectl", "kind-mini-ai-chaos", NAMESPACE)
+    kubectl = os.environ.get("KUBECTL", "kubectl")
+    context = os.environ.get("KUBE_CONTEXT") or subprocess.run(
+        [kubectl, "--kubeconfig", os.environ["KUBECONFIG"], "config", "current-context"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    lab = RetryLab(kubectl, context, NAMESPACE)
     namespace = lab.get("namespace", NAMESPACE)
     check(namespace["metadata"]["labels"].get("chaos-retry-fixture") == "true",
           "Refusing to reset anything outside the retry fixture")

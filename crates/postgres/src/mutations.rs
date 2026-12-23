@@ -968,10 +968,6 @@ async fn schedule_pending(
     connection: &mut PgConnection,
     settings: SchedulerSettings,
 ) -> Result<(), StoreError> {
-    sqlx::query("UPDATE tasks SET transient_contention = FALSE, transient_contention_at = NULL WHERE status = 'QUEUED' AND transient_contention")
-        .execute(&mut *connection)
-        .await
-        .map_err(database_error)?;
     if settings.concurrency != Concurrency::Global {
         return schedule_pending_fine_grained(connection, settings).await;
     }
@@ -1002,6 +998,11 @@ async fn schedule_pending_fine_grained(
     let mut capacities = available_capacities(connection).await?;
     let mut reserved_pools = Vec::<(NodeId, String, String)>::new();
     for task in &queue {
+        if !try_lock_queued_task(connection, task.id).await? {
+            // A peer is already deciding this task. Skip the row instead of
+            // waiting while holding a node or slot lock.
+            continue;
+        }
         let mut placed = false;
         let request = request_for_task(task);
         let unreserved = without_reserved_pools(&capacities, &reserved_pools);
@@ -1038,6 +1039,20 @@ async fn schedule_pending_fine_grained(
         }
     }
     Ok(())
+}
+
+async fn try_lock_queued_task(
+    connection: &mut PgConnection,
+    task_id: TaskId,
+) -> Result<bool, StoreError> {
+    let locked: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE id = $1 AND status = 'QUEUED' FOR UPDATE SKIP LOCKED",
+    )
+    .bind(task_id.as_uuid())
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(database_error)?;
+    Ok(locked.is_some())
 }
 
 fn request_for_task(task: &QueuedTask) -> AcceleratorRequest {
