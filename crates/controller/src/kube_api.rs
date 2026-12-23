@@ -286,14 +286,20 @@ impl WorkloadApi for KubernetesApi {
                 api.delete(name, &params)
                     .await
                     .map(|_| ())
-                    .map_err(api_error)
+                    .or_else(|error| match error {
+                        kube::Error::Api(error) if error.code == 404 => Ok(()),
+                        error => Err(api_error(error)),
+                    })
             }
             WorkloadKind::Deployment => {
                 let api: Api<Deployment> = Api::namespaced(self.client.clone(), &self.namespace);
                 api.delete(name, &params)
                     .await
                     .map(|_| ())
-                    .map_err(api_error)
+                    .or_else(|error| match error {
+                        kube::Error::Api(error) if error.code == 404 => Ok(()),
+                        error => Err(api_error(error)),
+                    })
             }
         }
     }
