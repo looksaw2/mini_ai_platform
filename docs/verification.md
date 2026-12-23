@@ -170,5 +170,6 @@ kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或�
 | 调度算法 trace 比较 | 固定 seed `20261222` 的 10 节点/40 GPU、64 客户端矩阵完成全部 12 个 placement × queue policy 组合；无场景超过 5 秒饥饿阈值。CPU、kernel、Rust、PostgreSQL、等待分布和节点分配原始数据在 [`tests/results/scheduler-policy-matrix-2026-12-23.json`](../tests/results/scheduler-policy-matrix-2026-12-23.json)。 |
 | 并发策略吞吐 | 64 客户端、64 节点、每组 640 cycles / 1,280 writes：global 261.86 writes/s，node 584.94，gpu 620.53；p50/p95、等待时间及 PostgreSQL 17.11 在 [`tests/results/scheduler-throughput-2026-12-23.txt`](../tests/results/scheduler-throughput-2026-12-23.txt)。这是 AMD Ryzen 5 7500F/Linux 本地样本，不是生产容量承诺。 |
 | Manifest 与发布包 | Kubernetes manifest 检查 2/2、native release packaging 检查 4/4、Compose config 和 `kubectl kustomize deployment/kubernetes` 通过；CI 已增加 Web/Rust、干净 Compose E2E、三平台 release build 与隔离 Chaos Mesh jobs。 |
+| CI 冷 Docker 镜像预检 | PR #14 的首次干净 runner 运行暴露 `postgres:17-alpine` 未预拉取；新增镜像缺失模拟测试，修复后 `bash tests/chaos/test_deploy_lab_image_preflight.sh` 通过。含此修复的新 CI 结果待回报。 |
 
 以上证据覆盖本计划 A1–A4、B1–B5、C1–C5、D1–D5。PR 分支上的 CI 仍需完成；本地集成结果不代替 PR 检查，也不代表依赖 PR 已获人工批准或合并。

@@ -8,6 +8,9 @@ k=("$kubectl_bin" --kubeconfig "$KUBECONFIG" --context "$context")
 namespace=mini-ai-chaos
 archive="$(mktemp)"
 trap 'unlink "$archive"' EXIT
+if ! docker image inspect postgres:17-alpine >/dev/null 2>&1; then
+  docker pull --platform linux/amd64 postgres:17-alpine
+fi
 docker save --platform linux/amd64 -o "$archive" mini-ai-platform-chaos:local postgres:17-alpine
 for node in "$("${k[@]}" get node -l chaos-gpu-node=node-a -o jsonpath='{.items[0].metadata.name}')" \
             "$("${k[@]}" get node -l chaos-gpu-node=node-b -o jsonpath='{.items[0].metadata.name}')"; do

@@ -175,5 +175,7 @@ jobs:
           printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
       - name: Build the exact API binary used by the disposable cluster
         run: cargo +stable build --locked --package mini_ai_platform --bin mini_ai_platform
+      - name: Test cold Docker image preflight for Chaos Mesh lab
+        run: bash tests/chaos/test_deploy_lab_image_preflight.sh
       - name: Run isolated Chaos Mesh response-loss, Pod-kill and PostgreSQL recovery suite
         run: bash tests/chaos/run-isolated-lab.sh
