@@ -480,7 +480,10 @@ async fn kind_outbox_replays_after_kubernetes_accepts_create_and_delete() {
             lease_ms: 30_000,
             retry_base_ms: 10,
             retry_max_ms: 100,
-            max_attempts: 5,
+            // Kubernetes removes the Job asynchronously after accepting DELETE.
+            // Keep retrying through the Pod termination window instead of
+            // dead-lettering the response-loss recovery test after five attempts.
+            max_attempts: 100,
         };
         assert!(worker.reconcile_once(quick_retry).await.unwrap());
         let observed = backend
