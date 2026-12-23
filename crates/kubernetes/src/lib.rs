@@ -170,8 +170,9 @@ impl JobBackend for Kubernetes {
             let allocatable = node["status"]["allocatable"]
                 .as_object()
                 .ok_or(BackendUnavailable)?;
-            let count = allocatable[&self.config.gpu_resource]
-                .as_str()
+            let count = allocatable
+                .get(&self.config.gpu_resource)
+                .and_then(Value::as_str)
                 .map(str::parse::<u32>)
                 .transpose()
                 .map_err(|_| BackendUnavailable)?
@@ -2368,6 +2369,49 @@ mod manifest_tests {
         assert!(nodes[0].accelerators.iter().any(|pool| {
             pool.resource_name == "amd.com/gpu" && pool.model == "MI300X" && pool.total == 2
         }));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nodes_without_the_selected_gpu_resource_are_skipped_without_panicking() {
+        use axum::{Json, Router, routing::get};
+        use std::future::IntoFuture;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/v1/nodes",
+            get(|| async {
+                Json(json!({"items":[{
+                    "metadata":{"name":"cpu-only"},
+                    "status":{"allocatable":{"cpu":"4","memory":"8Gi"}}
+                }]}))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let backend = Kubernetes::new(
+            KubernetesConfig {
+                api_url: format!("http://{address}/").parse().unwrap(),
+                namespace: "training".into(),
+                gpu_resource: "nvidia.com/gpu".into(),
+                scheduler_name: None,
+                job_image: "trainer:v1".into(),
+                job_command: None,
+                job_args: None,
+                job_backoff_limit: 0,
+                read_only: false,
+                node_locations: BTreeMap::new(),
+                resource_aliases: BTreeMap::new(),
+                resource_columns: BTreeMap::new(),
+                request_timeout: Duration::from_secs(2),
+            },
+            "test-token".into(),
+            None,
+        )
+        .unwrap();
+
+        assert!(backend.nodes().await.unwrap().is_empty());
         server.abort();
     }
 
