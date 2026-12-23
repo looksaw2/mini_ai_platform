@@ -174,7 +174,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Implement Web filters, sort state, page navigation, and detail drawer with refresh-race handling.
 - [x] Implement matching CLI commands and machine-readable JSON output.
 - [x] Run Web component tests, HTTP integration tests, browser E2E, CLI parser/integration tests, and verify query plans for indexed common filters.
-- [ ] Commit M17 and await approval.
+- [x] Commit M17 and await approval (Draft PR #11 is open; merge remains pending manual approval).
 
 ### Task 8: M18 — Operational health and Prometheus metrics
 
