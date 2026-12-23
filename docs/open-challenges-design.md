@@ -108,15 +108,14 @@ sequenceDiagram
 
 ### A1. 多个请求并发提交，避免 GPU 超额分配
 
-**问题与动机。**多个 API 请求可能同时看到同一张卡空闲。如果“先读余量、再写任务”不是一个受协调的原子操作，两个请求都可能取得同一资源。
-
-**采用方案。**把任务状态和模拟 GPU 槽位放在 PostgreSQL；提交、结束、队列补位在事务中写入。通过 `SCHEDULER_CONCURRENCY_STRATEGY` 可选择 `global`、`node` 或 `gpu` 协调粒度，任务仍必须在单个节点上满足完整 GPU 数量。
-
-**为什么这样选。**数据库本来就是持久状态来源；用同一事务约束状态和卡槽，可以在 API 多副本之间复用同一把“协调器”。只用进程内锁无法保护另一副本。单纯使用全局锁容易证明正确，但所有写请求都排队；提供细粒度策略，便于按实际数据库和负载比较吞吐与排队延迟。
-
-**代价和边界。**节点/GPU 行锁与竞争后的队列重试更复杂；严格 FIFO 需要更强协调，会牺牲部分并行度。锁策略切换要求同一数据库上的实例使用一致配置。
-
-**验收依据。**多进程竞争、容量不变量、同键重放和策略矩阵见 [并发方案](scheduler-concurrency.md)、[验收记录](verification.md) 及 `crates/server/tests/http_concurrency.rs`、`crates/server/tests/scheduler_benchmark.rs`。
+| 项目 | 说明 |
+|---|---|
+| 原题挑战 | 多个请求同时提交任务，如何避免 GPU 超额分配？ |
+| 问题与动机 | 多个 API 请求可能同时看到同一张卡空闲。如果“先读余量、再写任务”不是受协调的原子操作，两个请求可能同时取得同一资源。 |
+| 采用方案 | 把任务状态和模拟 GPU 槽位放在 PostgreSQL；提交、结束和队列补位在事务中写入。通过 `SCHEDULER_CONCURRENCY_STRATEGY` 选择 `global`、`node` 或 `gpu` 协调粒度。任务仍必须在单个节点上满足完整 GPU 数量。 |
+| 为什么这样选 | PostgreSQL 是持久状态来源；同一事务约束任务状态和卡槽，可在 API 多副本间共享协调。进程内锁无法保护其他副本。全局锁容易推理但会让写请求互相等待；细粒度策略允许按数据库和负载比较吞吐与排队延迟。 |
+| 代价和边界 | 节点/GPU 行锁与竞争后的队列重试更复杂；严格 FIFO 需要更强协调，会牺牲部分并行度。同一数据库上的实例必须使用一致的锁策略配置。 |
+| 验收依据 | 多进程竞争、容量不变量、同键重放和策略矩阵见 [并发方案](scheduler-concurrency.md)、[验收记录](verification.md)、`crates/server/tests/http_concurrency.rs` 和 `crates/server/tests/scheduler_benchmark.rs`。 |
 
 ### A2. 后端有多个副本，避免任务被重复调度
 
