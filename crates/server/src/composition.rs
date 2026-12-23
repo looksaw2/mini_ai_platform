@@ -96,6 +96,8 @@ struct RealCluster {
     #[serde(default)]
     job_backoff_limit: i32,
     #[serde(default)]
+    gpu_workload_controller: bool,
+    #[serde(default)]
     read_only: bool,
     token_env: String,
     ca_pem_env: Option<String>,
@@ -224,6 +226,7 @@ fn kubernetes(
             job_command: entry.job_command,
             job_args: entry.job_args,
             job_backoff_limit: entry.job_backoff_limit,
+            gpu_workload_controller: entry.gpu_workload_controller,
             read_only: entry.read_only,
             node_locations: node_locations.unwrap_or_default(),
             resource_aliases: entry.resource_aliases,

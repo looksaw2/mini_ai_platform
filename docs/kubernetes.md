@@ -10,11 +10,13 @@ YAML 任务提交目前只接受单个 Job 或 Deployment，并且容器必须�
 
 真实集群条目可设置 `"read_only":true`。服务端会拒绝任务提交和取消等写操作；Kubernetes RBAC 仍是底层的资源授权边界。默认值为 `false`。
 
-平台用自身任务 UUID 生成稳定的资源名称，在 Job / Deployment 和 Pod 模板复制任务标签。提交和取消先在同一 PostgreSQL 事务中写入任务意图与 outbox 项，再由每个 API 副本可运行的 worker 处理。worker 用 `FOR UPDATE SKIP LOCKED` 领取带过期时间的租约，调用 Kubernetes 时不持有数据库行锁。创建前先按稳定名称 GET；创建回包丢失或进程退出后，重放会读取并校验受管任务标签与 UID，再写回观测到的 UID 和 generation。过期租约允许另一副本接管，旧租约持有者不能提交状态。
+平台用自身任务 UUID 生成稳定的资源名称，在 Job / Deployment 和 Pod 模板复制任务标签。提交和取消先在同一 PostgreSQL 事务中写入任务意图与 outbox 项，再由每个 API 副本可运行的 worker 处理。worker 用 `FOR UPDATE SKIP LOCKED` 领取带过期时间的租约，调用 Kubernetes 时不持有数据库行锁。默认直接创建原生 Job / Deployment；集群配置 `gpu_workload_controller=true` 时，worker 以稳定名称创建 `platform.mini-ai.io/v1alpha1 GpuWorkload`，由集群内 Controller 创建子工作负载并回报条件状态。控制器路径的重试同样读取并核对受管标签、任务 ID 和 UID；过期租约允许另一 API 副本接管，旧租约持有者不能提交状态。
 
 取消也先持久化意图，再按保存的 UID 前置条件 DELETE。DELETE 成功只表示请求被接受；对象仍存在或处于 deletionTimestamp 时，任务继续显示 `CANCELING` 并按退避时间重试。只有后续 GET 观察到对象不存在才记为 `CANCELED`。无法确认的创建显示 `UNCONFIRMED`，UID 替换或持续失败会保留错误并进入可见的死信状态。任务所有者可调用 `POST /api/v1/clusters/{cluster}/tasks/{id}/replay` 重放死信项；每个租约仍只允许一个副本处理。
 
 Outbox worker 的轮询周期、租约时长、最大尝试次数及退避上下限由 `.env.example` 中的 `KUBE_OUTBOX_*` 环境变量控制。此流程提供 PostgreSQL 与 Kubernetes 之间的至少一次重放和最终收敛，不声称跨系统 ACID。稳定对象名、UID 检查和 Kubernetes UID 删除前置条件共同避免重试造成重复对象或误删替换对象。
+
+启用控制器模式时，先把 [CRD](../deployment/kubernetes/crd/gpuworkload.yaml) 与 [Controller/RBAC](../deployment/kubernetes/controller.yaml) 安装到对应的真实集群和任务命名空间，再在该集群条目设置 `gpu_workload_controller:true`。每个目标集群需运行自己的 Controller 副本；API 使用外部变量指定的 kubeconfig 等价 token/CA 连接目标集群，Controller 使用目标集群内的 ServiceAccount。Controller 只管理 Job、Deployment、Pod 和 GpuWorkload 状态，GPU 仍由 Kubernetes Scheduler 与 device plugin 分配。双副本基于 level-triggered watch 和 server-side apply 协作，不需要平台自行发放设备锁。CRD 的 `taskId` 与 `targetKind` 不能修改，Controller 只接受 namespace 内的受管 workload 模板。
 
 [GPU Job YAML 示例](../examples/kubernetes/gpu-job.yaml) 展示两卡 Job 的资源声明。[生成器](../examples/kubernetes/render_gpu_job.py) 从环境变量读取命名空间、镜像、资源名、卡数、任务 ID 和 Job 名称；按 [环境变量样例](../.env.example) 注入参数，运行 `python3 examples/kubernetes/render_gpu_job.py` 可生成受管 Job JSON。平台提交时会接管名称、namespace 和任务标签。实际 GPU 分配结果以目标集群为准。[Kubernetes Job](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
 

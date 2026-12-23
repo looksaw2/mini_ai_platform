@@ -40,6 +40,7 @@ pub struct KubernetesConfig {
     pub job_command: Option<Vec<String>>,
     pub job_args: Option<Vec<String>>,
     pub job_backoff_limit: i32,
+    pub gpu_workload_controller: bool,
     pub read_only: bool,
     pub node_locations: BTreeMap<String, NodeLocation>,
     pub resource_aliases: BTreeMap<String, String>,
@@ -148,6 +149,13 @@ impl Kubernetes {
         )
     }
 
+    fn gpu_workload_path(&self) -> String {
+        format!(
+            "apis/platform.mini-ai.io/v1alpha1/namespaces/{}/gpuworkloads",
+            self.config.namespace
+        )
+    }
+
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         self.http
             .request(
@@ -249,6 +257,20 @@ impl JobBackend for Kubernetes {
         id: Uuid,
         kind: WorkloadKind,
     ) -> Result<Option<LiveJob>, BackendUnavailable> {
+        if self.config.gpu_workload_controller {
+            let response = self
+                .request(
+                    Method::GET,
+                    &format!("{}/{}", self.gpu_workload_path(), resource_name(id)),
+                )
+                .send()
+                .await
+                .map_err(|_| BackendUnavailable)?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            return parse_gpu_workload(&response_json(Ok(response)).await?, id, kind).map(Some);
+        }
         let response = self
             .request(
                 Method::GET,
@@ -269,6 +291,31 @@ impl JobBackend for Kubernetes {
             return Err(BackendUnavailable);
         }
         let manifest = self.workload_manifest(id, spec)?;
+        if self.config.gpu_workload_controller {
+            let gpu_workload = json!({
+                "apiVersion": "platform.mini-ai.io/v1alpha1",
+                "kind": "GpuWorkload",
+                "metadata": {"name": resource_name(id), "labels": managed_labels(id)},
+                "spec": {
+                    "taskId": id.to_string(),
+                    "targetKind": match spec.kind { WorkloadKind::Job => "Job", WorkloadKind::Deployment => "Deployment" },
+                    "gpuCount": spec.gpu_count,
+                    "gpuResource": self.config.gpu_resource,
+                    "workloadTemplate": manifest,
+                    "cancelRequested": false
+                }
+            });
+            let response = self
+                .request(Method::POST, &self.gpu_workload_path())
+                .json(&gpu_workload)
+                .send()
+                .await
+                .map_err(|_| BackendUnavailable)?;
+            if response.status() == StatusCode::CONFLICT {
+                return self.job(id, spec.kind).await?.ok_or(BackendUnavailable);
+            }
+            return parse_gpu_workload(&response_json(Ok(response)).await?, id, spec.kind);
+        }
         let kind = spec.kind;
         let response = self
             .request(Method::POST, &self.resource_path(kind))
@@ -285,6 +332,34 @@ impl JobBackend for Kubernetes {
 
     async fn jobs(&self) -> Result<BTreeMap<Uuid, LiveJob>, BackendUnavailable> {
         let mut jobs = BTreeMap::new();
+        if self.config.gpu_workload_controller {
+            let manifest = response_json(
+                self.request(Method::GET, &self.gpu_workload_path())
+                    .query(&[(
+                        "labelSelector",
+                        "app.kubernetes.io/managed-by=mini-ai-platform",
+                    )])
+                    .send()
+                    .await,
+            )
+            .await?;
+            for resource in items(&manifest)? {
+                let id = resource["metadata"]["labels"]["mini-ai-platform-task"]
+                    .as_str()
+                    .and_then(|value| value.parse::<Uuid>().ok());
+                if let Some(id) = id {
+                    let kind = match resource["spec"]["targetKind"].as_str() {
+                        Some("Job") => WorkloadKind::Job,
+                        Some("Deployment") => WorkloadKind::Deployment,
+                        _ => continue,
+                    };
+                    if let Ok(job) = parse_gpu_workload(resource, id, kind) {
+                        jobs.insert(id, job);
+                    }
+                }
+            }
+            return Ok(jobs);
+        }
         for kind in [WorkloadKind::Job, WorkloadKind::Deployment] {
             let manifest = response_json(
                 self.request(Method::GET, &self.resource_path(kind))
@@ -318,6 +393,28 @@ impl JobBackend for Kubernetes {
     ) -> Result<(), BackendUnavailable> {
         if self.config.read_only {
             return Err(BackendUnavailable);
+        }
+        if self.config.gpu_workload_controller {
+            let response = self
+                .request(
+                    Method::PATCH,
+                    &format!("{}/{}", self.gpu_workload_path(), resource_name(id)),
+                )
+                .header("content-type", "application/merge-patch+json")
+                .json(&json!({"spec":{"cancelRequested":true}}))
+                .send()
+                .await
+                .map_err(|_| BackendUnavailable)?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(());
+            }
+            let resource = response_json(Ok(response)).await?;
+            let workload = parse_gpu_workload(&resource, id, kind)?;
+            return if workload.uid == uid {
+                Ok(())
+            } else {
+                Err(BackendUnavailable)
+            };
         }
         let response = self
             .request(
@@ -2004,6 +2101,67 @@ fn parse_workload(
     })
 }
 
+fn parse_gpu_workload(
+    resource: &Value,
+    id: Uuid,
+    kind: WorkloadKind,
+) -> Result<LiveJob, BackendUnavailable> {
+    let labels = &resource["metadata"]["labels"];
+    let expected_kind = match kind {
+        WorkloadKind::Job => "Job",
+        WorkloadKind::Deployment => "Deployment",
+    };
+    if labels["app.kubernetes.io/managed-by"] != "mini-ai-platform"
+        || labels["mini-ai-platform-task"] != id.to_string()
+        || resource["spec"]["taskId"] != id.to_string()
+        || resource["spec"]["targetKind"] != expected_kind
+    {
+        return Err(BackendUnavailable);
+    }
+    let uid = resource["metadata"]["uid"]
+        .as_str()
+        .ok_or(BackendUnavailable)?
+        .to_owned();
+    let conditions = resource["status"]["conditions"].as_array();
+    let observed_phase = conditions
+        .and_then(|conditions| {
+            conditions
+                .iter()
+                .find(|condition| condition["status"] == "True" && condition["type"] != "Accepted")
+        })
+        .and_then(|condition| condition["type"].as_str());
+    let status = observed_phase
+        .map(|condition| match condition {
+            "Scheduled" => JobStatus::Queued,
+            "Running" => JobStatus::Running,
+            "Succeeded" => JobStatus::Completed,
+            "Failed" => JobStatus::Failed,
+            "Canceling" => JobStatus::Canceling,
+            "Canceled" => JobStatus::Canceled,
+            "Unknown" => JobStatus::Unknown,
+            _ => JobStatus::Queued,
+        })
+        .unwrap_or_else(|| {
+            if conditions.is_some_and(|conditions| {
+                conditions.iter().any(|condition| {
+                    condition["type"] == "Accepted" && condition["status"] == "True"
+                })
+            }) {
+                JobStatus::Queued
+            } else {
+                JobStatus::Unconfirmed
+            }
+        });
+    Ok(LiveJob {
+        uid,
+        generation: resource["metadata"]["generation"]
+            .as_i64()
+            .unwrap_or_default(),
+        status,
+        deleting: !resource["metadata"]["deletionTimestamp"].is_null(),
+    })
+}
+
 fn parse_manifest(yaml: &str, gpu_resource: &str) -> Result<WorkloadSpec, ManifestError> {
     if yaml.trim().is_empty() || yaml.len() > 128 * 1024 || !gpu_resource.contains('/') {
         return Err(ManifestError);
@@ -2341,6 +2499,7 @@ mod manifest_tests {
                 job_command: None,
                 job_args: None,
                 job_backoff_limit: 0,
+                gpu_workload_controller: false,
                 read_only: false,
                 node_locations: BTreeMap::new(),
                 resource_aliases: BTreeMap::new(),
@@ -2401,6 +2560,7 @@ mod manifest_tests {
                 job_command: None,
                 job_args: None,
                 job_backoff_limit: 0,
+                gpu_workload_controller: false,
                 read_only: false,
                 node_locations: BTreeMap::new(),
                 resource_aliases: BTreeMap::new(),
@@ -2427,6 +2587,7 @@ mod manifest_tests {
             job_command: None,
             job_args: None,
             job_backoff_limit: 0,
+            gpu_workload_controller: false,
             read_only: false,
             node_locations: BTreeMap::new(),
             resource_aliases: BTreeMap::new(),
@@ -2578,6 +2739,204 @@ mod manifest_tests {
             manifest["spec"]["template"]["spec"]["automountServiceAccountToken"],
             false
         );
+    }
+}
+
+#[cfg(test)]
+mod gpu_workload_api_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::{Path, State},
+        routing::{get, post},
+    };
+    use platform_application::jobs::WorkloadKind;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Default)]
+    struct ApiState {
+        workload: Arc<Mutex<Option<Value>>>,
+        created: Arc<Mutex<Vec<Value>>>,
+        patches: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn create_workload(
+        State(state): State<ApiState>,
+        Json(mut workload): Json<Value>,
+    ) -> Json<Value> {
+        workload["metadata"]["uid"] = json!("gpu-workload-uid");
+        workload["metadata"]["generation"] = json!(1);
+        workload["status"] = json!({"conditions":[{
+            "type":"Accepted", "status":"True", "reason":"Accepted", "message":"accepted"
+        }]});
+        state.created.lock().unwrap().push(workload.clone());
+        *state.workload.lock().unwrap() = Some(workload.clone());
+        Json(workload)
+    }
+
+    async fn list_workloads(State(state): State<ApiState>) -> Json<Value> {
+        Json(
+            json!({"items": state.workload.lock().unwrap().clone().into_iter().collect::<Vec<_>>()}),
+        )
+    }
+
+    async fn get_workload(State(state): State<ApiState>, Path(_name): Path<String>) -> Json<Value> {
+        Json(
+            state
+                .workload
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("created workload"),
+        )
+    }
+
+    async fn patch_workload(
+        State(state): State<ApiState>,
+        Path(_name): Path<String>,
+        Json(patch): Json<Value>,
+    ) -> Json<Value> {
+        state.patches.lock().unwrap().push(patch.clone());
+        let mut workload = state.workload.lock().unwrap();
+        let value = workload.as_mut().expect("created workload");
+        value["spec"]["cancelRequested"] = patch["spec"]["cancelRequested"].clone();
+        Json(value.clone())
+    }
+
+    async fn backend(
+        state: ApiState,
+        controller_enabled: bool,
+    ) -> (
+        Kubernetes,
+        tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    ) {
+        use std::future::IntoFuture;
+
+        let app = Router::new()
+            .route(
+                "/apis/platform.mini-ai.io/v1alpha1/namespaces/training/gpuworkloads",
+                post(create_workload).get(list_workloads),
+            )
+            .route(
+                "/apis/platform.mini-ai.io/v1alpha1/namespaces/training/gpuworkloads/{name}",
+                get(get_workload).patch(patch_workload),
+            )
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let backend = Kubernetes::new(
+            KubernetesConfig {
+                api_url: format!("http://{address}/").parse().unwrap(),
+                namespace: "training".into(),
+                gpu_resource: "nvidia.com/gpu".into(),
+                scheduler_name: None,
+                job_image: "trainer:v1".into(),
+                job_command: None,
+                job_args: None,
+                job_backoff_limit: 0,
+                gpu_workload_controller: controller_enabled,
+                read_only: false,
+                node_locations: BTreeMap::new(),
+                resource_aliases: BTreeMap::new(),
+                resource_columns: BTreeMap::new(),
+                request_timeout: Duration::from_secs(2),
+            },
+            "test-token".into(),
+            None,
+        )
+        .unwrap();
+        (backend, server)
+    }
+
+    fn job_spec() -> WorkloadSpec {
+        WorkloadSpec {
+            name: "gpu-training-example".into(),
+            gpu_count: 2,
+            kind: WorkloadKind::Job,
+            manifest_yaml: Some(include_str!("../../../examples/kubernetes/gpu-job.yaml").into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_mode_creates_a_stable_gpu_workload_with_validated_template() {
+        let state = ApiState::default();
+        let (backend, server) = backend(state.clone(), true).await;
+        let id = Uuid::new_v4();
+
+        let created = backend.create(id, &job_spec()).await.unwrap();
+
+        assert_eq!(created.uid, "gpu-workload-uid");
+        assert_eq!(created.status, JobStatus::Queued);
+        let submitted = state.created.lock().unwrap();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0]["kind"], "GpuWorkload");
+        assert_eq!(submitted[0]["metadata"]["name"], resource_name(id));
+        assert_eq!(
+            submitted[0]["metadata"]["labels"]["mini-ai-platform-task"],
+            id.to_string()
+        );
+        assert_eq!(submitted[0]["spec"]["taskId"], id.to_string());
+        assert_eq!(submitted[0]["spec"]["targetKind"], "Job");
+        assert_eq!(submitted[0]["spec"]["gpuCount"], 2);
+        assert_eq!(submitted[0]["spec"]["workloadTemplate"]["kind"], "Job");
+        drop(submitted);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn controller_mode_reads_status_from_workload_and_lists_managed_tasks() {
+        let state = ApiState::default();
+        let (backend, server) = backend(state.clone(), true).await;
+        let id = Uuid::new_v4();
+        backend.create(id, &job_spec()).await.unwrap();
+        {
+            let mut stored = state.workload.lock().unwrap();
+            let workload = stored.as_mut().unwrap();
+            workload["status"]["conditions"] = json!([
+                {"type":"Accepted", "status":"True"},
+                {"type":"Running", "status":"True"}
+            ]);
+        }
+
+        let live = backend.job(id, WorkloadKind::Job).await.unwrap().unwrap();
+        assert_eq!(live.status, JobStatus::Running);
+        let listed = backend.jobs().await.unwrap();
+        assert_eq!(listed.get(&id).unwrap().status, JobStatus::Running);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn controller_mode_cancel_patches_intent_and_keeps_uid_guard() {
+        let state = ApiState::default();
+        let (backend, server) = backend(state.clone(), true).await;
+        let id = Uuid::new_v4();
+        let created = backend.create(id, &job_spec()).await.unwrap();
+
+        backend
+            .delete(id, &created.uid, WorkloadKind::Job)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.patches.lock().unwrap().as_slice(),
+            &[json!({"spec":{"cancelRequested":true}})]
+        );
+        assert_eq!(
+            state.workload.lock().unwrap().as_ref().unwrap()["spec"]["cancelRequested"],
+            true
+        );
+        assert!(
+            backend
+                .delete(id, "replacement-uid", WorkloadKind::Job)
+                .await
+                .is_err()
+        );
+
+        server.abort();
     }
 }
 
@@ -2757,6 +3116,7 @@ mod api_discovery_tests {
             job_command: None,
             job_args: None,
             job_backoff_limit: 0,
+            gpu_workload_controller: false,
             read_only: false,
             node_locations: BTreeMap::new(),
             resource_aliases: BTreeMap::new(),

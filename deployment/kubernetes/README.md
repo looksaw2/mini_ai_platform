@@ -43,6 +43,8 @@ tls:
 
 To configure real Kubernetes clusters, add `KUBE_CLUSTERS_JSON` to `configmap.yaml`. Set each entry's `token_env` (and optional `ca_pem_env`) to an environment name such as `RESEARCH_K8S_TOKEN`; the API Deployment already maps the example names from the Secret. Add matching mappings for any additional environment names.
 
+For a cluster using the `GpuWorkload` controller, set that entry's `gpu_workload_controller` to `true`, build and publish `mini-ai-platform-controller`, and install `deployment/kubernetes/crd/gpuworkload.yaml` plus the controller Role/Deployment in the target workload namespace. The controller's in-cluster ServiceAccount is deliberately namespace-scoped. Install one controller in each target cluster where this mode is enabled; the API talks to that cluster through its configured token, while the controller watches its local cluster using its ServiceAccount. Build locally with `docker build -f deployment/docker/Dockerfile.controller -t mini-ai-platform-controller:local .`; load the image into kind alongside the API and Web images.
+
 ## Access and operations
 
 The sample Ingress uses class `nginx` and host `gpu.example.test`. Install/configure an Ingress controller, change the hostname, and point DNS at the controller. Without Ingress, use port forwarding:
