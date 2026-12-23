@@ -175,6 +175,7 @@ npm --prefix web run build
 - [排队原因与开始时间估算](docs/queue-estimates.md)
 - [并发策略与基准](docs/scheduler-concurrency.md)
 - [Kubernetes 接入与排错](docs/kubernetes.md)
+- [开放挑战逐项设计说明：动机、选型、取舍与验收](docs/open-challenges-design.md)
 - [验证记录](docs/verification.md)
 - [K9s 风格功能覆盖矩阵](docs/k9s-parity.md)
 
@@ -337,6 +338,7 @@ More details:
 - [Queue reasons and start-time estimates](docs/queue-estimates.md)
 - [Concurrency strategies and benchmarks](docs/scheduler-concurrency.md)
 - [Kubernetes integration and troubleshooting](docs/kubernetes.md)
+- [Open challenges: rationale, design choices, trade-offs, and evidence](docs/open-challenges-design.md)
 - [Verification record](docs/verification.md)
 - [K9s-inspired feature matrix](docs/k9s-parity.md)
 - [Open-challenge coverage and per-item acceptance evidence](docs/mini-ai-platform-plan-v0.2.md#09-m19-open-challenge-evidence-addendum)
