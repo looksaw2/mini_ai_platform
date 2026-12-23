@@ -4,14 +4,17 @@ use axum::{
     http::StatusCode,
 };
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 use super::{
     auth::forbidden,
     error::{ApiError, ApiErrorCode},
 };
 use platform_application::{StoreError, identity::Identity, simulation::SimulationStore};
-use platform_domain::cluster::{NodeId, NodeLocation};
+use platform_domain::cluster::{AcceleratorSpec, NodeId, NodeLocation, NodeSpec};
 use std::sync::Arc;
+
+use super::tasks::SimulationResource;
 
 #[derive(Deserialize)]
 pub(super) struct Capacity {
@@ -40,7 +43,7 @@ struct NodeManifest {
     api_version: String,
     kind: String,
     metadata: NodeMetadata,
-    spec: NodeSpec,
+    spec: ManifestSpec,
 }
 
 #[derive(Deserialize)]
@@ -51,10 +54,31 @@ struct NodeMetadata {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct NodeSpec {
-    gpu_capacity: u16,
+struct ManifestSpec {
+    gpu_capacity: Option<u16>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    accelerators: Option<Vec<AcceleratorInput>>,
     #[serde(default)]
     location: Option<LocationInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AcceleratorInput {
+    #[serde(alias = "resource_name")]
+    resource_name: String,
+    model: String,
+    count: u16,
+    #[serde(rename = "memoryMiB", alias = "memory_mib")]
+    memory_mib: Option<u32>,
+}
+
+struct ParsedNodeManifest {
+    id: NodeId,
+    labels: BTreeMap<String, String>,
+    accelerators: Vec<AcceleratorSpec>,
+    location: Option<NodeLocation>,
 }
 
 impl LocationInput {
@@ -107,8 +131,92 @@ fn invalid_manifest() -> ApiError {
     ApiError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         ApiErrorCode::InvalidNode,
-        "节点 YAML 须是 mini-ai-platform/v1 的 SimulatedNode，并包含 metadata.name 和 spec.gpuCapacity。",
+        "节点 YAML 须是 mini-ai-platform/v1 的 SimulatedNode，并包含正数 gpuCapacity 或非空 accelerators。",
     )
+}
+
+fn parse_node_manifest(yaml: &str, default_resource: &str) -> Result<ParsedNodeManifest, ()> {
+    if yaml.trim().is_empty() || yaml.len() > 16 * 1024 {
+        return Err(());
+    }
+    let yaml: yaml_serde::Value = yaml_serde::from_str(yaml).map_err(|_| ())?;
+    let value = serde_json::to_value(yaml).map_err(|_| ())?;
+    let manifest: NodeManifest = serde_json::from_value(value).map_err(|_| ())?;
+    if manifest.api_version != "mini-ai-platform/v1" || manifest.kind != "SimulatedNode" {
+        return Err(());
+    }
+    let id = manifest.metadata.name.parse().map_err(|_| ())?;
+    if manifest.spec.labels.len() > 64
+        || manifest.spec.labels.iter().any(|(key, value)| {
+            key.is_empty()
+                || key.len() > 253
+                || value.len() > 63
+                || !key.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/')
+                })
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+    {
+        return Err(());
+    }
+    let accelerators = match (manifest.spec.gpu_capacity, manifest.spec.accelerators) {
+        (Some(_), Some(_)) => return Err(()),
+        (Some(count), None) if count > 0 && !default_resource.is_empty() => vec![AcceleratorSpec {
+            resource_name: default_resource.to_owned(),
+            model: "unspecified".into(),
+            count,
+            memory_mib: None,
+        }],
+        (None, Some(inputs)) if !inputs.is_empty() => {
+            let mut accelerators = Vec::with_capacity(inputs.len());
+            let mut keys = std::collections::BTreeSet::new();
+            let mut total = 0u32;
+            for input in inputs {
+                total = total.checked_add(u32::from(input.count)).ok_or(())?;
+                let valid_resource = !input.resource_name.is_empty()
+                    && input.resource_name.len() <= 253
+                    && input.resource_name.bytes().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || matches!(byte, b'.' | b'-' | b'/' | b'_')
+                    });
+                if !valid_resource
+                    || input.model.trim().is_empty()
+                    || input.model.len() > 128
+                    || input.count == 0
+                    || input.memory_mib == Some(0)
+                    || !keys.insert((input.resource_name.clone(), input.model.clone()))
+                {
+                    return Err(());
+                }
+                accelerators.push(AcceleratorSpec {
+                    resource_name: input.resource_name,
+                    model: input.model,
+                    count: input.count,
+                    memory_mib: input.memory_mib,
+                });
+            }
+            if total > i32::from(platform_domain::task::MAX_GPU_COUNT) as u32 {
+                return Err(());
+            }
+            accelerators
+        }
+        _ => return Err(()),
+    };
+    let location = manifest
+        .spec
+        .location
+        .map(LocationInput::convert)
+        .transpose()
+        .map_err(|_| ())?;
+    Ok(ParsedNodeManifest {
+        id,
+        labels: manifest.spec.labels,
+        accelerators,
+        location,
+    })
 }
 
 fn node_id(value: &str) -> Result<NodeId, ApiError> {
@@ -130,39 +238,44 @@ async fn change(
     store
         .change_node(&node_id(&name)?, capacity, location)
         .await
-        .map_err(|error| match error {
-            StoreError::NodeNotFound => ApiError::new(
-                StatusCode::NOT_FOUND,
-                ApiErrorCode::NodeNotFound,
-                "未找到该节点。",
-            ),
-            StoreError::InvalidNodeCapacity => ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ApiErrorCode::InvalidNode,
-                "节点容量须为 1 到 32767 卡。",
-            ),
-            StoreError::NodeInUse => ApiError::new(
-                StatusCode::CONFLICT,
-                ApiErrorCode::NodeInUse,
-                "该节点仍有运行中的任务，调整后的容量必须覆盖当前分配。",
-            ),
-            StoreError::QueueWouldStrand => ApiError::new(
-                StatusCode::CONFLICT,
-                ApiErrorCode::QueueWouldStrand,
-                "调整后的节点无法容纳已有排队任务。",
-            ),
-            StoreError::InvalidNodeLocation => ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ApiErrorCode::InvalidNode,
-                "节点地点须包含名称；纬度范围为 -90 到 90，经度范围为 -180 到 180。",
-            ),
-            other => other.into(),
-        })?;
+        .map_err(map_node_change_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn map_node_change_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::NodeNotFound => ApiError::new(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::NodeNotFound,
+            "未找到该节点。",
+        ),
+        StoreError::InvalidNodeCapacity => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ApiErrorCode::InvalidNode,
+            "节点容量须为 1 到 32767 卡。",
+        ),
+        StoreError::NodeInUse => ApiError::new(
+            StatusCode::CONFLICT,
+            ApiErrorCode::NodeInUse,
+            "该节点仍有运行中的任务，调整后的容量必须覆盖当前分配。",
+        ),
+        StoreError::QueueWouldStrand => ApiError::new(
+            StatusCode::CONFLICT,
+            ApiErrorCode::QueueWouldStrand,
+            "调整后的节点无法容纳已有排队任务。",
+        ),
+        StoreError::InvalidNodeLocation => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ApiErrorCode::InvalidNode,
+            "节点地点须包含名称；纬度范围为 -90 到 90，经度范围为 -180 到 180。",
+        ),
+        other => other.into(),
+    }
 }
 
 pub(super) async fn put(
     State(store): State<Arc<dyn SimulationStore>>,
+    Extension(SimulationResource(resource)): Extension<SimulationResource>,
     identity: Option<Extension<Identity>>,
     Path(name): Path<String>,
     Json(input): Json<Capacity>,
@@ -179,29 +292,44 @@ pub(super) async fn put(
                 "节点地点须包含名称；纬度范围为 -90 到 90，经度范围为 -180 到 180。",
             )
         })?;
-    change(store, name, Some(input.capacity), location).await
+    store
+        .change_node_inventory(NodeSpec {
+            id: node_id(&name)?,
+            labels: BTreeMap::new(),
+            accelerators: vec![AcceleratorSpec {
+                resource_name: resource
+                    .as_deref()
+                    .filter(|resource| *resource != "auto")
+                    .unwrap_or("nvidia.com/gpu")
+                    .to_owned(),
+                model: "unspecified".into(),
+                count: input.capacity,
+                memory_mib: None,
+            }],
+            location,
+        })
+        .await
+        .map_err(map_node_change_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn put_manifest(
     State(store): State<Arc<dyn SimulationStore>>,
+    Extension(SimulationResource(resource)): Extension<SimulationResource>,
     identity: Option<Extension<Identity>>,
     Json(input): Json<NodeManifestRequest>,
 ) -> Result<StatusCode, ApiError> {
     admin(identity)?;
-    if input.manifest_yaml.trim().is_empty() || input.manifest_yaml.len() > 16 * 1024 {
-        return Err(invalid_manifest());
-    }
-    let yaml: yaml_serde::Value =
-        yaml_serde::from_str(&input.manifest_yaml).map_err(|_| invalid_manifest())?;
-    let value = serde_json::to_value(yaml).map_err(|_| invalid_manifest())?;
-    let manifest: NodeManifest = serde_json::from_value(value).map_err(|_| invalid_manifest())?;
-    if manifest.api_version != "mini-ai-platform/v1" || manifest.kind != "SimulatedNode" {
-        return Err(invalid_manifest());
-    }
+    let default_resource = resource
+        .as_deref()
+        .filter(|resource| *resource != "auto")
+        .unwrap_or("nvidia.com/gpu");
+    let manifest = parse_node_manifest(&input.manifest_yaml, default_resource)
+        .map_err(|_| invalid_manifest())?;
     if input
         .existing_name
         .as_deref()
-        .is_some_and(|name| name != manifest.metadata.name)
+        .is_some_and(|name| name != manifest.id.as_str())
     {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -209,19 +337,28 @@ pub(super) async fn put_manifest(
             "编辑现有节点时不能更改 metadata.name；如需改名，请新增节点后移除旧节点。",
         ));
     }
-    let location = manifest
-        .spec
-        .location
-        .map(LocationInput::convert)
-        .transpose()
-        .map_err(|_| invalid_manifest())?;
-    change(
-        store,
-        manifest.metadata.name,
-        Some(manifest.spec.gpu_capacity),
-        location,
-    )
-    .await
+    store
+        .change_node_inventory(NodeSpec {
+            id: manifest.id,
+            labels: manifest.labels,
+            accelerators: manifest.accelerators,
+            location: manifest.location,
+        })
+        .await
+        .map_err(|error| match error {
+            StoreError::NodeInUse => ApiError::new(
+                StatusCode::CONFLICT,
+                ApiErrorCode::NodeInUse,
+                "节点已有运行分配；移除或缩减 GPU 型号时不能删掉正在使用的卡。",
+            ),
+            StoreError::QueueWouldStrand => ApiError::new(
+                StatusCode::CONFLICT,
+                ApiErrorCode::QueueWouldStrand,
+                "调整后的节点无法容纳已有排队任务。",
+            ),
+            other => other.into(),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn remove(
@@ -231,4 +368,60 @@ pub(super) async fn remove(
 ) -> Result<StatusCode, ApiError> {
     admin(identity)?;
     change(store, name, None, None).await
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::parse_node_manifest;
+    use platform_domain::cluster::AcceleratorSpec;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn simulated_node_yaml_parses_multiple_gpu_models() {
+        let yaml = "apiVersion: mini-ai-platform/v1\nkind: SimulatedNode\nmetadata:\n  name: mixed-node\nspec:\n  labels:\n    zone: east\n  accelerators:\n    - resourceName: vendor.test/gpu\n      model: A100\n      count: 2\n      memoryMiB: 81920\n    - resourceName: vendor.test/gpu\n      model: H100\n      count: 4\n      memoryMiB: 81920\n";
+
+        let node = parse_node_manifest(yaml, "nvidia.com/gpu")
+            .unwrap_or_else(|_| panic!("valid heterogeneous node YAML should parse"));
+
+        assert_eq!(node.id.as_str(), "mixed-node");
+        assert_eq!(
+            node.labels,
+            BTreeMap::from([("zone".into(), "east".into())])
+        );
+        assert_eq!(
+            node.accelerators,
+            vec![
+                AcceleratorSpec {
+                    resource_name: "vendor.test/gpu".into(),
+                    model: "A100".into(),
+                    count: 2,
+                    memory_mib: Some(81_920),
+                },
+                AcceleratorSpec {
+                    resource_name: "vendor.test/gpu".into(),
+                    model: "H100".into(),
+                    count: 4,
+                    memory_mib: Some(81_920),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_gpu_capacity_maps_to_default_resource() {
+        let yaml = "apiVersion: mini-ai-platform/v1\nkind: SimulatedNode\nmetadata:\n  name: legacy-node\nspec:\n  gpuCapacity: 4\n";
+
+        let node = parse_node_manifest(yaml, "vendor.test/accelerator")
+            .unwrap_or_else(|_| panic!("legacy gpuCapacity YAML should parse"));
+
+        assert_eq!(
+            node.accelerators,
+            vec![AcceleratorSpec {
+                resource_name: "vendor.test/accelerator".into(),
+                model: "unspecified".into(),
+                count: 4,
+                memory_mib: None,
+            }]
+        );
+    }
 }

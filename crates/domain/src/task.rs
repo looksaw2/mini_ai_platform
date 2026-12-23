@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::{fmt, str::FromStr};
 
 use uuid::Uuid;
@@ -68,6 +69,7 @@ pub enum InputError {
     InvalidName,
     InvalidGpuCount,
     InvalidPriority,
+    InvalidAcceleratorConstraint,
     GpuRequestExceedsNode,
 }
 
@@ -130,6 +132,15 @@ pub struct ValidatedSubmit {
     pub name: String,
     pub gpu_count: u16,
     pub priority: i16,
+    pub accelerator: AcceleratorRequest,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcceleratorRequest {
+    pub resource_name: Option<String>,
+    pub model: Option<String>,
+    pub min_memory_mib: Option<u32>,
+    pub required_labels: BTreeMap<String, String>,
 }
 
 pub fn validate_submit(
@@ -146,10 +157,46 @@ pub fn validate_submit_with_priority(
     max_node_capacity: u16,
     priority: i64,
 ) -> Result<ValidatedSubmit, InputError> {
+    validate_submit_with_accelerator(
+        name,
+        gpu_count,
+        max_node_capacity,
+        priority,
+        AcceleratorRequest::default(),
+    )
+}
+
+pub fn validate_submit_with_accelerator(
+    name: &str,
+    gpu_count: i64,
+    max_node_capacity: u16,
+    priority: i64,
+    mut accelerator: AcceleratorRequest,
+) -> Result<ValidatedSubmit, InputError> {
     let checked = validate_fields(name, gpu_count)?;
     if !(i64::from(MIN_TASK_PRIORITY)..=i64::from(MAX_TASK_PRIORITY)).contains(&priority) {
         return Err(InputError::InvalidPriority);
     }
+    if accelerator
+        .resource_name
+        .as_ref()
+        .is_some_and(|resource| !valid_resource_name(resource.trim()))
+        || accelerator.model.as_ref().is_some_and(|model| {
+            let model = model.trim();
+            model.is_empty() || model.len() > 128 || model.chars().any(char::is_control)
+        })
+        || accelerator.min_memory_mib == Some(0)
+        || accelerator.required_labels.len() > 64
+        || accelerator.required_labels.iter().any(|(key, value)| {
+            !valid_label_key(key) || value.len() > 63 || !valid_label_value(value)
+        })
+    {
+        return Err(InputError::InvalidAcceleratorConstraint);
+    }
+    accelerator.resource_name = accelerator
+        .resource_name
+        .map(|resource| resource.trim().to_owned());
+    accelerator.model = accelerator.model.map(|model| model.trim().to_owned());
     if checked.gpu_count > i64::from(max_node_capacity) {
         return Err(InputError::GpuRequestExceedsNode);
     }
@@ -157,7 +204,62 @@ pub fn validate_submit_with_priority(
         name: checked.name,
         gpu_count: checked.gpu_count as u16,
         priority: priority as i16,
+        accelerator,
     })
+}
+
+fn valid_resource_name(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 || value.starts_with('/') || value.ends_with('/') {
+        return false;
+    }
+    let mut parts = value.split('/');
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    if parts.next().is_some() || (second.is_some() && second.unwrap_or_default().is_empty()) {
+        return false;
+    }
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'-' | b'_')
+            })
+    };
+    if second.is_some() {
+        first
+            .split('.')
+            .all(|part| !part.is_empty() && valid_segment(part))
+            && valid_segment(second.unwrap_or_default())
+    } else {
+        valid_segment(first)
+    }
+}
+
+fn valid_label_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > 253 {
+        return false;
+    }
+    let (prefix, name) = key.rsplit_once('/').unwrap_or(("", key));
+    if name.is_empty() || name.len() > 63 || !valid_label_value(name) {
+        return false;
+    }
+    prefix.is_empty()
+        || (prefix.len() <= 253
+            && prefix.split('.').all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    })
+            }))
+}
+
+fn valid_label_value(value: &str) -> bool {
+    value.is_empty()
+        || (value.len() <= 63
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
 }
 
 #[cfg(test)]
@@ -172,6 +274,7 @@ mod submit_tests {
                 name: "任务".into(),
                 gpu_count: 4,
                 priority: 0,
+                accelerator: AcceleratorRequest::default(),
             })
         );
     }
@@ -200,6 +303,48 @@ mod submit_tests {
             assert_eq!(
                 validate_submit_with_priority("任务", 1, 4, priority),
                 Err(InputError::InvalidPriority)
+            );
+        }
+    }
+
+    #[test]
+    fn accelerator_constraints_are_validated_and_normalized() {
+        let request = AcceleratorRequest {
+            resource_name: Some(" vendor.test/gpu ".into()),
+            model: Some(" A100 ".into()),
+            min_memory_mib: Some(64_000),
+            required_labels: BTreeMap::from([("zone".into(), "east".into())]),
+        };
+        let validated = validate_submit_with_accelerator("train", 2, 4, 0, request).unwrap();
+        assert_eq!(
+            validated.accelerator.resource_name.as_deref(),
+            Some("vendor.test/gpu")
+        );
+        assert_eq!(validated.accelerator.model.as_deref(), Some("A100"));
+        assert_eq!(validated.accelerator.min_memory_mib, Some(64_000));
+        assert_eq!(validated.accelerator.required_labels["zone"], "east");
+
+        for request in [
+            AcceleratorRequest {
+                resource_name: Some("bad resource".into()),
+                ..Default::default()
+            },
+            AcceleratorRequest {
+                model: Some("  ".into()),
+                ..Default::default()
+            },
+            AcceleratorRequest {
+                min_memory_mib: Some(0),
+                ..Default::default()
+            },
+            AcceleratorRequest {
+                required_labels: BTreeMap::from([("zone".into(), "invalid value".into())]),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                validate_submit_with_accelerator("train", 1, 4, 0, request),
+                Err(InputError::InvalidAcceleratorConstraint)
             );
         }
     }
@@ -290,6 +435,7 @@ pub struct Task {
     pub name: String,
     pub gpu_count: u16,
     pub priority: i16,
+    pub accelerator: AcceleratorRequest,
     pub queue_seq: i64,
     pub status: TaskStatus,
     pub assigned_node_id: Option<NodeId>,
@@ -346,6 +492,7 @@ mod allocation_tests {
             name: "训练".into(),
             gpu_count: 4,
             priority: 0,
+            accelerator: AcceleratorRequest::default(),
             queue_seq: 1,
             status,
             assigned_node_id,

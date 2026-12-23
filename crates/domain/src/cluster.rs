@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::{borrow::Cow, fmt, str::FromStr};
 
 use super::task::{InvariantError, Task};
@@ -53,29 +54,66 @@ pub struct NodeLocation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceleratorSpec {
+    pub resource_name: String,
+    pub model: String,
+    pub count: u16,
+    pub memory_mib: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSpec {
     pub id: NodeId,
-    pub capacity: u16,
+    pub labels: BTreeMap<String, String>,
+    pub accelerators: Vec<AcceleratorSpec>,
     pub location: Option<NodeLocation>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceleratorCapacity {
+    pub resource_name: String,
+    pub model: String,
+    pub memory_mib: Option<u32>,
+    pub total: u16,
+    pub allocated: u16,
+    pub free: u16,
+}
+
 #[cfg(test)]
-const FIXED_NODES: [NodeSpec; 2] = [
-    NodeSpec {
-        id: NodeId::A,
-        capacity: 4,
-        location: None,
-    },
-    NodeSpec {
-        id: NodeId::B,
-        capacity: 2,
-        location: None,
-    },
-];
+fn fixed_nodes() -> [NodeSpec; 2] {
+    [
+        NodeSpec {
+            id: NodeId::A,
+            labels: BTreeMap::new(),
+            accelerators: vec![AcceleratorSpec {
+                resource_name: "nvidia.com/gpu".into(),
+                model: "unspecified".into(),
+                count: 4,
+                memory_mib: None,
+            }],
+            location: None,
+        },
+        NodeSpec {
+            id: NodeId::B,
+            labels: BTreeMap::new(),
+            accelerators: vec![AcceleratorSpec {
+                resource_name: "nvidia.com/gpu".into(),
+                model: "unspecified".into(),
+                count: 2,
+                memory_mib: None,
+            }],
+            location: None,
+        },
+    ]
+}
 
 #[cfg(test)]
 fn max_node_capacity(specs: &[NodeSpec]) -> u16 {
-    specs.iter().map(|spec| spec.capacity).max().unwrap_or(0)
+    specs
+        .iter()
+        .map(|spec| spec.accelerators.iter().map(|pool| pool.count).sum())
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -84,13 +122,26 @@ mod tests {
 
     #[test]
     fn fixed_cluster_inventory() {
-        let inventory: Vec<_> = FIXED_NODES
+        let nodes = fixed_nodes();
+        let inventory: Vec<_> = nodes
             .iter()
-            .map(|node| (node.id.as_str(), node.capacity))
+            .map(|node| {
+                (
+                    node.id.as_str(),
+                    node.accelerators.iter().map(|pool| pool.count).sum::<u16>(),
+                )
+            })
             .collect();
         assert_eq!(inventory.as_slice(), [("node-a", 4), ("node-b", 2)]);
-        assert_eq!(FIXED_NODES.iter().map(|node| node.capacity).sum::<u16>(), 6);
-        assert_eq!(max_node_capacity(&FIXED_NODES), 4);
+        assert_eq!(
+            nodes
+                .iter()
+                .flat_map(|node| &node.accelerators)
+                .map(|pool| pool.count)
+                .sum::<u16>(),
+            6
+        );
+        assert_eq!(max_node_capacity(&nodes), 4);
         assert_eq!("node-b".parse(), Ok(NodeId::B));
         assert!("node-c".parse::<NodeId>().is_ok());
         assert!("node/c".parse::<NodeId>().is_err());
@@ -103,6 +154,8 @@ pub struct NodeCapacity {
     pub total: u16,
     pub allocated: u16,
     pub free: u16,
+    pub labels: BTreeMap<String, String>,
+    pub accelerators: Vec<AcceleratorCapacity>,
     pub location: Option<NodeLocation>,
 }
 
@@ -114,9 +167,22 @@ pub fn node_capacities(
         .iter()
         .map(|node| NodeCapacity {
             id: node.id.clone(),
-            total: node.capacity,
+            total: node.accelerators.iter().map(|pool| pool.count).sum(),
             allocated: 0,
-            free: node.capacity,
+            free: node.accelerators.iter().map(|pool| pool.count).sum(),
+            labels: node.labels.clone(),
+            accelerators: node
+                .accelerators
+                .iter()
+                .map(|pool| AcceleratorCapacity {
+                    resource_name: pool.resource_name.clone(),
+                    model: pool.model.clone(),
+                    memory_mib: pool.memory_mib,
+                    total: pool.count,
+                    allocated: 0,
+                    free: pool.count,
+                })
+                .collect(),
             location: node.location.clone(),
         })
         .collect();
@@ -135,6 +201,24 @@ pub fn node_capacities(
             .checked_sub(allocation.gpu_count)
             .ok_or(InvariantError::CapacityExceeded(node.id.clone()))?;
         node.allocated = node.total - node.free;
+        let pool = node
+            .accelerators
+            .iter_mut()
+            .find(|pool| {
+                task.accelerator
+                    .resource_name
+                    .as_ref()
+                    .is_none_or(|resource| resource == &pool.resource_name)
+                    && task
+                        .accelerator
+                        .model
+                        .as_ref()
+                        .is_none_or(|model| model == &pool.model)
+                    && pool.free >= allocation.gpu_count
+            })
+            .ok_or(InvariantError::CapacityExceeded(node.id.clone()))?;
+        pool.free -= allocation.gpu_count;
+        pool.allocated += allocation.gpu_count;
     }
     Ok(capacities)
 }
@@ -142,7 +226,7 @@ pub fn node_capacities(
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
-    use crate::task::{TaskId, TaskStatus};
+    use crate::task::{AcceleratorRequest, TaskId, TaskStatus};
 
     fn task(status: TaskStatus, node: Option<NodeId>, gpu_count: u16) -> Task {
         Task {
@@ -150,6 +234,7 @@ mod capacity_tests {
             name: "任务".into(),
             gpu_count,
             priority: 0,
+            accelerator: AcceleratorRequest::default(),
             queue_seq: 1,
             status,
             assigned_node_id: node,
@@ -166,13 +251,22 @@ mod capacity_tests {
             task(Queued, None, 2),
         ];
         assert_eq!(
-            node_capacities(&FIXED_NODES, &tasks),
+            node_capacities(&fixed_nodes(), &tasks),
             Ok(vec![
                 NodeCapacity {
                     id: NodeId::A,
                     total: 4,
                     allocated: 1,
                     free: 3,
+                    labels: BTreeMap::new(),
+                    accelerators: vec![AcceleratorCapacity {
+                        resource_name: "nvidia.com/gpu".into(),
+                        model: "unspecified".into(),
+                        memory_mib: None,
+                        total: 4,
+                        allocated: 1,
+                        free: 3,
+                    }],
                     location: None,
                 },
                 NodeCapacity {
@@ -180,6 +274,15 @@ mod capacity_tests {
                     total: 2,
                     allocated: 0,
                     free: 2,
+                    labels: BTreeMap::new(),
+                    accelerators: vec![AcceleratorCapacity {
+                        resource_name: "nvidia.com/gpu".into(),
+                        model: "unspecified".into(),
+                        memory_mib: None,
+                        total: 2,
+                        allocated: 0,
+                        free: 2,
+                    }],
                     location: None,
                 },
             ])
@@ -189,13 +292,22 @@ mod capacity_tests {
     #[test]
     fn resource_view_empty() {
         assert_eq!(
-            node_capacities(&FIXED_NODES, &[]),
+            node_capacities(&fixed_nodes(), &[]),
             Ok(vec![
                 NodeCapacity {
                     id: NodeId::A,
                     total: 4,
                     allocated: 0,
                     free: 4,
+                    labels: BTreeMap::new(),
+                    accelerators: vec![AcceleratorCapacity {
+                        resource_name: "nvidia.com/gpu".into(),
+                        model: "unspecified".into(),
+                        memory_mib: None,
+                        total: 4,
+                        allocated: 0,
+                        free: 4,
+                    }],
                     location: None,
                 },
                 NodeCapacity {
@@ -203,6 +315,15 @@ mod capacity_tests {
                     total: 2,
                     allocated: 0,
                     free: 2,
+                    labels: BTreeMap::new(),
+                    accelerators: vec![AcceleratorCapacity {
+                        resource_name: "nvidia.com/gpu".into(),
+                        model: "unspecified".into(),
+                        memory_mib: None,
+                        total: 2,
+                        allocated: 0,
+                        free: 2,
+                    }],
                     location: None,
                 },
             ])
@@ -216,7 +337,7 @@ mod capacity_tests {
             task(TaskStatus::Running, Some(NodeId::A), 2),
         ];
         assert_eq!(
-            node_capacities(&FIXED_NODES, &tasks),
+            node_capacities(&fixed_nodes(), &tasks),
             Err(InvariantError::CapacityExceeded(NodeId::A))
         );
     }
@@ -225,7 +346,7 @@ mod capacity_tests {
     fn resource_view_rejects_unknown_node() {
         let tasks = [task(TaskStatus::Running, Some(NodeId::B), 1)];
         assert_eq!(
-            node_capacities(&FIXED_NODES[..1], &tasks),
+            node_capacities(&fixed_nodes()[..1], &tasks),
             Err(InvariantError::UnknownNode(NodeId::B))
         );
     }
@@ -241,7 +362,13 @@ mod capacity_tests {
         };
         let nodes = [NodeSpec {
             id: NodeId::A,
-            capacity: 4,
+            labels: BTreeMap::new(),
+            accelerators: vec![AcceleratorSpec {
+                resource_name: "nvidia.com/gpu".into(),
+                model: "unspecified".into(),
+                count: 4,
+                memory_mib: None,
+            }],
             location: Some(location.clone()),
         }];
         let result = node_capacities(&nodes, &[]).unwrap();
@@ -266,6 +393,15 @@ mod fit_tests {
                 total: 4,
                 allocated: 2,
                 free: 2,
+                labels: BTreeMap::new(),
+                accelerators: vec![AcceleratorCapacity {
+                    resource_name: "nvidia.com/gpu".into(),
+                    model: "unspecified".into(),
+                    memory_mib: None,
+                    total: 4,
+                    allocated: 2,
+                    free: 2,
+                }],
                 location: None,
             },
             NodeCapacity {
@@ -273,6 +409,15 @@ mod fit_tests {
                 total: 2,
                 allocated: 0,
                 free: 2,
+                labels: BTreeMap::new(),
+                accelerators: vec![AcceleratorCapacity {
+                    resource_name: "nvidia.com/gpu".into(),
+                    model: "unspecified".into(),
+                    memory_mib: None,
+                    total: 2,
+                    allocated: 0,
+                    free: 2,
+                }],
                 location: None,
             },
         ]

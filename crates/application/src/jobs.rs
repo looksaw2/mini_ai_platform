@@ -88,7 +88,15 @@ pub trait JobStore: Send + Sync {
 pub struct Node {
     pub name: String,
     pub total: u32,
+    pub labels: BTreeMap<String, String>,
+    pub accelerators: Vec<NodeAccelerator>,
     pub location: Option<NodeLocation>,
+}
+
+pub struct NodeAccelerator {
+    pub resource_name: String,
+    pub model: String,
+    pub total: u32,
 }
 
 #[derive(Clone, Copy)]

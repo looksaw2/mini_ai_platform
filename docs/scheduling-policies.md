@@ -51,6 +51,29 @@ cargo run --locked -p mini_ai_platform
 
 同一批请求在两个算法下得到相同利用率，节点分布不同。换成先申请 2 卡再申请 4 卡，Best Fit 会保留 node-a，First Fit 会先占用 node-a 的两张卡，使 4 卡任务排队。选点效果依赖负载。
 
+## 异构 GPU 约束与策略矩阵
+
+模拟节点可通过 `SimulatedNode` YAML 为每张卡池设置扩展资源名、型号、显存和节点标签。单个任务只会使用同一节点上的同一资源名与型号卡池；资源名、型号、最小显存和标签都是硬约束。Web 和 CLI 的模拟任务入口都支持这些约束，任务与 GPU 槽位信息由 PostgreSQL 保存。节点缩容会在一个事务里重建槽位并保留已有任务的卡归属；试图移除已分配的资源池会返回冲突。
+
+真实 Kubernetes 节点的可分配扩展资源和标签从 Kubernetes API 读取。型号约束需由集群提供厂商节点标签或用户 YAML 中的节点亲和性表达；Kubernetes 没有通用的 GPU 显存字段，平台不会把模拟显存值冒充真实集群数据。
+
+可在专用测试数据库重跑异构策略矩阵。每个组合都使用单独 schema、两个 API 进程、10 节点/40 卡、64 个并发客户端、固定随机种子和 4 个任务/客户端，并核验任务完成后没有槽位残留。命令从仓库根目录运行：
+
+```sh
+TEST_DATABASE_URL=postgresql://TEST_USER:TEST_PASSWORD@TEST_HOST:5432/TEST_DATABASE \
+TEST_BIND_ADDR=127.0.0.1:0 \
+SCHEDULER_CONCURRENCY_STRATEGY=node \
+SCHEDULER_BENCH_CONCURRENCY=64 \
+SCHEDULER_BENCH_OPERATIONS_PER_CLIENT=2 \
+SCHEDULER_BENCH_HOLD_MS=5 \
+SCHEDULER_BENCH_SEED=20261222 \
+SCHEDULER_BENCH_OUTPUT=tests/benchmarks/m12-policy-matrix.json \
+cargo test --locked -p mini_ai_platform --test scheduler_benchmark \
+  scheduler_seeded_policy_matrix -- --ignored --exact --nocapture
+```
+
+此次运行的完整原始数据和工具链信息保存在[基准结果](../crates/server/tests/benchmarks/m12-policy-matrix.json)。本机 Linux x86_64、12 个可用 CPU 线程、PostgreSQL 17.11 的 12 个策略组合均成功；每组提交并完成 128 个任务，观测写入吞吐约 259–505 次/秒，排队等待 p95 约 269–484 ms，饥饿计数均为 0。利用率和吞吐受本机负载、数据库与调试构建影响，这次单轮数据不代表生产容量或稳定的策略排名。
+
 在专用测试数据库上导出 `TEST_DATABASE_URL` 和 `TEST_BIND_ADDR=127.0.0.1:0`，按照 README 安装前端依赖与 Chromium 后运行以下命令。
 
 ```sh

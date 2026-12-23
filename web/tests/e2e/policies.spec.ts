@@ -25,7 +25,7 @@ test("YAML upload works while the globe module is still loading", async ({ page 
 });
 
 test("first fit, strict FIFO and external completion are visible without clicking refresh", async ({ page, request }) => {
-  const row = (name: string) => page.getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) });
+  const row = (name: string) => page.getByRole("row").filter({ has: page.getByRole("rowheader", { name }) });
   await page.goto("/");
   await page.getByLabel("任务名称").fill("首个任务");
   await page.getByLabel("GPU 卡数").fill("2");

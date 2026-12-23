@@ -38,6 +38,26 @@ it("submits a bounded simulated task priority", () => {
   expect(submit).toHaveBeenCalledExactlyOnceWith({ name: "train", gpu_count: 1, priority: 12 });
 });
 
+it("submits hard accelerator model, memory, and node label constraints", () => {
+  const submit = vi.fn();
+  render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);
+  fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "a100-training" } });
+  fireEvent.change(screen.getByLabelText("Kubernetes 扩展资源名"), { target: { value: "vendor.test/gpu" } });
+  fireEvent.change(screen.getByLabelText("GPU 型号"), { target: { value: "A100" } });
+  fireEvent.change(screen.getByLabelText("每卡最小显存（MiB）"), { target: { value: "40960" } });
+  fireEvent.change(screen.getByLabelText("节点标签（每行 key=value）"), { target: { value: "topology=west\naccelerator=a" } });
+  fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({
+    name: "a100-training",
+    gpu_count: 1,
+    priority: 0,
+    resource_name: "vendor.test/gpu",
+    model: "A100",
+    min_memory_mib: 40960,
+    required_labels: { topology: "west", accelerator: "a" },
+  });
+});
+
 it("rejects simulated priority outside the supported range", () => {
   const submit = vi.fn();
   render(<SubmitForm busy={false} workloadMode="simulation" onSubmit={submit} />);

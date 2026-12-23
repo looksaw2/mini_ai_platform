@@ -1,0 +1,695 @@
+{
+  "benchmark": "m12_seeded_policy_matrix",
+  "results": [
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 615,
+      "gpu_utilization_pct": 52.329268292682926,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 615,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "best_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "backfill",
+      "queue_wait_max_ms": 387,
+      "queue_wait_p50_ms": 54,
+      "queue_wait_p95_ms": 346,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 200,
+          "queue_wait_p50_ms": 54,
+          "queue_wait_p95_ms": 172,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 175,
+          "queue_wait_p50_ms": 16,
+          "queue_wait_p95_ms": 138,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 387,
+          "queue_wait_p50_ms": 54,
+          "queue_wait_p95_ms": 376,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 240,
+          "queue_wait_p50_ms": 93,
+          "queue_wait_p95_ms": 220,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 415.863202579255
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 960,
+      "gpu_utilization_pct": 53.140625,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 960,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "best_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "strict_fifo",
+      "queue_wait_max_ms": 358,
+      "queue_wait_p50_ms": 243,
+      "queue_wait_p95_ms": 328,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 330,
+          "queue_wait_p50_ms": 231,
+          "queue_wait_p95_ms": 326,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 343,
+          "queue_wait_p50_ms": 226,
+          "queue_wait_p95_ms": 326,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 358,
+          "queue_wait_p50_ms": 250,
+          "queue_wait_p95_ms": 328,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 342,
+          "queue_wait_p50_ms": 247,
+          "queue_wait_p95_ms": 322,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 266.5774232098116
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 712,
+      "gpu_utilization_pct": 53.693820224719104,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 712,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "best_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "smallest_first",
+      "queue_wait_max_ms": 513,
+      "queue_wait_p50_ms": 75,
+      "queue_wait_p95_ms": 484,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 128,
+          "queue_wait_p50_ms": 61,
+          "queue_wait_p95_ms": 110,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 172,
+          "queue_wait_p50_ms": 69,
+          "queue_wait_p95_ms": 134,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 513,
+          "queue_wait_p50_ms": 39,
+          "queue_wait_p95_ms": 498,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 431,
+          "queue_wait_p50_ms": 111,
+          "queue_wait_p95_ms": 415,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 359.17247727529065
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 547,
+      "gpu_utilization_pct": 64.89031078610603,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 547,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "best_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "largest_first",
+      "queue_wait_max_ms": 350,
+      "queue_wait_p50_ms": 48,
+      "queue_wait_p95_ms": 323,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 110,
+          "queue_wait_p50_ms": 45,
+          "queue_wait_p95_ms": 110,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 128,
+          "queue_wait_p50_ms": 38,
+          "queue_wait_p95_ms": 110,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 350,
+          "queue_wait_p50_ms": 46,
+          "queue_wait_p95_ms": 342,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 264,
+          "queue_wait_p50_ms": 95,
+          "queue_wait_p95_ms": 238,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 467.86257885506217
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 507,
+      "gpu_utilization_pct": 64.40335305719921,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 507,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "first_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "backfill",
+      "queue_wait_max_ms": 333,
+      "queue_wait_p50_ms": 71,
+      "queue_wait_p95_ms": 269,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 158,
+          "queue_wait_p50_ms": 81,
+          "queue_wait_p95_ms": 134,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 100,
+          "queue_wait_p50_ms": 30,
+          "queue_wait_p95_ms": 81,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 333,
+          "queue_wait_p50_ms": 160,
+          "queue_wait_p95_ms": 298,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 283,
+          "queue_wait_p50_ms": 77,
+          "queue_wait_p95_ms": 254,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 504.58408332398807
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 965,
+      "gpu_utilization_pct": 54.09326424870466,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 965,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "first_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "strict_fifo",
+      "queue_wait_max_ms": 360,
+      "queue_wait_p50_ms": 238,
+      "queue_wait_p95_ms": 324,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 325,
+          "queue_wait_p50_ms": 234,
+          "queue_wait_p95_ms": 318,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 327,
+          "queue_wait_p50_ms": 238,
+          "queue_wait_p95_ms": 322,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 349,
+          "queue_wait_p50_ms": 234,
+          "queue_wait_p95_ms": 324,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 360,
+          "queue_wait_p50_ms": 238,
+          "queue_wait_p95_ms": 317,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 265.2181443428015
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 690,
+      "gpu_utilization_pct": 56.95652173913044,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 690,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "first_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "smallest_first",
+      "queue_wait_max_ms": 496,
+      "queue_wait_p50_ms": 53,
+      "queue_wait_p95_ms": 465,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 209,
+          "queue_wait_p50_ms": 65,
+          "queue_wait_p95_ms": 140,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 106,
+          "queue_wait_p50_ms": 44,
+          "queue_wait_p95_ms": 89,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 496,
+          "queue_wait_p50_ms": 84,
+          "queue_wait_p95_ms": 481,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 409,
+          "queue_wait_p50_ms": 56,
+          "queue_wait_p95_ms": 405,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 370.58788326117457
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 647,
+      "gpu_utilization_pct": 55.17387944358578,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 647,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "first_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "largest_first",
+      "queue_wait_max_ms": 508,
+      "queue_wait_p50_ms": 48,
+      "queue_wait_p95_ms": 428,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 142,
+          "queue_wait_p50_ms": 0,
+          "queue_wait_p95_ms": 128,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 155,
+          "queue_wait_p50_ms": 61,
+          "queue_wait_p95_ms": 132,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 437,
+          "queue_wait_p50_ms": 125,
+          "queue_wait_p95_ms": 434,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 508,
+          "queue_wait_p50_ms": 83,
+          "queue_wait_p95_ms": 301,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 395.19927481921064
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 587,
+      "gpu_utilization_pct": 56.771720613287904,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 587,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "worst_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "backfill",
+      "queue_wait_max_ms": 380,
+      "queue_wait_p50_ms": 44,
+      "queue_wait_p95_ms": 345,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 153,
+          "queue_wait_p50_ms": 36,
+          "queue_wait_p95_ms": 127,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 64,
+          "queue_wait_p50_ms": 16,
+          "queue_wait_p95_ms": 51,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 380,
+          "queue_wait_p50_ms": 147,
+          "queue_wait_p95_ms": 376,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 351,
+          "queue_wait_p50_ms": 26,
+          "queue_wait_p95_ms": 345,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 435.87086676533113
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 989,
+      "gpu_utilization_pct": 48.364509605662285,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 989,
+      "max_observed_gpu_utilization_pct": 97.5,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "worst_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "strict_fifo",
+      "queue_wait_max_ms": 351,
+      "queue_wait_p50_ms": 249,
+      "queue_wait_p95_ms": 328,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 335,
+          "queue_wait_p50_ms": 219,
+          "queue_wait_p95_ms": 320,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 330,
+          "queue_wait_p50_ms": 230,
+          "queue_wait_p95_ms": 327,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 351,
+          "queue_wait_p50_ms": 247,
+          "queue_wait_p95_ms": 320,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 344,
+          "queue_wait_p50_ms": 249,
+          "queue_wait_p95_ms": 328,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 258.6993128680477
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 532,
+      "gpu_utilization_pct": 54.04135338345865,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 532,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "worst_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "smallest_first",
+      "queue_wait_max_ms": 375,
+      "queue_wait_p50_ms": 32,
+      "queue_wait_p95_ms": 356,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 137,
+          "queue_wait_p50_ms": 0,
+          "queue_wait_p95_ms": 136,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 59,
+          "queue_wait_p50_ms": 12,
+          "queue_wait_p95_ms": 57,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 375,
+          "queue_wait_p50_ms": 84,
+          "queue_wait_p95_ms": 373,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 205,
+          "queue_wait_p50_ms": 60,
+          "queue_wait_p95_ms": 191,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 480.9971235714397
+    },
+    {
+      "architecture": "x86_64",
+      "available_parallelism": 12,
+      "clients": 64,
+      "concurrency": "node",
+      "elapsed_ms": 578,
+      "gpu_utilization_pct": 57.05882352941176,
+      "gpus": 40,
+      "hold_ms": 5,
+      "makespan_ms": 578,
+      "max_observed_gpu_utilization_pct": 100.0,
+      "nodes": 10,
+      "operations_per_client": 2,
+      "os": "linux",
+      "placement": "worst_fit",
+      "postgres_version": "17.11",
+      "queue_policy": "largest_first",
+      "queue_wait_max_ms": 425,
+      "queue_wait_p50_ms": 46,
+      "queue_wait_p95_ms": 402,
+      "scenarios": {
+        "homogeneous-a100": {
+          "queue_wait_max_ms": 156,
+          "queue_wait_p50_ms": 42,
+          "queue_wait_p95_ms": 137,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "homogeneous-h100": {
+          "queue_wait_max_ms": 163,
+          "queue_wait_p50_ms": 30,
+          "queue_wait_p95_ms": 137,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "large-fragmentation-pressure": {
+          "queue_wait_max_ms": 327,
+          "queue_wait_p50_ms": 146,
+          "queue_wait_p95_ms": 312,
+          "starvation_count": 0,
+          "tasks": 32
+        },
+        "mixed-size-heterogeneous": {
+          "queue_wait_max_ms": 425,
+          "queue_wait_p50_ms": 6,
+          "queue_wait_p95_ms": 421,
+          "starvation_count": 0,
+          "tasks": 32
+        }
+      },
+      "seed": 20261222,
+      "starvation_count": 0,
+      "starvation_threshold_ms": 5000,
+      "tasks": 128,
+      "write_count": 256,
+      "write_throughput_per_second": 442.3645301350926
+    }
+  ],
+  "runtime": {
+    "architecture": "x86_64",
+    "available_parallelism": 12,
+    "os": "linux",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-2)"
+  }
+}

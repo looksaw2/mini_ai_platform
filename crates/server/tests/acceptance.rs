@@ -66,13 +66,30 @@ impl Scenario {
 
     async fn verify(&self, a: u16, b: u16) -> Value {
         let overview = self.snapshot().await;
-        assert_eq!(
-            overview["nodes"],
-            json!([
-                {"name":"node-a","total":4,"allocated":a,"free":4-a},
-                {"name":"node-b","total":2,"allocated":b,"free":2-b}
-            ])
-        );
+        let nodes = overview["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        for (index, (name, total, allocated)) in [("node-a", 4u16, a), ("node-b", 2u16, b)]
+            .into_iter()
+            .enumerate()
+        {
+            let node = &nodes[index];
+            assert_eq!(node["name"], name);
+            assert_eq!(node["total"], total);
+            assert_eq!(node["allocated"], allocated);
+            assert_eq!(node["free"], total - allocated);
+            assert_eq!(node["labels"], json!({}));
+            assert_eq!(
+                node["accelerators"],
+                json!([{
+                    "resource_name":"nvidia.com/gpu",
+                    "model":"unspecified",
+                    "memory_mib":null,
+                    "total":total,
+                    "allocated":allocated,
+                    "free":total - allocated,
+                }])
+            );
+        }
         let mut counts = [0u64; 2];
         for task in overview["tasks"].as_array().unwrap() {
             if task["status"] == "RUNNING" {
@@ -574,10 +591,19 @@ async fn simulated_manifest_can_require_an_exact_accelerator_resource() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(reply.status().as_u16(), status);
+            let actual = reply.status();
+            let body = reply.text().await.unwrap();
+            assert_eq!(actual.as_u16(), status, "unexpected response body: {body}");
         }
-        let view = s.verify(0, 2).await;
+        let view = s.snapshot().await;
         assert_eq!(view["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(view["tasks"][0]["status"], "RUNNING");
+        assert_eq!(view["tasks"][0]["current_node"], "node-b");
+        assert_eq!(
+            view["nodes"][1]["accelerators"][0]["resource_name"],
+            "vendor.test/accel"
+        );
+        assert_eq!(view["nodes"][1]["allocated"], 2);
     })
     .await;
 }

@@ -8,6 +8,10 @@ export interface TaskView {
   priority_class_name?: string;
   status: ApiTaskStatus;
   current_node: string | null;
+  resource_name?: string | null;
+  model?: string | null;
+  min_memory_mib?: number | null;
+  required_labels?: Record<string, string>;
   kind?: "Job" | "Deployment";
 }
 
@@ -24,7 +28,18 @@ export interface NodeView {
   total: number;
   allocated?: number;
   free?: number;
+  labels?: Record<string, string>;
+  accelerators?: AcceleratorView[];
   location?: NodeLocation | null;
+}
+
+export interface AcceleratorView {
+  resource_name: string;
+  model: string;
+  memory_mib?: number | null;
+  total: number;
+  allocated?: number;
+  free?: number;
 }
 
 export interface Overview {
