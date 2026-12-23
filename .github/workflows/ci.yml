@@ -91,12 +91,21 @@ jobs:
           npx --no-install tsc --noEmit
           npm test -- --run
           npm run build
+      - name: Run clean Docker Compose package and browser acceptance
+        run: bash tests/ci/compose-e2e.sh
       - name: Configure the isolated PostgreSQL fixture
         env:
           POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
         run: printf 'TEST_DATABASE_URL=postgresql://ci_user:ci_password@127.0.0.1:%s/mini_ai_ci\n' "$POSTGRES_PORT" >> "$GITHUB_ENV"
       - name: Run PostgreSQL and Chromium regression suite
         run: cargo +stable test --locked --workspace
+      - name: Compare PostgreSQL write throughput for all concurrency strategies
+        env:
+          SCHEDULER_BENCH_CONCURRENCY: 64
+          SCHEDULER_BENCH_OPERATIONS_PER_CLIENT: 10
+          SCHEDULER_BENCH_NODE_COUNT: 64
+          SCHEDULER_THROUGHPUT_OUTPUT: ${{ runner.temp }}/scheduler-throughput.txt
+        run: bash tests/ci/scheduler-throughput-matrix.sh
       - name: Validate Kubernetes Job renderer
         run: python3 tests/test_kubernetes_manifest.py
       - name: Validate platform release archives
@@ -131,3 +140,42 @@ jobs:
         run: cargo +stable build --locked --package mini_ai_cli --bin mini-ai
       - name: Run isolated Keycloak, kind and CLI acceptance
         run: bash tests/ci/console-e2e.sh
+
+  chaos-mesh:
+    name: Chaos Mesh PostgreSQL and API recovery acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CI_KIND_NODE_IMAGE: kindest/node:v1.37.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Install checksum-verified kind, kubectl and Helm
+        run: |
+          set -euo pipefail
+          tools_dir="$RUNNER_TEMP/mini-ai-chaos-tools"
+          mkdir -p "$tools_dir"
+          cd "$tools_dir"
+          curl -fsSLo kind-linux-amd64 "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64"
+          curl -fsSLo kind-linux-amd64.sha256sum "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64.sha256sum"
+          sha256sum -c kind-linux-amd64.sha256sum
+          mv kind-linux-amd64 kind
+          curl -fsSLo kubectl "https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl"
+          curl -fsSLo kubectl.sha256 "https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl.sha256"
+          printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum -c
+          curl -fsSLo helm-v3.18.6-linux-amd64.tar.gz https://get.helm.sh/helm-v3.18.6-linux-amd64.tar.gz
+          curl -fsSLo helm-v3.18.6-linux-amd64.tar.gz.sha256sum https://get.helm.sh/helm-v3.18.6-linux-amd64.tar.gz.sha256sum
+          sha256sum -c helm-v3.18.6-linux-amd64.tar.gz.sha256sum
+          tar -xzf helm-v3.18.6-linux-amd64.tar.gz linux-amd64/helm
+          mv linux-amd64/helm helm
+          chmod +x kind kubectl helm
+          printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
+      - name: Build the exact API binary used by the disposable cluster
+        run: cargo +stable build --locked --package mini_ai_platform --bin mini_ai_platform
+      - name: Test cold Docker image preflight for Chaos Mesh lab
+        run: bash tests/chaos/test_deploy_lab_image_preflight.sh
+      - name: Run isolated Chaos Mesh response-loss, Pod-kill and PostgreSQL recovery suite
+        run: bash tests/chaos/run-isolated-lab.sh

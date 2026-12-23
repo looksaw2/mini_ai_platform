@@ -153,3 +153,23 @@ kind 使用可调度的模拟 extended resource，不代表真实 GPU 性能或�
 | PostgreSQL-backed HTTP metrics tests | 3/3 通过：startup false/true、数据库不可用及恢复、metrics 开关/自定义路径、模拟 GPU 6/4、提交期间抓取和最终 SQL/槽位一致性、远端任务/outbox backlog，以及不输出任务 ID/名称。 |
 
 当前环境没有可用的 Kubernetes context（`kubectl` 不在 PATH，备用 kubectl 也找不到 `kind-mini-ai-m13` context），所以本轮没有在 kind 中启动真实 controller Pod 并通过 Service 抓取；controller 路由、readiness、指标正文和自定义路径已由 Rust 测试覆盖。实际部署 scrape 仍需在 M19 的干净 kind 验收中确认。
+
+## M19 开放挑战集成验收
+
+本节按 M19 候选（包含 M17 查询功能及 M18 健康/指标依赖）记录原题 A1–D5 全部 19 项开放挑战的复验。Draft PR #14（`codex/implement/m19` → M18 PR #13）已创建；依赖顺序为 PR #10（M16）→ #11（M17）→ #13（M18）→ #14（M19），所有 PR 仍须用户逐项审批。创建 PR 时 GitHub CI 有 3 项运行、2 项排队，尚无全绿结论。kind 集群仅模拟 GPU extended resource，不代表物理 GPU 或云生产集群。
+
+| 验收 | 实测结果 |
+|---|---|
+| Rust 格式、Clippy、全 workspace | `cargo fmt --all -- --check` 与 `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` 通过；隔离 PostgreSQL 下 `cargo test --locked --workspace -- --test-threads=1` 共 281 passed、0 failed、4 ignored（2 项需 kind controller、2 项手工基准）。 |
+| Web 依赖、测试、类型检查、生产构建 | `npm --prefix web ci` 通过且报告 0 vulnerabilities；`npm test -- --run` 13 个测试文件、100 passed；`npx --no-install tsc --noEmit` 与 `npm run build` 通过。 |
+| Compose clean E2E | `bash tests/ci/compose-e2e.sh` 从新建 PostgreSQL volume 构建并启动 API/Web，readiness、metrics、Web health 与 Playwright 2/2 通过；脚本清理自己创建的 Compose 项目。 |
+| Keycloak、真实 kind Web/CLI E2E | `bash tests/ci/console-e2e.sh` 在隔离 PostgreSQL、Keycloak 26.8.3 和 kind v1.37.0 上 Playwright 11/11 通过；CLI 完整 acceptance 通过。覆盖注册权限、模拟节点编辑、YAML、Job/Deployment 幂等重放和取消、资源浏览器、Web workload port-forward；脚本清理集群与测试 schema。 |
+| Controller kind 与 DB outbox | `tests/ci/controller-kind-acceptance.sh` 通过：两 controller 副本、Job/Deployment reconcile、重启与取消；从 controller Service 端口转发实际 scrape，断言 `mini_ai_controller_ready 1` 和 reconcile error counter。设置 `TEST_DATABASE_URL` 后，PostgreSQL-backed outbox kind test 1/1 通过。 |
+| K8s worker 故障恢复 | `tests/ci/node-failure-kind-acceptance.sh` 通过：worker NotReady 后 Job 在另一 worker 创建替代 Pod，旧 Pod 终止，任一时刻只有一个非终止 GPU Pod，随后恢复节点并清理集群。 |
+| Chaos Mesh 故障与重复请求 | `tests/chaos/run-isolated-lab.sh` 在全新 kind 集群实跑 API Pod kill、PostgreSQL NetworkChaos 断连与恢复；API 超时期间 SQL 行不变，恢复后任务和排队 GPU 正确。六种已提交但响应丢失场景、不同 key 控制组及双 API Pod 同 key 并发重放均核对 API/SQL/task key/GPU 占用，未重复创建任务或重复分配 GPU。8 条结果保存在 [`tests/chaos/results/m19-rerun-2026-12-23.jsonl`](../tests/chaos/results/m19-rerun-2026-12-23.jsonl)。 |
+| 调度算法 trace 比较 | 固定 seed `20261222` 的 10 节点/40 GPU、64 客户端矩阵完成全部 12 个 placement × queue policy 组合；无场景超过 5 秒饥饿阈值。CPU、kernel、Rust、PostgreSQL、等待分布和节点分配原始数据在 [`tests/results/scheduler-policy-matrix-2026-12-23.json`](../tests/results/scheduler-policy-matrix-2026-12-23.json)。 |
+| 并发策略吞吐 | 64 客户端、64 节点、每组 640 cycles / 1,280 writes：global 261.86 writes/s，node 584.94，gpu 620.53；p50/p95、等待时间及 PostgreSQL 17.11 在 [`tests/results/scheduler-throughput-2026-12-23.txt`](../tests/results/scheduler-throughput-2026-12-23.txt)。这是 AMD Ryzen 5 7500F/Linux 本地样本，不是生产容量承诺。 |
+| Manifest 与发布包 | Kubernetes manifest 检查 2/2、native release packaging 检查 4/4、Compose config 和 `kubectl kustomize deployment/kubernetes` 通过；CI 已增加 Web/Rust、干净 Compose E2E、三平台 release build 与隔离 Chaos Mesh jobs。 |
+| CI 冷 Docker 镜像预检 | PR #14 的首次干净 runner 运行暴露 `postgres:17-alpine` 未预拉取；新增镜像缺失模拟测试，修复后 `bash tests/chaos/test_deploy_lab_image_preflight.sh` 通过。含此修复的新 CI 结果待回报。 |
+
+以上证据覆盖本计划 A1–A4、B1–B5、C1–C5、D1–D5。PR 分支上的 CI 仍需完成；本地集成结果不代替 PR 检查，也不代表依赖 PR 已获人工批准或合并。

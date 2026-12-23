@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use sqlx::types::Json;
-use sqlx::{FromRow, Postgres, QueryBuilder};
+use sqlx::{FromRow, PgConnection, Postgres, QueryBuilder};
 use std::collections::BTreeMap;
 
 use crate::mutations::SchedulerSettings;
@@ -182,6 +182,11 @@ pub(crate) async fn snapshot(
     pool: &PgPool,
     settings: SchedulerSettings,
 ) -> Result<Snapshot, StoreError> {
+    let mut transaction = pool.begin().await.map_err(database_error)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *transaction)
+        .await
+        .map_err(database_error)?;
     let (Json(tasks), Json(nodes)): (Json<Vec<TaskRow>>, Json<Vec<NodeUsage>>) =
             sqlx::query_as(
                 "WITH usage_by_node AS (
@@ -214,7 +219,7 @@ pub(crate) async fn snapshot(
                     (SELECT coalesce(jsonb_agg(to_jsonb(node_usage) ORDER BY id), '[]'::jsonb)
                      FROM node_usage)",
             )
-            .fetch_one(pool)
+            .fetch_one(&mut *transaction)
             .await.map_err(database_error)?;
     let tasks = tasks
         .into_iter()
@@ -224,7 +229,7 @@ pub(crate) async fn snapshot(
         .into_iter()
         .map(NodeCapacity::try_from)
         .collect::<Result<Vec<_>, _>>()?;
-    let (queue, running, history) = estimate_inputs(pool, settings).await?;
+    let (queue, running, history) = estimate_inputs(&mut transaction, settings).await?;
     let estimate_settings = EstimatorSettings {
         min_history_samples: usize::from(settings.queue_eta_min_history),
         history_limit: usize::from(settings.queue_eta_history_limit),
@@ -245,11 +250,13 @@ pub(crate) async fn snapshot(
         .map_err(|_| StoreError::Invariant)?;
         queue_estimates.insert(task.id.to_string(), estimate);
     }
-    Ok(Snapshot {
+    let snapshot = Snapshot {
         tasks,
         nodes,
         queue_estimates,
-    })
+    };
+    transaction.commit().await.map_err(commit_error)?;
+    Ok(snapshot)
 }
 
 #[derive(FromRow)]
@@ -428,8 +435,7 @@ pub(crate) async fn list_tasks(
         .map(|(item, _)| item.task.id)
         .collect::<std::collections::HashSet<_>>();
     if !target_ids.is_empty() {
-        let nodes = node_capacities(pool).await?;
-        let estimates = estimate_queue_for(pool, settings, &nodes, &target_ids).await?;
+        let estimates = estimate_queue_for(pool, settings, &target_ids).await?;
         for (item, _) in &mut items {
             item.queue_estimate = estimates.get(&item.task.id.to_string()).copied();
         }
@@ -554,9 +560,8 @@ pub(crate) async fn task_detail(
     .collect::<Result<Vec<_>, StoreError>>()?;
 
     let queue_estimate = if task.status == platform_domain::task::TaskStatus::Queued {
-        let nodes = node_capacities(pool).await?;
         let estimates =
-            estimate_queue_for(pool, settings, &nodes, &[task.id].into_iter().collect()).await?;
+            estimate_queue_for(pool, settings, &[task.id].into_iter().collect()).await?;
         estimates.get(&task.id.to_string()).copied()
     } else {
         None
@@ -600,7 +605,7 @@ fn status_name(status: platform_domain::task::TaskStatus) -> &'static str {
     }
 }
 
-async fn node_capacities(pool: &PgPool) -> Result<Vec<NodeCapacity>, StoreError> {
+async fn node_capacities(connection: &mut PgConnection) -> Result<Vec<NodeCapacity>, StoreError> {
     let (Json(rows),): (Json<Vec<NodeUsage>>,) = sqlx::query_as(
         "WITH usage_by_node AS (
              SELECT assigned_node_id, sum(gpu_count) AS allocated
@@ -626,7 +631,7 @@ async fn node_capacities(pool: &PgPool) -> Result<Vec<NodeCapacity>, StoreError>
          )
          SELECT coalesce(jsonb_agg(to_jsonb(node_usage) ORDER BY id), '[]'::jsonb) FROM node_usage",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *connection)
     .await
     .map_err(database_error)?;
     rows.into_iter()
@@ -637,24 +642,29 @@ async fn node_capacities(pool: &PgPool) -> Result<Vec<NodeCapacity>, StoreError>
 async fn estimate_queue_for(
     pool: &PgPool,
     settings: SchedulerSettings,
-    nodes: &[NodeCapacity],
     target_ids: &std::collections::HashSet<TaskId>,
 ) -> Result<std::collections::HashMap<String, QueueEstimate>, StoreError> {
-    let (queue, running, history) = estimate_inputs(pool, settings).await?;
+    let mut transaction = pool.begin().await.map_err(database_error)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *transaction)
+        .await
+        .map_err(database_error)?;
+    let nodes = node_capacities(&mut transaction).await?;
+    let (queue, running, history) = estimate_inputs(&mut transaction, settings).await?;
     let estimate_settings = EstimatorSettings {
         min_history_samples: usize::from(settings.queue_eta_min_history),
         history_limit: usize::from(settings.queue_eta_history_limit),
         fallback_runtime_ms: u64::from(settings.queue_eta_fallback_runtime_ms),
         timed_execution_ms: settings.task_duration_ms.map(u64::from),
     };
-    queue
+    let estimates = queue
         .iter()
         .filter(|task| target_ids.contains(&task.id))
         .map(|task| {
             let estimate = estimate_start_time(
                 task.id,
                 &queue,
-                nodes,
+                &nodes,
                 &running,
                 &history,
                 settings.policy,
@@ -663,7 +673,9 @@ async fn estimate_queue_for(
             .map_err(|_| StoreError::Invariant)?;
             Ok((task.id.to_string(), estimate))
         })
-        .collect()
+        .collect::<Result<std::collections::HashMap<_, _>, StoreError>>()?;
+    transaction.commit().await.map_err(commit_error)?;
+    Ok(estimates)
 }
 
 #[derive(FromRow)]
@@ -700,7 +712,7 @@ struct HistoryRow {
 }
 
 async fn estimate_inputs(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     settings: SchedulerSettings,
 ) -> Result<
     (
@@ -720,7 +732,7 @@ async fn estimate_inputs(
          FROM tasks WHERE status = 'QUEUED' ORDER BY queue_seq",
     )
     .bind(i64::from(settings.queue_eta_contention_ttl_ms))
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await
     .map_err(database_error)?;
     let queue = rows
@@ -765,7 +777,7 @@ async fn estimate_inputs(
          GROUP BY t.id, t.assigned_node_id, g.resource_name, g.model, t.gpu_count, t.run_started_at, t.runtime_estimate_ms
          HAVING count(*) = t.gpu_count",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await
     .map_err(database_error)?;
     let running = running_rows
@@ -809,7 +821,7 @@ async fn estimate_inputs(
          ORDER BY resource_name, model, gpu_count, bucket_rank",
     )
     .bind(i64::from(settings.queue_eta_history_limit))
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await
     .map_err(database_error)?;
     let history = history_rows

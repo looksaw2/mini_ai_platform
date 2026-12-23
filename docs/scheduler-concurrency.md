@@ -51,3 +51,19 @@ cargo test --locked -p mini_ai_platform --test scheduler_benchmark \
 | 单节点争用 | `gpu` | 16 / 1 | 64 | 323 | 118 ms | 27 ms | 147 ms |
 
 这些结果显示多节点负载下两种细粒度方案都高于全局锁基线；单节点小样本差距小，排队 p95 也受本地锁竞争影响。上线选型前应在目标 PostgreSQL、节点数、请求大小和并发数上重复多轮，并一起观察排队延迟、错误率和数据库等待事件。
+
+## M19 复验与本地结果
+
+64 客户端压力 trace 发现两类并发边界：跨多条 READ COMMITTED 读取组合任务和容量时，队列估算可能读到不一致时点；细粒度调度也可能在高竞争下以不同顺序更新 queued 行。当前修复把任务、节点、排队和运行估算输入放在同一只读 `REPEATABLE READ` 快照，并在 node/gpu 模式下对单个候选任务使用 `FOR UPDATE SKIP LOCKED`，在获取节点或 GPU 锁之前完成 task-row 竞争判定。队列唤醒不会再先批量更新全部 queued 任务的 contention 标记；成功分配时清除当前任务的 contention，过期标记按 `QUEUE_ETA_CONTENTION_TTL_MS` 处理。固定 seed 的 12 组策略矩阵和三个并发策略吞吐矩阵均通过，无 HTTP 错误或超配。
+
+本次多节点 trace 在 2026-12-23 使用 64 客户端、每客户端 10 轮、64 个 4-GPU 节点，单轮提交并完成一项 1-GPU 任务，共 1,280 次写请求：
+
+| 策略 | 写请求/秒 | 提交 p50/p95 | 完成 p50/p95 | 排队等待 p95 |
+|---|---:|---:|---:|---:|
+| `global` | 261.86 | 314 / 434 ms | 163 / 208 ms | 0 ms |
+| `node` | 584.94 | 155 / 220 ms | 51 / 88 ms | 0 ms |
+| `gpu` | 620.53 | 142 / 207 ms | 46 / 84 ms | 0 ms |
+
+固定 seed `20261222` 的算法 trace 为 10 节点/40 卡、64 客户端 × 4 项操作、10 ms hold、5,000 ms starvation 阈值。覆盖 best-fit、first-fit、worst-fit 与 backfill、strict FIFO、smallest-first、largest-first 全部 12 种组合；每组都完成 256 项，观察到的 starvation count 均为 0，queue wait p95 范围为 1,030–1,884 ms。CPU、内核、Rust、PostgreSQL、节点分配分布、利用率及各组合完整数据见 [`tests/results/scheduler-policy-matrix-2026-12-23.json`](../tests/results/scheduler-policy-matrix-2026-12-23.json)；吞吐原始行与运行元数据见 [`tests/results/scheduler-throughput-2026-12-23.txt`](../tests/results/scheduler-throughput-2026-12-23.txt)。
+
+硬件为 AMD Ryzen 5 7500F，Linux x86_64，12 个可用并行度，Rust 1.100.1 与 PostgreSQL 17.11。以上是一次本地开发机的可复现基线，不构成生产吞吐或容量承诺。

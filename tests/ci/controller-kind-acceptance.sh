@@ -6,18 +6,21 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$repo_root"
+kubectl_bin="${KUBECTL:-kubectl}"
 lab="$(mktemp -d)"
 cluster="mini-ai-controller-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 kubeconfig="$lab/kubeconfig"
 started=false
+metrics_forward_pid=
 
 cleanup() {
   local result=$?
   trap - EXIT
   if (( result != 0 )) && [[ -s "$kubeconfig" ]]; then
-    kubectl --kubeconfig "$kubeconfig" -n mini-ai-platform get gpuworkloads,jobs,deployments,pods -o wide || true
-    kubectl --kubeconfig "$kubeconfig" -n mini-ai-platform logs deployment/mini-ai-platform-controller --all-pods --tail=80 || true
+    "$kubectl_bin" --kubeconfig "$kubeconfig" -n mini-ai-platform get gpuworkloads,jobs,deployments,pods -o wide || true
+    "$kubectl_bin" --kubeconfig "$kubeconfig" -n mini-ai-platform logs deployment/mini-ai-platform-controller --all-pods --tail=80 || true
   fi
+  if [[ -n "$metrics_forward_pid" ]]; then kill "$metrics_forward_pid" 2>/dev/null || true; fi
   if "$started"; then kind delete cluster --name "$cluster" --kubeconfig "$kubeconfig" || true; fi
   rm -rf -- "$lab"
   exit "$result"
@@ -38,13 +41,26 @@ docker save --platform=linux/amd64 mini-ai-platform-controller:ci "$CI_JOB_IMAGE
 docker exec -i "${cluster}-control-plane" ctr -n k8s.io images import --platform linux/amd64 - \
   < "$lab/images.tar"
 
-k=(kubectl --kubeconfig "$kubeconfig")
+k=("$kubectl_bin" --kubeconfig "$kubeconfig")
 "${k[@]}" apply -f deployment/kubernetes/namespace.yaml
 "${k[@]}" apply -f deployment/kubernetes/configmap.yaml
 "${k[@]}" apply -f deployment/kubernetes/crd/gpuworkload.yaml
 sed 's#mini-ai-platform-controller:local#mini-ai-platform-controller:ci#g' deployment/kubernetes/controller.yaml \
   | "${k[@]}" apply -f -
 "${k[@]}" -n mini-ai-platform rollout status deployment/mini-ai-platform-controller --timeout=180s
+metrics_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+"${k[@]}" -n mini-ai-platform port-forward service/mini-ai-platform-controller-metrics \
+  "${metrics_port}:9090" >"$lab/metrics-port-forward.log" 2>&1 &
+metrics_forward_pid=$!
+metrics_body=
+for _ in $(seq 1 40); do
+  metrics_body="$(curl -fsS "http://127.0.0.1:${metrics_port}/metrics" 2>/dev/null || true)"
+  if [[ -n "$metrics_body" ]]; then break; fi
+  sleep 0.25
+done
+[[ "$metrics_body" == *"mini_ai_controller_ready 1"* ]]
+[[ "$metrics_body" == *"mini_ai_controller_reconcile_errors_total"* ]]
+echo "Controller Service scrape passed: ready=1 and reconcile error counter is present."
 "${k[@]}" apply -f - <<'YAML'
 apiVersion: v1
 kind: ServiceAccount

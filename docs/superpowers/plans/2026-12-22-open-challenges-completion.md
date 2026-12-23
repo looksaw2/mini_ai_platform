@@ -159,7 +159,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Implement deterministic queue replay and history bucketing; calculate and cache no process-local values (derive on read or persist versioned snapshots).
 - [x] Add response fields and Web/CLI rendering with localized reason text, ETA, confidence, and a clear fallback explanation.
 - [x] Validate on deterministic timed workloads (including the exact forecast start within one reconcile tick) and a replay of saved scheduler traces; record observed forecast error by confidence bucket.
-- [ ] Commit M16 and await approval.
+- [x] Commit M16 and await approval (Draft PR #10 is open; merge remains pending manual approval).
 
 ### Task 7: M17 — Task filtering, sorting, pagination, and detail
 
@@ -188,7 +188,7 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 - [x] Implement probes and metrics without leaking database/Kubernetes errors or credentials.
 - [x] Add Compose and Kubernetes readiness/liveness/startup probes and a scrape example; keep API startup safe when metrics scraping is disabled if configured.
 - [x] Run Rust tests and scrape a live API test process; assert metrics match SQL/task/slot snapshots during concurrent submits and failure reconciliation. The controller scrape router is covered directly; live controller startup in kind remains unverified in this environment.
-- [x] Commit M18 and await approval.
+- [x] Commit M18 and await approval (Draft PR #13 is based on M17 PR #11 at `83b4ac7`; merge remains pending manual approval).
 
 ### Task 9: M19 — Full challenge audit and delivery evidence
 
@@ -196,12 +196,12 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 **Files:** `docs/mini-ai-platform-plan-v0.2.md` (append-only addendum, do not renumber original items); `docs/scheduler-concurrency.md`; `docs/scheduling-policies.md`; `docs/kubernetes.md`; `docs/k9s-parity.md`; `docs/verification.md`; `README.md`; `.github/workflows/ci.yml`; focused evidence scripts.
 
-- [ ] Add one traceable evidence row per A1–A4, B1–B5, C1–C5, D1–D5 linking implementation, test, command, and observed result.
-- [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace`, `npm --prefix web ci`, `npm --prefix web run test -- --run`, and `npm --prefix web run build`.
-- [ ] Run the isolated PostgreSQL two-process concurrency suite; run Docker Compose from a clean environment; deploy API/Web/CRD/controller to fresh kind; run Web/CLI E2E and Chaos Mesh Pod, PostgreSQL partition, and node failure scenarios.
-- [ ] Run the seeded scheduler trace matrix on every policy and preserve raw output plus CPU/PostgreSQL/version metadata; do not use one local sample as a production throughput claim.
-- [ ] Check every coverage-ledger row against current main and mark complete only when its exact acceptance evidence is present. Resolve any failed or missing row before final PR review.
-- [ ] Commit M19 evidence separately and request final user review. Do not merge the umbrella/final PR until the user approves it.
+- [x] Add one traceable evidence row per A1–A4, B1–B5, C1–C5, D1–D5 linking implementation, test, command, and observed result.
+- [x] Run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace`, `npm --prefix web ci`, `npm --prefix web run test -- --run`, and `npm --prefix web run build` on the integrated candidate.
+- [x] Run the isolated PostgreSQL multi-process concurrency suite; run Docker Compose from a clean environment; deploy API/Web/CRD/controller to fresh kind; run Web/CLI E2E and Chaos Mesh Pod, PostgreSQL partition, and node failure scenarios.
+- [x] Run the seeded scheduler trace matrix on every policy and preserve raw output plus CPU/PostgreSQL/version metadata; do not use one local sample as a production throughput claim.
+- [x] Check every coverage-ledger row against the integrated M19 candidate commit and attach its exact local acceptance evidence. PR CI and dependency approvals remain open gates.
+- [x] Commit M19 evidence separately and open Draft PR #14 targeting M18 for final user review. PR CI and dependency approvals remain open gates; do not merge until the user approves each PR.
 
 ## Completion gate
 

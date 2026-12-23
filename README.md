@@ -337,6 +337,10 @@ More details:
 - [Kubernetes integration and troubleshooting](docs/kubernetes.md)
 - [Verification record](docs/verification.md)
 - [K9s-inspired feature matrix](docs/k9s-parity.md)
+- [Open-challenge coverage and per-item acceptance evidence](docs/mini-ai-platform-plan-v0.2.md#09-m19-open-challenge-evidence-addendum)
+- [M19 integrated verification log](docs/verification.md#m19-integrated-audit)
+- [Seeded scheduler policy results](tests/results/scheduler-policy-matrix-2026-12-23.json)
+- [Three-strategy PostgreSQL throughput run](tests/results/scheduler-throughput-2026-12-23.txt)
 
 Bug reports and pull requests are welcome. Please include tests with code changes, run the relevant formatting, test, and build checks, and keep local `.env` files, database credentials, and cluster tokens out of commits.
 

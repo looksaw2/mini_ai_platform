@@ -4,7 +4,15 @@
 
 ## 复现
 
-准备 Linux x86_64、Rust、Docker、Python 3、kind、kubectl 和 Helm。实验使用 kind 0.33.0／Kubernetes 1.37.0、Chaos Mesh 2.8.10 及 PostgreSQL 17.11。以下命令从仓库根目录执行。每轮完整验收使用新集群或全新实验数据库。
+准备 Linux x86_64、Rust、Docker、Python 3、kind、kubectl 和 Helm。实验使用 kind 0.33.0／Kubernetes 1.37.0、Chaos Mesh 2.8.10 及 PostgreSQL 17.11。以下命令从仓库根目录执行。每轮完整验收使用新集群或全新实验数据库。推荐用封装脚本一次完成所有场景；脚本创建随机独立集群，通过当前 kube context 工作，结束时只删除自己创建的集群：
+
+```sh
+tests/chaos/run-isolated-lab.sh
+```
+
+可选设置 `KUBECTL`、`HELM` 和 `CI_KIND_NODE_IMAGE` 选择已校验的工具路径与镜像。要保存响应丢失重试的 JSONL 记录，可设置 `CHAOS_RETRY_RESULTS=/tmp/chaos-retry.jsonl`。
+
+也可按下面步骤分阶段手动运行：
 
 ```sh
 lab_dir="$(mktemp -d)"
@@ -23,6 +31,22 @@ kind delete cluster --name mini-ai-chaos --kubeconfig "$KUBECONFIG"
 ```
 
 [Chaos Mesh 安装](https://chaos-mesh.org/docs/production-installation-using-helm/) · [PodChaos](https://chaos-mesh.org/docs/simulate-pod-chaos-on-kubernetes/) · [NetworkChaos](https://chaos-mesh.org/docs/simulate-network-chaos-on-kubernetes/)
+
+## 2026-12-23 M19 完整复验
+
+`tests/chaos/run-isolated-lab.sh` 在新建的 `mini-ai-m19-chaos-*` kind 集群运行，使用 kind 0.33.0、Kubernetes 1.37.0、Helm 3.18.6、Chaos Mesh 2.8.10。完整退出码为 **0**，随机集群已清理。
+
+| 场景 | 实际结果 |
+|---|---|
+| 两个模拟 worker 的 Kubernetes 容量 | A=4、B=2。4 卡和 2 卡探针完成，3 卡探针因 B 不足保持 Pending。 |
+| Chaos Mesh 杀 API Pod | 目标旧 UID 消失；另一副本读取原任务，数据库记录和 GPU 槽位保持一致。 |
+| Chaos Mesh PostgreSQL 网络分区 | `AllInjected=True`；API 查询在超时窗口内未应答；独立 SQL 行未变化；删除故障后 API 恢复。 |
+| 已提交但响应丢失后的提交重试 | 空闲容量、满载排队、最后一张 GPU 三项均重放原 ID；SQL 只有一条任务；占用前后不变。客户端均未收到 HTTP 状态行，独立 SQL 约 1.37–1.40 秒确认提交，客户端约 12.17–12.34 秒超时。 |
+| 完成与取消的响应丢失重试 | 两项返回 `already_applied`；终态、补位任务和 A=4/4、B=2/2 占用与数据库一致。 |
+| 不同幂等键的对照提交 | 两条不同任务被创建，各占用一张 GPU，确认不同键不会被合并。 |
+| 两 Pod 同键并发和请求体冲突 | 两副本分别返回 201/200 和同一任务 ID；仅一条任务、一个幂等记录与一张卡占用。复用该键改不同 GPU 数返回 409，数据库和占用未改变。 |
+
+逐次结果见 [`m19-rerun-2026-12-23.jsonl`](results/m19-rerun-2026-12-23.jsonl)。这些验证使用 CPU 探针和模拟 extended resource，不测试物理 GPU 计算或数据库磁盘丢失。
 
 ## 2026-12-20 实测
 

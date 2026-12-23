@@ -359,3 +359,35 @@ T1–T4 连续复核。T5 用 T4 的结果或独立重建同样的夹具验证�
 - [ ] 核对两节点、四状态、真实 Web、Kubernetes 五问与 YAML、Git、复现和 AI 说明的覆盖。
 
 **当前状态。** 原题 M0–M9 基线已在当前 `main`；M8 选做仍保持独立。M10 是在原题后追加的单独候选，测试、PR 和人工审批仍绑定该候选的具体版本，未批准前不得合并。
+
+## 09　M19 开放挑战证据补充（不改动原编号）
+
+本表将原开放挑战 A–D 的 19 项分别映射到实现、复验入口和本轮观察结果。Kubernetes 验收只代表 kind 与模拟 extended resource，不代表物理 GPU 或云上生产负载。性能结果仅描述本地这次环境。
+
+| 原挑战 | 实现与验收入口 | 本轮证据 |
+|---|---|---|
+| A1 并发申请不超配 | `crates/postgres/src/mutations.rs`；`crates/server/tests/http_concurrency.rs`、`transactions.rs`；PostgreSQL-backed workspace tests | 两 API 进程竞争同一 PostgreSQL 库；对每种并发策略核对节点容量、slot 唯一归属和终态释放。 |
+| A2 多副本不重复调度 | `crates/postgres/src/jobs.rs`、`crates/kubernetes/src/lib.rs`；`kubernetes_outbox.rs`；`tests/ci/controller-kind-acceptance.sh` | 两 API/Controller 副本与稳定 CR、Job/Deployment 核对；控制器重启和幂等 reconcile 通过。 |
+| A3 重启恢复任务和资源 | outbox、controller 和 attempt recovery；`tests/chaos/run-isolated-lab.sh`、`tests/ci/node-failure-kind-acceptance.sh` | API Pod 被 Chaos Mesh 杀死后由另一副本读回任务；worker NotReady 后 Job 在另一节点替代运行；PostgreSQL 断连恢复后任务和资源重新核对。 |
+| A4 状态和分配一致 | 事务性任务转换、GPU slot 和 Kubernetes outbox；`transactions.rs`、`kubernetes_outbox.rs`、`retry_acceptance.py` | 数据库提交但响应丢失的 6 个场景与双 Pod 同键并发重试分别核对任务数、状态、幂等键和 GPU 占用。 |
+| B1 任务优先级 | `crates/scheduler/src/queue.rs`；`crates/server/tests/http_tasks.rs`、`http_concurrency.rs` | 优先级边界、数据库/API 持久化、稳定 tie-break 和同请求重放检查由 workspace suite 覆盖。 |
+| B2 防止饥饿 | `crates/scheduler/src/queue.rs`；`crates/scheduler/tests/queue_estimates.rs`、`queue_eta_trace.rs` | 老化晋升、Strict FIFO 和 backfill 队首预留测试通过；种子矩阵记录每组最大等待及超过 5 秒阈值的数量。 |
+| B3 减少碎片 | `crates/scheduler/src/placement.rs`；`scheduler_benchmark.rs` | 10 节点/40 卡异构 trace 比较 best-fit、first-fit、worst-fit 与四种队列策略，JSON 保存各场景按节点分配数。 |
+| B4 型号和约束 | `crates/domain/src/cluster.rs`、`placement.rs`；`http_tasks.rs`、`console-e2e.sh` | 模拟器对型号、显存、资源名和标签过滤；kind Job/Deployment 使用显式 GPU request，真实分配仍由 kube-scheduler 决定。 |
+| B5 算法对照 | `scheduler_benchmark.rs`；`tests/results/scheduler-policy-matrix-2026-12-23.json` | 固定 seed `20261222`，64 客户端 × 4 操作，覆盖 3×4 策略组合；保存 CPU、内核、Rust、PostgreSQL、吞吐、等待、利用率、饥饿计数和节点分配。 |
+| C1 Docker 打包 | `deployment/docker/Dockerfile.api`、`Dockerfile.web`、`compose.yaml`；`tests/ci/compose-e2e.sh` | 从唯一 Compose 项目和空 PostgreSQL volume 构建/启动 API、Web、DB；readiness、metrics、Web health 与两个 Playwright browser tests 通过，退出时删除该项目。 |
+| C2 Kubernetes 部署 | `deployment/kubernetes/`；`tests/ci/console-e2e.sh`、`controller-kind-acceptance.sh` | 新 kind 集群应用 CRD、controller、API RBAC 与 workload；Web/CLI 创建 Job 和 Deployment，核验状态及取消。 |
+| C3 Controller | `crates/controller/`、`crates/kubernetes/`；`controller-kind-acceptance.sh` | Job/Deployment、重复 reconcile、取消、双副本和 controller restart 通过；从 Service 端口转发抓取 `/metrics`，验证 `mini_ai_controller_ready 1` 与 reconcile counter。 |
+| C4 节点故障 | 模拟节点恢复与 K8s Job；`tests/ci/node-failure-kind-acceptance.sh`、`tests/chaos/run-isolated-lab.sh` | 停止 kind worker 后确认 Node NotReady、替代 Pod UID/节点变化、旧 Pod 消失且单活 GPU Pod；独立 Chaos 集群验收任务恢复。 |
+| C5 健康和指标 | `crates/http/src/health.rs`、`metrics.rs`；`health_metrics.rs`、Compose 和 Controller kind scrape | liveness、DB readiness/recovery、平台指标与 Controller Service 实际抓取通过；检查标签不含任务 ID、用户 ID、名称或任意 YAML。 |
+| D1 排队原因和 ETA | `crates/scheduler/src/estimator.rs`、`queue_estimates.rs`；Web/CLI queue view | reason、estimated start、confidence、fallback 和队列策略 trace 通过；64 客户端 trace 保存 p50/p95/max wait。 |
+| D2 GPU 地理展示 | `web/src/components/Globe.tsx`、`Globe.test.tsx` | 带经纬度节点显示地图标记；无坐标节点在旁边列出，不伪造位置。 |
+| D3 任务筛选排序详情 | `crates/application/src/task_queries.rs`、`TaskBrowser.tsx`；Rust query tests 与 Playwright | 状态/名称/节点/型号筛选、服务端排序、稳定游标分页、详情/历史与 27 条浏览器分页数据通过。 |
+| D4 自动刷新或实时状态 | Web refresh loop 与手动刷新；`App.test.tsx`、lifecycle Playwright | API 状态冲突和刷新失败保留实际快照并提示手动刷新；接受写入/冲突后刷新，自动轮询设置可配置。 |
+| D5 异常和操作反馈 | `OperationFeedback.tsx`、API error mapping、`console.spec.ts` | 非法输入、404、409、503、超时、RBAC 拒绝、Pending、控制器删除等待及幂等回放均有明确反馈和覆盖。 |
+
+准确命令、工具版本和实测详情见 [M19 integrated verification](verification.md#m19-integrated-audit)。人工审查、合并和最终交付门槛沿用本计划及原 E1.2，不因这张证据表自动通过。
+
+### 当前 PR 依赖链
+
+M19 的集成候选按依赖顺序审查：M11 PR #4 → M12 PR #5 → M13 PR #6 → M14 PR #7 → M15 PR #8 → M16 PR #10 → M17 PR #11 → M18 PR #13 → M19 Draft PR（以 M18 分支为 base）。M18 分支当前基于 M17 head `83b4ac7`，M18 head 为 `97a5df9`。每个 PR 必须由用户分别审查、批准和合并；任何下游 PR 通过 CI 都不代表上游依赖已批准。

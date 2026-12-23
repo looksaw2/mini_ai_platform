@@ -33,8 +33,13 @@ class Lab:
         self.ns = namespace
 
     def k(self, *args, data=None):
-        return subprocess.run(self.command + list(args), input=data,
-                              text=True, capture_output=True, check=True, timeout=90).stdout
+        result = subprocess.run(self.command + list(args), input=data,
+                                text=True, capture_output=True, timeout=90)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"kubectl {args!r} failed ({result.returncode}): {result.stderr.strip()}"
+            )
+        return result.stdout
 
     def get(self, *args):
         return json.loads(self.k("get", *args, "-o", "json"))

@@ -2,14 +2,19 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${KUBECONFIG:?Set the isolated kind cluster kubeconfig}"
-k=(kubectl --context kind-mini-ai-chaos)
+kubectl_bin="${KUBECTL:-kubectl}"
+context="$("$kubectl_bin" --kubeconfig "$KUBECONFIG" config current-context)"
+k=("$kubectl_bin" --kubeconfig "$KUBECONFIG" --context "$context")
 ns=mini-ai-retry
 image=python:3.13-alpine
 docker image inspect "$image" >/dev/null 2>&1 || docker pull --platform linux/amd64 "$image"
 archive="$(mktemp)"
 trap 'unlink "$archive"' EXIT
 docker save --platform linux/amd64 -o "$archive" "$image"
-for node in mini-ai-chaos-worker mini-ai-chaos-worker2; do
+node_a="$("${k[@]}" get node -l chaos-gpu-node=node-a -o jsonpath='{.items[0].metadata.name}')"
+node_b="$("${k[@]}" get node -l chaos-gpu-node=node-b -o jsonpath='{.items[0].metadata.name}')"
+for node in "$node_a" "$node_b"; do
+  test -n "$node"
   docker exec --privileged -i "$node" ctr --namespace=k8s.io images import --platform linux/amd64 - < "$archive"
 done
 "${k[@]}" create namespace "$ns"
