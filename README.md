@@ -17,6 +17,8 @@
 
 <p align="center"><a href="#简体中文">简体中文</a> · <a href="#english">English</a></p>
 
+📄 [交付文档：开放挑战逐项设计说明](docs/open-challenges-design.md) · [Delivery document](docs/open-challenges-design.md)
+
 ## 简体中文
 
 Mini AI Computing Platform 提供 GPU 任务提交、排队和集群查看界面。你可以先用模拟集群体验调度，也可以由管理员配置真实 Kubernetes 集群，在其中提交 Job 或 Deployment YAML。
