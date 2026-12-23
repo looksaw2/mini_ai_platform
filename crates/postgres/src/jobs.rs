@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use platform_application::{
     StoreError,
-    jobs::{JobRecord, JobStore, JobUpdate, LockedJob, WorkloadKind, WorkloadSpec},
+    jobs::{
+        JobRecord, JobStore, JobUpdate, LiveJob, LockedJob, OutboxAction, OutboxItem,
+        OutboxOutcome, OutboxSettings, WorkloadKind, WorkloadSpec,
+    },
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -27,6 +30,11 @@ struct JobRow {
     manifest_yaml: Option<String>,
     job_uid: Option<String>,
     canceled: bool,
+    cancel_requested: bool,
+    job_generation: Option<i64>,
+    observed_status: String,
+    last_error: Option<String>,
+    outbox_dead: bool,
 }
 
 impl JobRow {
@@ -47,6 +55,11 @@ impl JobRow {
             manifest_yaml: self.manifest_yaml,
             job_uid: self.job_uid,
             canceled: self.canceled,
+            cancel_requested: self.cancel_requested,
+            job_generation: self.job_generation,
+            observed_status: self.observed_status,
+            last_error: self.last_error,
+            outbox_dead: self.outbox_dead,
         })
     }
 }
@@ -54,6 +67,7 @@ impl JobRow {
 struct PgJobLock {
     tx: Transaction<'static, Postgres>,
     record: JobRecord,
+    new: bool,
 }
 
 #[async_trait]
@@ -62,23 +76,43 @@ impl LockedJob for PgJobLock {
         &self.record
     }
 
+    fn newly_inserted(&self) -> bool {
+        self.new
+    }
+
     async fn commit(mut self: Box<Self>, update: JobUpdate) -> Result<(), StoreError> {
         match update {
             JobUpdate::Unchanged => {}
-            JobUpdate::Created(uid) => {
-                sqlx::query("UPDATE cluster_jobs SET job_uid = $2 WHERE id = $1")
-                    .bind(self.record.id)
-                    .bind(uid)
-                    .execute(&mut *self.tx)
-                    .await
-                    .map_err(database_error)?;
+            JobUpdate::EnqueueCreate => {
+                sqlx::query(
+                    "INSERT INTO kubernetes_outbox (id, cluster_id, job_id, action)
+                     SELECT $1, cluster_id, id, 'create' FROM cluster_jobs
+                     WHERE id = $2 AND job_uid IS NULL AND NOT canceled
+                     ON CONFLICT (job_id, action) DO NOTHING",
+                )
+                .bind(Uuid::new_v4())
+                .bind(self.record.id)
+                .execute(&mut *self.tx)
+                .await
+                .map_err(database_error)?;
             }
-            JobUpdate::Canceled => {
-                sqlx::query("UPDATE cluster_jobs SET canceled = TRUE WHERE id = $1")
+            JobUpdate::EnqueueCancel => {
+                sqlx::query("UPDATE cluster_jobs SET cancel_requested = TRUE WHERE id = $1 AND NOT canceled")
                     .bind(self.record.id)
                     .execute(&mut *self.tx)
                     .await
                     .map_err(database_error)?;
+                sqlx::query(
+                    "INSERT INTO kubernetes_outbox (id, cluster_id, job_id, action)
+                     SELECT $1, cluster_id, id, 'cancel' FROM cluster_jobs
+                     WHERE id = $2 AND NOT canceled
+                     ON CONFLICT (job_id, action) DO NOTHING",
+                )
+                .bind(Uuid::new_v4())
+                .bind(self.record.id)
+                .execute(&mut *self.tx)
+                .await
+                .map_err(database_error)?;
             }
         }
         self.tx.commit().await.map_err(commit_error)
@@ -89,7 +123,8 @@ impl LockedJob for PgJobLock {
 impl JobStore for PgJobs {
     async fn list(&self, cluster: &str, owner: &str) -> Result<Vec<JobRecord>, StoreError> {
         let rows: Vec<JobRow> = sqlx::query_as(
-            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled FROM cluster_jobs
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead FROM cluster_jobs
              WHERE cluster_id = $1 AND owner = $2 ORDER BY created_at, id",
         )
         .bind(cluster)
@@ -108,7 +143,8 @@ impl JobStore for PgJobs {
         request: &WorkloadSpec,
     ) -> Result<Box<dyn LockedJob>, StoreError> {
         // Persist the stable ID before talking to Kubernetes so retries can recover it.
-        sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let inserted = sqlx::query(
             "INSERT INTO cluster_jobs (id, cluster_id, owner, request_id, name, gpu_count, workload_kind, manifest_yaml)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (cluster_id, owner, request_id) DO NOTHING",
@@ -121,11 +157,11 @@ impl JobStore for PgJobs {
         .bind(i16::try_from(request.gpu_count).map_err(|_| StoreError::Invariant)?)
         .bind(request.kind.as_str())
         .bind(&request.manifest_yaml)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await.map_err(database_error)?;
-        let mut tx = self.pool.begin().await.map_err(database_error)?;
         let row: JobRow = sqlx::query_as(
-            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled FROM cluster_jobs
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead FROM cluster_jobs
              WHERE cluster_id = $1 AND owner = $2 AND request_id = $3 FOR UPDATE",
         )
         .bind(cluster)
@@ -137,6 +173,7 @@ impl JobStore for PgJobs {
         Ok(Box::new(PgJobLock {
             tx,
             record: row.record()?,
+            new: inserted.rows_affected() > 0,
         }))
     }
 
@@ -148,7 +185,8 @@ impl JobStore for PgJobs {
     ) -> Result<Option<Box<dyn LockedJob>>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let row: Option<JobRow> = sqlx::query_as(
-            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled FROM cluster_jobs
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead FROM cluster_jobs
              WHERE id = $1 AND cluster_id = $2 AND owner = $3 FOR UPDATE",
         )
         .bind(id)
@@ -161,8 +199,350 @@ impl JobStore for PgJobs {
             return Ok(Some(Box::new(PgJobLock {
                 tx,
                 record: row.record()?,
+                new: false,
             })));
         }
         Ok(None)
+    }
+
+    async fn claim(
+        &self,
+        cluster: &str,
+        settings: OutboxSettings,
+    ) -> Result<Option<OutboxItem>, StoreError> {
+        let lease_token = Uuid::new_v4();
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        sqlx::query(
+            "WITH dead AS (
+                 UPDATE kubernetes_outbox
+                 SET state = 'dead', lease_token = NULL, lease_until = NULL,
+                     last_error = COALESCE(last_error, 'worker lease expired after maximum attempts'),
+                     updated_at = now()
+                 WHERE cluster_id = $1 AND attempts >= $2 AND (
+                     (state = 'pending' AND available_at <= now()) OR
+                     (state = 'processing' AND lease_until <= now())
+                 )
+                 RETURNING job_id, last_error
+             )
+             UPDATE cluster_jobs AS job
+             SET outbox_dead = TRUE, last_error = dead.last_error
+             FROM dead WHERE job.id = dead.job_id",
+        )
+        .bind(cluster)
+        .bind(i64::from(settings.max_attempts))
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let row: Option<OutboxRow> = sqlx::query_as(
+            "WITH candidate AS (
+                 SELECT id FROM kubernetes_outbox
+                 WHERE cluster_id = $1 AND (
+                     (state = 'pending' AND available_at <= now() AND attempts < $2) OR
+                     (state = 'processing' AND lease_until <= now() AND attempts < $2)
+                 )
+                   AND (action <> 'cancel' OR NOT EXISTS (
+                       SELECT 1 FROM kubernetes_outbox AS create_intent
+                       WHERE create_intent.job_id = kubernetes_outbox.job_id
+                         AND create_intent.action = 'create'
+                         AND create_intent.state IN ('pending', 'processing')
+                   ))
+                 ORDER BY created_at, id
+                 FOR UPDATE SKIP LOCKED
+                 LIMIT 1
+             )
+             UPDATE kubernetes_outbox AS outbox
+             SET state = 'processing', attempts = outbox.attempts + 1,
+                 lease_token = $3, lease_until = now() + ($4 * interval '1 millisecond'), updated_at = now()
+             FROM candidate, cluster_jobs AS job
+             WHERE outbox.id = candidate.id AND job.id = outbox.job_id
+             RETURNING outbox.id, outbox.job_id, outbox.action, outbox.attempts,
+                       job.name, job.gpu_count, job.workload_kind, job.manifest_yaml,
+                       job.job_uid, job.canceled, job.cancel_requested,
+                       job.job_generation, job.observed_status, job.last_error, job.outbox_dead",
+        )
+        .bind(cluster)
+        .bind(i64::from(settings.max_attempts))
+        .bind(lease_token)
+        .bind(i64::from(settings.lease_ms))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(commit_error)?;
+        row.map(|row| {
+            let action = match row.action.as_str() {
+                "create" => OutboxAction::Create,
+                "cancel" => OutboxAction::Cancel,
+                _ => return Err(StoreError::Invariant),
+            };
+            let record = JobRow {
+                id: row.job_id,
+                name: row.name,
+                gpu_count: row.gpu_count,
+                workload_kind: row.workload_kind,
+                manifest_yaml: row.manifest_yaml,
+                job_uid: row.job_uid,
+                canceled: row.canceled,
+                cancel_requested: row.cancel_requested,
+                job_generation: row.job_generation,
+                observed_status: row.observed_status,
+                last_error: row.last_error,
+                outbox_dead: row.outbox_dead,
+            }
+            .record()?;
+            Ok(OutboxItem {
+                id: row.id,
+                lease_token,
+                attempt: row.attempts.try_into().map_err(|_| StoreError::Invariant)?,
+                action,
+                record,
+            })
+        })
+        .transpose()
+    }
+
+    async fn complete(&self, item: &OutboxItem, outcome: OutboxOutcome) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let owns_lease: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM kubernetes_outbox
+             WHERE id = $1 AND state = 'processing' AND lease_token = $2 FOR UPDATE)",
+        )
+        .bind(item.id)
+        .bind(item.lease_token)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        if !owns_lease {
+            tx.rollback().await.map_err(database_error)?;
+            return Ok(());
+        }
+        match outcome {
+            OutboxOutcome::Observed(job) => {
+                sqlx::query(
+                    "UPDATE cluster_jobs SET job_uid = $2, job_generation = $3,
+                     observed_status = $4, last_observed_at = now(), last_error = NULL,
+                     outbox_dead = FALSE WHERE id = $1",
+                )
+                .bind(item.record.id)
+                .bind(job.uid)
+                .bind(job.generation)
+                .bind(status_name(job.status))
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
+            }
+            OutboxOutcome::Canceled => {
+                sqlx::query(
+                    "UPDATE cluster_jobs SET canceled = TRUE, cancel_requested = FALSE,
+                     observed_status = 'CANCELED', last_observed_at = now(), last_error = NULL,
+                     outbox_dead = FALSE WHERE id = $1",
+                )
+                .bind(item.record.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
+            }
+            OutboxOutcome::Skipped => {}
+        }
+        sqlx::query(
+            "UPDATE kubernetes_outbox SET state = 'done', lease_token = NULL,
+             lease_until = NULL, last_error = NULL, updated_at = now()
+             WHERE id = $1 AND lease_token = $2",
+        )
+        .bind(item.id)
+        .bind(item.lease_token)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(commit_error)
+    }
+
+    async fn retry(
+        &self,
+        item: &OutboxItem,
+        error: &str,
+        settings: OutboxSettings,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT attempts FROM kubernetes_outbox
+             WHERE id = $1 AND state = 'processing' AND lease_token = $2 FOR UPDATE",
+        )
+        .bind(item.id)
+        .bind(item.lease_token)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let Some((attempts,)) = row else {
+            tx.rollback().await.map_err(database_error)?;
+            return Ok(());
+        };
+        let dead = u32::try_from(attempts).is_ok_and(|attempts| attempts >= settings.max_attempts);
+        sqlx::query(
+            "UPDATE kubernetes_outbox SET state = CASE WHEN $3 THEN 'dead' ELSE 'pending' END,
+             available_at = now() + LEAST($5::bigint, $4::bigint * power(2, LEAST(8, GREATEST(attempts - 1, 0)))) * interval '1 millisecond',
+             lease_token = NULL, lease_until = NULL, last_error = $6, updated_at = now()
+             WHERE id = $1 AND lease_token = $2",
+        )
+        .bind(item.id)
+        .bind(item.lease_token)
+        .bind(dead)
+        .bind(i64::from(settings.retry_base_ms))
+        .bind(i64::from(settings.retry_max_ms))
+        .bind(error.chars().take(1024).collect::<String>())
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        sqlx::query("UPDATE cluster_jobs SET last_error = $2, outbox_dead = $3 WHERE id = $1")
+            .bind(item.record.id)
+            .bind(error.chars().take(1024).collect::<String>())
+            .bind(dead)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        tx.commit().await.map_err(commit_error)
+    }
+
+    async fn replay_dead(&self, cluster: &str, owner: &str, id: Uuid) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let result = sqlx::query(
+            "UPDATE kubernetes_outbox AS outbox SET state = 'pending', attempts = 0,
+             available_at = now(), lease_token = NULL, lease_until = NULL,
+             last_error = NULL, updated_at = now()
+             FROM cluster_jobs AS job
+             WHERE outbox.cluster_id = $1 AND outbox.job_id = $3 AND outbox.state = 'dead'
+               AND job.id = outbox.job_id AND job.owner = $2",
+        )
+        .bind(cluster)
+        .bind(owner)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        if result.rows_affected() > 0 {
+            sqlx::query(
+                "UPDATE cluster_jobs SET outbox_dead = FALSE, last_error = NULL WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        }
+        tx.commit().await.map_err(commit_error)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn list_cluster(&self, cluster: &str) -> Result<Vec<JobRecord>, StoreError> {
+        let rows: Vec<JobRow> = sqlx::query_as(
+            "SELECT id, name, gpu_count, workload_kind, manifest_yaml, job_uid, canceled,
+                    cancel_requested, job_generation, observed_status, last_error, outbox_dead
+             FROM cluster_jobs WHERE cluster_id = $1 ORDER BY created_at, id",
+        )
+        .bind(cluster)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        rows.into_iter().map(JobRow::record).collect()
+    }
+
+    async fn observe(
+        &self,
+        cluster: &str,
+        record: &JobRecord,
+        live: Option<LiveJob>,
+    ) -> Result<(), StoreError> {
+        let Some(expected_uid) = record.job_uid.as_deref() else {
+            return Ok(());
+        };
+        match live {
+            Some(job) if job.uid == expected_uid => {
+                let status = if record.cancel_requested {
+                    "CANCELING"
+                } else {
+                    status_name(job.status)
+                };
+                sqlx::query(
+                    "UPDATE cluster_jobs SET
+                       observed_status = CASE
+                         WHEN observed_status IN ('COMPLETED', 'FAILED', 'CANCELED') THEN observed_status
+                         WHEN observed_status IN ('RUNNING', 'CANCELING') AND $4 IN ('QUEUED', 'UNCONFIRMED') THEN observed_status
+                         ELSE $4 END,
+                       job_generation = GREATEST(COALESCE(job_generation, $5), $5),
+                       last_observed_at = now(), last_error = NULL
+                     WHERE id = $1 AND cluster_id = $2 AND job_uid = $3 AND NOT canceled",
+                )
+                .bind(record.id)
+                .bind(cluster)
+                .bind(expected_uid)
+                .bind(status)
+                .bind(job.generation)
+                .execute(&self.pool)
+                .await
+                .map_err(database_error)?;
+            }
+            Some(_) => {
+                sqlx::query(
+                    "UPDATE cluster_jobs SET
+                       observed_status = CASE WHEN observed_status IN ('COMPLETED', 'FAILED', 'CANCELED')
+                                              THEN observed_status ELSE 'UNKNOWN' END,
+                       last_observed_at = now(), last_error = 'Kubernetes workload UID changed'
+                     WHERE id = $1 AND cluster_id = $2 AND job_uid = $3 AND NOT canceled",
+                )
+                .bind(record.id)
+                .bind(cluster)
+                .bind(expected_uid)
+                .execute(&self.pool)
+                .await
+                .map_err(database_error)?;
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE cluster_jobs SET
+                       observed_status = CASE WHEN observed_status IN ('COMPLETED', 'FAILED', 'CANCELED')
+                                              THEN observed_status ELSE 'UNKNOWN' END,
+                       last_observed_at = now(), last_error = 'Kubernetes workload was not found'
+                     WHERE id = $1 AND cluster_id = $2 AND job_uid = $3 AND NOT canceled",
+                )
+                .bind(record.id)
+                .bind(cluster)
+                .bind(expected_uid)
+                .execute(&self.pool)
+                .await
+                .map_err(database_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct OutboxRow {
+    id: Uuid,
+    job_id: Uuid,
+    action: String,
+    attempts: i64,
+    name: String,
+    gpu_count: i16,
+    workload_kind: String,
+    manifest_yaml: Option<String>,
+    job_uid: Option<String>,
+    canceled: bool,
+    cancel_requested: bool,
+    job_generation: Option<i64>,
+    last_error: Option<String>,
+    outbox_dead: bool,
+    observed_status: String,
+}
+
+fn status_name(status: platform_application::jobs::JobStatus) -> &'static str {
+    use platform_application::jobs::JobStatus;
+    match status {
+        JobStatus::Queued => "QUEUED",
+        JobStatus::Running => "RUNNING",
+        JobStatus::Completed => "COMPLETED",
+        JobStatus::Failed => "FAILED",
+        JobStatus::Canceled => "CANCELED",
+        JobStatus::Unknown => "UNKNOWN",
+        JobStatus::Unconfirmed => "UNCONFIRMED",
+        JobStatus::Canceling => "CANCELING",
     }
 }

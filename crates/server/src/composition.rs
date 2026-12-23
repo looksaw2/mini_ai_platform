@@ -6,7 +6,9 @@ use std::{
 };
 
 use platform_application::{
-    jobs::JobBackend, kubernetes_console::KubernetesConsoleBackend, simulation::SimulationStore,
+    jobs::{JobBackend, OutboxSettings, Workloads},
+    kubernetes_console::KubernetesConsoleBackend,
+    simulation::SimulationStore,
 };
 use platform_domain::{
     cluster::{NodeId, NodeLocation},
@@ -406,9 +408,46 @@ pub async fn router(
     if let Some(preferred) = default_cluster {
         catalog.sort_by_key(|cluster| cluster.id != preferred);
     }
+    let outbox_interval = Duration::from_millis(u64::from(positive_env(
+        "KUBE_OUTBOX_RECONCILE_INTERVAL_MS",
+        500,
+    )?));
+    let outbox_settings = OutboxSettings {
+        lease_ms: positive_env("KUBE_OUTBOX_LEASE_MS", 30_000)?,
+        max_attempts: positive_env("KUBE_OUTBOX_MAX_ATTEMPTS", 8)?,
+        retry_base_ms: positive_env("KUBE_OUTBOX_RETRY_BASE_MS", 1_000)?,
+        retry_max_ms: positive_env("KUBE_OUTBOX_RETRY_MAX_MS", 300_000)?,
+    };
+    if outbox_settings.retry_max_ms < outbox_settings.retry_base_ms {
+        return Err("KUBE_OUTBOX_RETRY_MAX_MS must be at least KUBE_OUTBOX_RETRY_BASE_MS");
+    }
+    let jobs = Arc::new(PgJobs::new(pool));
+    for (cluster, backend) in &kubernetes {
+        let cluster = cluster.clone();
+        let backend = backend.clone();
+        let jobs = jobs.clone();
+        tokio::spawn(async move {
+            loop {
+                let workloads = Workloads {
+                    store: jobs.as_ref(),
+                    backend: backend.as_ref(),
+                    cluster: &cluster,
+                    owner: "",
+                };
+                match workloads.reconcile_once(outbox_settings).await {
+                    Ok(true) => continue,
+                    Ok(false) => tokio::time::sleep(outbox_interval).await,
+                    Err(error) => {
+                        eprintln!("Kubernetes outbox reconciliation failed: {error:?}");
+                        tokio::time::sleep(outbox_interval).await;
+                    }
+                }
+            }
+        });
+    }
     Ok(platform_http::router(RouterConfig {
         auth,
-        jobs: Arc::new(PgJobs::new(pool)),
+        jobs,
         simulations,
         kubernetes,
         kubernetes_console,

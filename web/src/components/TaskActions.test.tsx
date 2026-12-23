@@ -29,3 +29,15 @@ it("disables task cancellation for a read-only cluster", () => {
   render(<TaskActions task={task} busy={false} readOnly onAction={vi.fn()} />);
   expect((screen.getByRole("button", { name: "取消 重复名称" }) as HTMLButtonElement).disabled).toBe(true);
 });
+
+it("offers a manual replay action for a dead Kubernetes reconciliation", () => {
+  const action = vi.fn();
+  render(<TaskActions task={{ ...task, status: "UNKNOWN", reconciliation_dead: true }} busy={false} onAction={action} />);
+  fireEvent.click(screen.getByRole("button", { name: "重试协调 重复名称" }));
+  expect(action).toHaveBeenCalledExactlyOnceWith("selected-id", "replay");
+});
+
+it("does not offer a second cancellation while deletion is pending", () => {
+  render(<TaskActions task={{ ...task, status: "CANCELING" }} busy={false} onAction={vi.fn()} />);
+  expect(screen.queryByRole("button", { name: "取消 重复名称" })).toBeNull();
+});

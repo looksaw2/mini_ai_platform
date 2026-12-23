@@ -18,6 +18,11 @@ pub struct JobRecord {
     pub manifest_yaml: Option<String>,
     pub job_uid: Option<String>,
     pub canceled: bool,
+    pub cancel_requested: bool,
+    pub job_generation: Option<i64>,
+    pub observed_status: String,
+    pub last_error: Option<String>,
+    pub outbox_dead: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,14 +61,55 @@ impl WorkloadSpec {
 
 pub enum JobUpdate {
     Unchanged,
-    Created(String),
+    EnqueueCreate,
+    EnqueueCancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxAction {
+    Create,
+    Cancel,
+}
+
+#[derive(Clone)]
+pub struct OutboxItem {
+    pub id: Uuid,
+    pub lease_token: Uuid,
+    pub attempt: u32,
+    pub action: OutboxAction,
+    pub record: JobRecord,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OutboxSettings {
+    pub lease_ms: u32,
+    pub max_attempts: u32,
+    pub retry_base_ms: u32,
+    pub retry_max_ms: u32,
+}
+
+impl Default for OutboxSettings {
+    fn default() -> Self {
+        Self {
+            lease_ms: 30_000,
+            max_attempts: 8,
+            retry_base_ms: 1_000,
+            retry_max_ms: 300_000,
+        }
+    }
+}
+
+pub enum OutboxOutcome {
+    Observed(LiveJob),
     Canceled,
+    Skipped,
 }
 
 /// Holds the record's exclusive write lock across one Kubernetes operation.
 #[async_trait]
 pub trait LockedJob: Send {
     fn record(&self) -> &JobRecord;
+    fn newly_inserted(&self) -> bool;
     async fn commit(self: Box<Self>, update: JobUpdate) -> Result<(), StoreError>;
 }
 
@@ -83,6 +129,26 @@ pub trait JobStore: Send + Sync {
         owner: &str,
         id: Uuid,
     ) -> Result<Option<Box<dyn LockedJob>>, StoreError>;
+    async fn claim(
+        &self,
+        cluster: &str,
+        settings: OutboxSettings,
+    ) -> Result<Option<OutboxItem>, StoreError>;
+    async fn complete(&self, item: &OutboxItem, outcome: OutboxOutcome) -> Result<(), StoreError>;
+    async fn retry(
+        &self,
+        item: &OutboxItem,
+        error: &str,
+        settings: OutboxSettings,
+    ) -> Result<(), StoreError>;
+    async fn replay_dead(&self, cluster: &str, owner: &str, id: Uuid) -> Result<bool, StoreError>;
+    async fn list_cluster(&self, cluster: &str) -> Result<Vec<JobRecord>, StoreError>;
+    async fn observe(
+        &self,
+        cluster: &str,
+        record: &JobRecord,
+        live: Option<LiveJob>,
+    ) -> Result<(), StoreError>;
 }
 
 pub struct Node {
@@ -99,7 +165,7 @@ pub struct NodeAccelerator {
     pub total: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStatus {
     Queued,
     Running,
@@ -108,10 +174,13 @@ pub enum JobStatus {
     Canceled,
     Unknown,
     Unconfirmed,
+    Canceling,
 }
 
+#[derive(Clone)]
 pub struct LiveJob {
     pub uid: String,
+    pub generation: i64,
     pub status: JobStatus,
     pub deleting: bool,
 }
@@ -173,6 +242,8 @@ pub struct JobView {
     pub kind: WorkloadKind,
     pub status: JobStatus,
     pub priority_class_name: Option<String>,
+    pub last_error: Option<String>,
+    pub reconciliation_dead: bool,
 }
 
 pub struct Overview {
@@ -259,20 +330,22 @@ impl Workloads<'_> {
             return Ok((view(record, None), false));
         }
 
-        let (job, update, created) = if let Some(saved) = &record.job_uid {
-            let existing = self
-                .backend
+        let created = lock.newly_inserted();
+        if record.job_uid.is_none() && !record.canceled {
+            lock.commit(JobUpdate::EnqueueCreate).await?;
+        } else {
+            lock.commit(JobUpdate::Unchanged).await?;
+        }
+        let observed = if let Some(saved) = record.job_uid.as_deref() {
+            self.backend
                 .job(record.id, record.kind)
                 .await?
-                .filter(|job| &job.uid == saved);
-            (existing, JobUpdate::Unchanged, false)
+                .filter(|job| job.uid == saved)
         } else {
-            let job = self.backend.create(record.id, &request).await?;
-            let uid = job.uid.clone();
-            (Some(job), JobUpdate::Created(uid), true)
+            None
         };
-        lock.commit(update).await?;
-        Ok((view(record, job.as_ref()), created))
+        let view = view(record, observed.as_ref());
+        Ok((view, created))
     }
 
     pub async fn cancel(&self, id: Uuid) -> Result<(JobView, bool), JobError> {
@@ -285,36 +358,129 @@ impl Workloads<'_> {
         if record.canceled {
             return Ok((view(record, None), false));
         }
-        if let Some(job) = self.backend.job(id, record.kind).await? {
-            if record
-                .job_uid
-                .as_deref()
-                .is_some_and(|saved| saved != job.uid)
-            {
-                return Err(JobError::JobReplaced);
-            }
-            if matches!(job.status, JobStatus::Completed | JobStatus::Failed) && !job.deleting {
-                return Err(JobError::AlreadyFinished);
-            }
-            self.backend.delete(id, &job.uid, record.kind).await?;
-        } else if record.job_uid.is_none() {
-            return Err(JobError::Unconfirmed);
+        if record.cancel_requested {
+            lock.commit(JobUpdate::Unchanged).await?;
+            return Ok((view(record, None), false));
         }
-        lock.commit(JobUpdate::Canceled).await?;
-        record.canceled = true;
+        lock.commit(JobUpdate::EnqueueCancel).await?;
+        record.cancel_requested = true;
         Ok((view(record, None), true))
+    }
+
+    /// Processes one durable intent. The PostgreSQL lease prevents another replica from
+    /// working the same item until it expires; all Kubernetes operations are idempotent.
+    pub async fn reconcile_once(&self, settings: OutboxSettings) -> Result<bool, JobError> {
+        let Some(item) = self.store.claim(self.cluster, settings).await? else {
+            self.reconcile_observed().await?;
+            return Ok(false);
+        };
+        let result: Result<OutboxOutcome, JobError> = async {
+            match item.action {
+                OutboxAction::Create => {
+                    let record = &item.record;
+                    if record.cancel_requested {
+                        return Ok(OutboxOutcome::Skipped);
+                    }
+                    let observed = match self.backend.job(record.id, record.kind).await? {
+                        Some(job) => job,
+                        None => {
+                            let spec = WorkloadSpec {
+                                name: record.name.clone(),
+                                gpu_count: record.gpu_count,
+                                kind: record.kind,
+                                manifest_yaml: record.manifest_yaml.clone(),
+                            };
+                            self.backend.create(record.id, &spec).await?
+                        }
+                    };
+                    if record
+                        .job_uid
+                        .as_deref()
+                        .is_some_and(|expected| expected != observed.uid)
+                    {
+                        return Err(JobError::JobReplaced);
+                    }
+                    Ok(OutboxOutcome::Observed(observed))
+                }
+                OutboxAction::Cancel => {
+                    let record = &item.record;
+                    if let Some(job) = self.backend.job(record.id, record.kind).await? {
+                        if record
+                            .job_uid
+                            .as_deref()
+                            .is_some_and(|expected| expected != job.uid)
+                        {
+                            return Err(JobError::JobReplaced);
+                        }
+                        if matches!(job.status, JobStatus::Completed | JobStatus::Failed)
+                            && !job.deleting
+                        {
+                            return Err(JobError::AlreadyFinished);
+                        }
+                        self.backend
+                            .delete(record.id, &job.uid, record.kind)
+                            .await?;
+                        if self.backend.job(record.id, record.kind).await?.is_some() {
+                            return Err(JobError::Unavailable);
+                        }
+                    }
+                    Ok(OutboxOutcome::Canceled)
+                }
+            }
+        }
+        .await;
+        match result {
+            Ok(outcome) => self.store.complete(&item, outcome).await?,
+            Err(error) => {
+                let message = match error {
+                    JobError::JobReplaced => "Kubernetes workload UID changed",
+                    JobError::AlreadyFinished => {
+                        "workload reached a terminal state before cancellation"
+                    }
+                    _ => "Kubernetes operation is not yet confirmed",
+                };
+                self.store.retry(&item, message, settings).await?;
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn reconcile_observed(&self) -> Result<(), JobError> {
+        for record in self.store.list_cluster(self.cluster).await? {
+            if record.canceled || record.cancel_requested || record.job_uid.is_none() {
+                continue;
+            }
+            let live = self.backend.job(record.id, record.kind).await?;
+            self.store.observe(self.cluster, &record, live).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn replay_dead(&self, id: Uuid) -> Result<JobView, JobError> {
+        if self.store.replay_dead(self.cluster, self.owner, id).await? {
+            self.store
+                .list(self.cluster, self.owner)
+                .await?
+                .into_iter()
+                .find(|record| record.id == id)
+                .map(|record| view(record, None))
+                .ok_or(JobError::NotFound)
+        } else {
+            Err(JobError::NotFound)
+        }
     }
 }
 
 fn view(record: JobRecord, job: Option<&LiveJob>) -> JobView {
     let status = if record.canceled {
         JobStatus::Canceled
+    } else if record.cancel_requested {
+        JobStatus::Canceling
     } else if let Some(job) = job {
         job.status
-    } else if record.job_uid.is_some() {
-        JobStatus::Unknown
     } else {
-        JobStatus::Unconfirmed
+        parse_status(&record.observed_status)
     };
     JobView {
         id: record.id,
@@ -329,12 +495,28 @@ fn view(record: JobRecord, job: Option<&LiveJob>) -> JobView {
                 .as_str()
                 .map(str::to_owned)
         }),
+        last_error: record.last_error,
+        reconciliation_dead: record.outbox_dead,
+    }
+}
+
+fn parse_status(status: &str) -> JobStatus {
+    match status {
+        "QUEUED" => JobStatus::Queued,
+        "RUNNING" => JobStatus::Running,
+        "COMPLETED" => JobStatus::Completed,
+        "FAILED" => JobStatus::Failed,
+        "CANCELED" => JobStatus::Canceled,
+        "CANCELING" => JobStatus::Canceling,
+        "UNKNOWN" => JobStatus::Unknown,
+        _ => JobStatus::Unconfirmed,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -342,6 +524,10 @@ mod tests {
     struct Fixture {
         saved: Arc<Mutex<Option<JobRecord>>>,
         live: Mutex<Option<LiveJob>>,
+        outbox: Arc<Mutex<VecDeque<OutboxItem>>>,
+        pending_delete: std::sync::atomic::AtomicBool,
+        fail_completion_once: std::sync::atomic::AtomicBool,
+        lose_create_response: std::sync::atomic::AtomicBool,
         creates: AtomicUsize,
         deletes: AtomicUsize,
     }
@@ -358,6 +544,11 @@ mod tests {
                 manifest_yaml: Some(yaml.into()),
                 job_uid: Some("uid-1".into()),
                 canceled: false,
+                cancel_requested: false,
+                job_generation: Some(1),
+                observed_status: "RUNNING".into(),
+                last_error: None,
+                outbox_dead: false,
             },
             None,
         );
@@ -366,7 +557,9 @@ mod tests {
 
     struct Lock {
         saved: Arc<Mutex<Option<JobRecord>>>,
+        outbox: Arc<Mutex<VecDeque<OutboxItem>>>,
         record: JobRecord,
+        new: bool,
     }
 
     #[async_trait]
@@ -375,14 +568,42 @@ mod tests {
             &self.record
         }
 
-        async fn commit(mut self: Box<Self>, update: JobUpdate) -> Result<(), StoreError> {
+        fn newly_inserted(&self) -> bool {
+            self.new
+        }
+
+        async fn commit(self: Box<Self>, update: JobUpdate) -> Result<(), StoreError> {
+            let mut record = self.record;
             match update {
                 JobUpdate::Unchanged => {}
-                JobUpdate::Created(uid) => self.record.job_uid = Some(uid),
-                JobUpdate::Canceled => self.record.canceled = true,
+                JobUpdate::EnqueueCreate => enqueue(&self.outbox, &record, OutboxAction::Create),
+                JobUpdate::EnqueueCancel => {
+                    record.cancel_requested = true;
+                    enqueue(&self.outbox, &record, OutboxAction::Cancel);
+                }
             }
-            *self.saved.lock().unwrap() = Some(self.record);
+            *self.saved.lock().unwrap() = Some(record);
             Ok(())
+        }
+    }
+
+    fn enqueue(
+        outbox: &Arc<Mutex<VecDeque<OutboxItem>>>,
+        record: &JobRecord,
+        action: OutboxAction,
+    ) {
+        let mut queue = outbox.lock().unwrap();
+        if !queue
+            .iter()
+            .any(|item| item.record.id == record.id && item.action == action)
+        {
+            queue.push_back(OutboxItem {
+                id: Uuid::new_v4(),
+                lease_token: Uuid::new_v4(),
+                attempt: 0,
+                action,
+                record: record.clone(),
+            });
         }
     }
 
@@ -399,10 +620,9 @@ mod tests {
             _: Uuid,
             request: &WorkloadSpec,
         ) -> Result<Box<dyn LockedJob>, StoreError> {
-            let record = self
-                .saved
-                .lock()
-                .unwrap()
+            let mut saved = self.saved.lock().unwrap();
+            let new = saved.is_none();
+            let record = saved
                 .get_or_insert_with(|| JobRecord {
                     id: Uuid::new_v4(),
                     name: request.name.clone(),
@@ -411,11 +631,19 @@ mod tests {
                     manifest_yaml: request.manifest_yaml.clone(),
                     job_uid: None,
                     canceled: false,
+                    cancel_requested: false,
+                    job_generation: None,
+                    observed_status: "UNCONFIRMED".into(),
+                    last_error: None,
+                    outbox_dead: false,
                 })
                 .clone();
+            drop(saved);
             Ok(Box::new(Lock {
                 saved: self.saved.clone(),
+                outbox: self.outbox.clone(),
                 record,
+                new,
             }))
         }
 
@@ -434,9 +662,97 @@ mod tests {
                 .map(|record| {
                     Box::new(Lock {
                         saved: self.saved.clone(),
+                        outbox: self.outbox.clone(),
                         record,
+                        new: false,
                     }) as Box<dyn LockedJob>
                 }))
+        }
+
+        async fn claim(
+            &self,
+            _: &str,
+            _: OutboxSettings,
+        ) -> Result<Option<OutboxItem>, StoreError> {
+            let mut item = self.outbox.lock().unwrap().pop_front();
+            if let Some(item) = &mut item {
+                item.lease_token = Uuid::new_v4();
+                item.attempt = item.attempt.saturating_add(1);
+                if let Some(record) = self.saved.lock().unwrap().as_ref()
+                    && record.id == item.record.id
+                {
+                    item.record = record.clone();
+                }
+            }
+            Ok(item)
+        }
+
+        async fn complete(
+            &self,
+            item: &OutboxItem,
+            outcome: OutboxOutcome,
+        ) -> Result<(), StoreError> {
+            if self.fail_completion_once.swap(false, Ordering::Relaxed) {
+                self.outbox.lock().unwrap().push_back(item.clone());
+                return Err(StoreError::Invariant);
+            }
+            if let Some(record) = self.saved.lock().unwrap().as_mut() {
+                match outcome {
+                    OutboxOutcome::Observed(job) => {
+                        record.job_uid = Some(job.uid);
+                        record.job_generation = Some(job.generation);
+                        record.observed_status = match job.status {
+                            JobStatus::Queued => "QUEUED",
+                            JobStatus::Running => "RUNNING",
+                            JobStatus::Completed => "COMPLETED",
+                            JobStatus::Failed => "FAILED",
+                            JobStatus::Canceled => "CANCELED",
+                            JobStatus::Unknown => "UNKNOWN",
+                            JobStatus::Unconfirmed => "UNCONFIRMED",
+                            JobStatus::Canceling => "CANCELING",
+                        }
+                        .to_owned();
+                    }
+                    OutboxOutcome::Canceled => {
+                        record.canceled = true;
+                        record.cancel_requested = false;
+                        record.observed_status = "CANCELED".into();
+                    }
+                    OutboxOutcome::Skipped => {}
+                }
+            }
+            Ok(())
+        }
+
+        async fn retry(
+            &self,
+            item: &OutboxItem,
+            error: &str,
+            _: OutboxSettings,
+        ) -> Result<(), StoreError> {
+            let mut retry = item.clone();
+            retry.attempt = retry.attempt.saturating_add(1);
+            retry.lease_token = Uuid::new_v4();
+            retry.record.last_error = Some(error.to_owned());
+            self.outbox.lock().unwrap().push_back(retry);
+            Ok(())
+        }
+
+        async fn replay_dead(&self, _: &str, _: &str, _: Uuid) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+
+        async fn list_cluster(&self, _: &str) -> Result<Vec<JobRecord>, StoreError> {
+            Ok(self.saved.lock().unwrap().clone().into_iter().collect())
+        }
+
+        async fn observe(
+            &self,
+            _: &str,
+            _: &JobRecord,
+            _: Option<LiveJob>,
+        ) -> Result<(), StoreError> {
+            Ok(())
         }
     }
 
@@ -464,6 +780,7 @@ mod tests {
             assert_eq!(self.saved.lock().unwrap().as_ref().unwrap().id, id);
             Ok(self.live.lock().unwrap().as_ref().map(|job| LiveJob {
                 uid: job.uid.clone(),
+                generation: job.generation,
                 status: job.status,
                 deleting: job.deleting,
             }))
@@ -476,13 +793,17 @@ mod tests {
         ) -> Result<LiveJob, BackendUnavailable> {
             assert_eq!(request.gpu_count, 2);
             assert_eq!(self.saved.lock().unwrap().as_ref().unwrap().id, id);
-            if self.creates.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.creates.fetch_add(1, Ordering::Relaxed);
+            if self.live.lock().unwrap().is_none() {
                 *self.live.lock().unwrap() = Some(LiveJob {
                     uid: "job-uid".to_owned(),
+                    generation: 1,
                     status: JobStatus::Running,
                     deleting: false,
                 });
-                return Err(BackendUnavailable);
+                if self.lose_create_response.swap(false, Ordering::Relaxed) {
+                    return Err(BackendUnavailable);
+                }
             }
             self.job(id, WorkloadKind::Job)
                 .await?
@@ -500,7 +821,13 @@ mod tests {
                 .await?
                 .ok_or(BackendUnavailable)?;
             assert_eq!(uid, job.uid);
-            self.live.lock().unwrap().take();
+            if self.pending_delete.load(Ordering::Relaxed) {
+                if let Some(job) = self.live.lock().unwrap().as_mut() {
+                    job.deleting = true;
+                }
+            } else {
+                self.live.lock().unwrap().take();
+            }
             self.deletes.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
@@ -527,25 +854,57 @@ mod tests {
             owner: "user",
         };
         let request = Uuid::new_v4();
+        fixture.lose_create_response.store(true, Ordering::Relaxed);
+        let (pending, fresh) = workloads.submit("training", 2, request).await.unwrap();
+        assert!(fresh);
+        assert!(matches!(pending.status, JobStatus::Unconfirmed));
+        let reserved_id = fixture.saved.lock().unwrap().as_ref().unwrap().id;
         assert!(matches!(
-            workloads.submit("training", 2, request).await,
+            workloads.reconcile_once(fast_settings()).await,
             Err(JobError::Unavailable)
         ));
-        let reserved_id = fixture.saved.lock().unwrap().as_ref().unwrap().id;
+        assert!(workloads.reconcile_once(fast_settings()).await.unwrap());
 
         let (job, created) = workloads.submit("training", 2, request).await.unwrap();
-        assert!(created);
+        assert!(!created);
         assert_eq!(job.id, reserved_id);
+        assert!(matches!(job.status, JobStatus::Running));
         let (replay, created) = workloads.submit("training", 2, request).await.unwrap();
         assert!(!created);
         assert_eq!(replay.id, reserved_id);
-        assert_eq!(fixture.creates.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.creates.load(Ordering::Relaxed), 1);
 
-        assert!(workloads.cancel(reserved_id).await.unwrap().1);
+        let (canceling, applied) = workloads.cancel(reserved_id).await.unwrap();
+        assert!(applied);
+        assert!(matches!(canceling.status, JobStatus::Canceling));
+        assert!(workloads.reconcile_once(fast_settings()).await.unwrap());
         let (canceled, applied) = workloads.cancel(reserved_id).await.unwrap();
         assert!(matches!(canceled.status, JobStatus::Canceled));
         assert!(!applied);
         assert_eq!(fixture.deletes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn submission_persists_intent_without_calling_kubernetes_inline() {
+        let fixture = Fixture::default();
+        let workloads = Workloads {
+            store: &fixture,
+            backend: &fixture,
+            cluster: "gpu",
+            owner: "user",
+        };
+
+        let submitted = workloads.submit("training", 2, Uuid::new_v4()).await;
+
+        assert!(
+            submitted.is_ok(),
+            "the durable intent must be accepted before Kubernetes is called"
+        );
+        assert_eq!(fixture.creates.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            submitted.unwrap().0.status,
+            JobStatus::Unconfirmed
+        ));
     }
 
     #[tokio::test]
@@ -558,10 +917,13 @@ mod tests {
             owner: "user",
         };
         let request = Uuid::new_v4();
-        assert!(matches!(
-            workloads.submit_yaml("deployment-yaml", request).await,
-            Err(JobError::Unavailable)
-        ));
+        let (pending, fresh) = workloads
+            .submit_yaml("deployment-yaml", request)
+            .await
+            .unwrap();
+        assert!(fresh);
+        assert!(matches!(pending.status, JobStatus::Unconfirmed));
+        assert!(workloads.reconcile_once(fast_settings()).await.unwrap());
         let id = fixture.saved.lock().unwrap().as_ref().unwrap().id;
         assert_eq!(
             fixture.saved.lock().unwrap().as_ref().unwrap().kind,
@@ -572,7 +934,7 @@ mod tests {
             .submit_yaml("deployment-yaml", request)
             .await
             .unwrap();
-        assert!(fresh);
+        assert!(!fresh);
         assert_eq!(created.id, id);
         let (replayed, fresh) = workloads
             .submit_yaml("deployment-yaml", request)
@@ -586,6 +948,99 @@ mod tests {
                 .await,
             Err(JobError::RequestConflict)
         ));
-        assert_eq!(fixture.creates.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.creates.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn accepted_create_is_not_repeated_when_database_acknowledgment_fails() {
+        let fixture = Fixture::default();
+        fixture.fail_completion_once.store(true, Ordering::Relaxed);
+        let workloads = Workloads {
+            store: &fixture,
+            backend: &fixture,
+            cluster: "gpu",
+            owner: "user",
+        };
+
+        let (pending, _) = workloads
+            .submit("training", 2, Uuid::new_v4())
+            .await
+            .unwrap();
+        assert!(matches!(pending.status, JobStatus::Unconfirmed));
+        assert!(matches!(
+            workloads.reconcile_once(fast_settings()).await,
+            Err(JobError::Store(_))
+        ));
+        assert!(workloads.reconcile_once(fast_settings()).await.unwrap());
+
+        let record = fixture.saved.lock().unwrap().clone().unwrap();
+        assert_eq!(record.job_uid.as_deref(), Some("job-uid"));
+        assert_eq!(fixture.creates.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_acceptance_does_not_mark_canceled_until_kubernetes_removes_the_object() {
+        let fixture = Fixture::default();
+        let workloads = Workloads {
+            store: &fixture,
+            backend: &fixture,
+            cluster: "gpu",
+            owner: "user",
+        };
+        let (pending, _) = workloads
+            .submit("training", 2, Uuid::new_v4())
+            .await
+            .unwrap();
+        assert!(matches!(pending.status, JobStatus::Unconfirmed));
+        workloads.reconcile_once(fast_settings()).await.unwrap();
+        let id = fixture.saved.lock().unwrap().as_ref().unwrap().id;
+        fixture.pending_delete.store(true, Ordering::Relaxed);
+
+        workloads.cancel(id).await.unwrap();
+        assert!(matches!(
+            workloads.reconcile_once(fast_settings()).await,
+            Err(JobError::Unavailable)
+        ));
+        let (still_canceling, _) = workloads.cancel(id).await.unwrap();
+        assert!(matches!(still_canceling.status, JobStatus::Canceling));
+
+        fixture.live.lock().unwrap().take();
+        assert!(workloads.reconcile_once(fast_settings()).await.unwrap());
+        let (canceled, _) = workloads.cancel(id).await.unwrap();
+        assert!(matches!(canceled.status, JobStatus::Canceled));
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_worker_claim_skips_creating_the_kubernetes_object() {
+        let fixture = Fixture::default();
+        let workloads = Workloads {
+            store: &fixture,
+            backend: &fixture,
+            cluster: "gpu",
+            owner: "user",
+        };
+        let (_, _) = workloads
+            .submit("training", 2, Uuid::new_v4())
+            .await
+            .unwrap();
+        let id = fixture.saved.lock().unwrap().as_ref().unwrap().id;
+        workloads.cancel(id).await.unwrap();
+
+        assert!(workloads.reconcile_once(fast_settings()).await.unwrap());
+        assert!(fixture.live.lock().unwrap().is_none());
+        assert_eq!(fixture.creates.load(Ordering::Relaxed), 0);
+        assert!(workloads.reconcile_once(fast_settings()).await.unwrap());
+        let record = fixture.saved.lock().unwrap().clone().unwrap();
+        assert!(record.canceled);
+        assert_eq!(record.job_uid, None);
+    }
+
+    fn fast_settings() -> OutboxSettings {
+        OutboxSettings {
+            max_attempts: 5,
+            retry_base_ms: 1,
+            retry_max_ms: 10,
+            ..OutboxSettings::default()
+        }
     }
 }

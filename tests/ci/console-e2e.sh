@@ -269,6 +269,9 @@ CI_CLUSTER_API_URL="$("${k[@]}" config view --raw -o jsonpath='{.clusters[0].clu
 CI_CLUSTER_TOKEN="$("${k[@]}" -n "$E2E_JOB_NAMESPACE" create token console-api --duration=30m)"
 CI_CLUSTER_CA="$("${k[@]}" config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d)"
 export CI_CLUSTER_API_URL CI_CLUSTER_TOKEN CI_CLUSTER_CA
+M13_KIND_API_URL="$CI_CLUSTER_API_URL" M13_KIND_TOKEN="$CI_CLUSTER_TOKEN" M13_KIND_CA_PEM="$CI_CLUSTER_CA" \
+  cargo test --locked -p mini_ai_platform --test kubernetes_outbox \
+    kind_outbox_replays_after_kubernetes_accepts_create_and_delete -- --ignored --exact
 SIM_CLUSTERS_JSON="$(python3 - <<'PY'
 import json
 import os

@@ -25,6 +25,29 @@ async function signIn(page: Page, username: string, password: string) {
   await expect(page.getByRole("button", { name: "退出登录" })).toBeVisible();
 }
 
+async function waitForTaskStatus(
+  page: Page,
+  cluster: string,
+  id: string,
+  status: string,
+  timeout = 100_000,
+) {
+  await expect.poll(async () => {
+    const response = await page.request.get(`/api/v1/clusters/${cluster}/overview`);
+    if (!response.ok()) return `HTTP ${response.status()}`;
+    const overview = await response.json();
+    return overview.tasks?.find((task: { id: string }) => task.id === id)?.status;
+  }, { timeout }).toBe(status);
+}
+
+async function refreshClusterOverview(page: Page, cluster: string) {
+  const response = page.waitForResponse((candidate) =>
+    candidate.url().endsWith(`/api/v1/clusters/${cluster}/overview`)
+    && candidate.request().method() === "GET");
+  await page.getByRole("button", { name: "刷新状态" }).click();
+  expect((await response).status()).toBe(200);
+}
+
 async function register(page: Page) {
   await openIdentityProvider(page);
   await page.locator("#kc-registration a").click();
@@ -101,8 +124,9 @@ test("simulated cluster uploads Deployment YAML, allocates GPUs and replays once
     response.url().endsWith(`/api/v1/clusters/${cluster}/tasks`) && response.request().method() === "POST");
   await page.getByRole("button", { name: "提交 YAML" }).click();
   const response = await submitted;
-  expect(response.status()).toBe(201);
-  const { task } = await response.json();
+  const body = await response.json();
+  expect(response.status(), JSON.stringify(body)).toBe(201);
+  const { task } = body;
   expect(task.name).toBe("mock-deployment");
   expect(task.gpu_count).toBe(2);
   expect(task.status).toBe("RUNNING");
@@ -123,7 +147,7 @@ test("simulated cluster uploads Deployment YAML, allocates GPUs and replays once
 });
 
 test("configured kind cluster creates one Kubernetes Job on replay and cancels it", async ({ page, browser }) => {
-  test.setTimeout(90_000);
+  test.setTimeout(150_000);
   const kubectl = (...args: string[]) => execFileSync(required("E2E_KUBECTL"), [
     "--kubeconfig", required("E2E_KUBECONFIG"), "-n", required("E2E_JOB_NAMESPACE"), ...args,
   ], { encoding: "utf8" });
@@ -146,6 +170,11 @@ test("configured kind cluster creates one Kubernetes Job on replay and cancels i
   const { task } = await response.json();
   const jobName = `mini-ai-${task.id.replaceAll("-", "")}`;
   const podSelector = `batch.kubernetes.io/job-name=${jobName}`;
+  // The API commits the outbox intent first; Kubernetes creation is asynchronous.
+  await expect.poll(
+    () => kubectl("get", "job", jobName, "--ignore-not-found"),
+    { timeout: 30_000 },
+  ).not.toBe("");
   const job = JSON.parse(kubectl("get", "job", jobName, "-o", "json"));
   const resource = required("E2E_GPU_RESOURCE");
   if (process.env.E2E_SCHEDULER_NAME) expect(job.spec.template.spec.schedulerName).toBe(process.env.E2E_SCHEDULER_NAME);
@@ -202,6 +231,8 @@ test("configured kind cluster creates one Kubernetes Job on replay and cancels i
     await expect(page.getByRole("region", { name: "Pod 容器日志" })).toContainText("没有日志内容。");
     await page.getByRole("tab", { name: "GPU 概览" }).click();
     await page.getByRole("button", { name: `取消 ${name}` }).click();
+    await waitForTaskStatus(page, cluster, task.id, "CANCELED");
+    await refreshClusterOverview(page, cluster);
     await expect(row).toContainText("已取消");
     await expect.poll(() => kubectl("get", "job", jobName, "--ignore-not-found"), { timeout: 50_000 }).toBe("");
     expect(kubectl("get", "pods", "-l", podSelector, "-o", "name")).toBe("");
@@ -651,7 +682,7 @@ test("Web workload port-forward resolves a ready Deployment Pod", async ({ page 
 });
 
 test("submits a GPU Deployment from YAML, replays without duplication and cancels it", async ({ page }) => {
-  test.setTimeout(90_000);
+  test.setTimeout(180_000);
   const kubectl = (...args: string[]) => execFileSync(required("E2E_KUBECTL"), [
     "--kubeconfig", required("E2E_KUBECONFIG"), "-n", required("E2E_JOB_NAMESPACE"), ...args,
   ], { encoding: "utf8" });
@@ -675,6 +706,11 @@ test("submits a GPU Deployment from YAML, replays without duplication and cancel
   const deploymentName = `mini-ai-${task.id.replaceAll("-", "")}`;
   const selector = `mini-ai-platform-task=${task.id}`;
   try {
+    // Wait for the outbox worker to apply the accepted request to Kubernetes.
+    await expect.poll(
+      () => kubectl("get", "deployment", deploymentName, "--ignore-not-found"),
+      { timeout: 30_000 },
+    ).not.toBe("");
     const deployment = JSON.parse(kubectl("get", "deployment", deploymentName, "-o", "json"));
     if (process.env.E2E_SCHEDULER_NAME) expect(deployment.spec.template.spec.schedulerName).toBe(process.env.E2E_SCHEDULER_NAME);
     expect(deployment.metadata.labels["app.kubernetes.io/managed-by"]).toBe("mini-ai-platform");
@@ -705,6 +741,8 @@ test("submits a GPU Deployment from YAML, replays without duplication and cancel
     await expect(row).toContainText("Deployment");
     await expect(row).toContainText("运行中");
     await page.getByRole("button", { name: `取消 ${name}` }).click();
+    await waitForTaskStatus(page, cluster, task.id, "CANCELED");
+    await refreshClusterOverview(page, cluster);
     await expect(row).toContainText("已取消");
     await expect.poll(() => kubectl("get", "deployment", deploymentName, "--ignore-not-found"), { timeout: 50_000 }).toBe("");
   } finally {
@@ -735,6 +773,11 @@ test("submits a GPU Job from YAML and keeps the object idempotent", async ({ pag
   const jobName = `mini-ai-${task.id.replaceAll("-", "")}`;
   const selector = `mini-ai-platform-task=${task.id}`;
   try {
+    // The API commits the outbox intent before the worker creates the Job.
+    await expect.poll(
+      () => kubectl("get", "job", jobName, "--ignore-not-found"),
+      { timeout: 30_000 },
+    ).not.toBe("");
     const job = JSON.parse(kubectl("get", "job", jobName, "-o", "json"));
     if (process.env.E2E_SCHEDULER_NAME) expect(job.spec.template.spec.schedulerName).toBe(process.env.E2E_SCHEDULER_NAME);
     expect(job.spec.template.spec.containers[0].resources.limits[resource]).toBe("1");

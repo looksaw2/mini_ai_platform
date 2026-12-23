@@ -1,4 +1,4 @@
-export type ApiTaskStatus = "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELED" | "FAILED" | "UNKNOWN" | "UNCONFIRMED";
+export type ApiTaskStatus = "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELED" | "CANCELING" | "FAILED" | "UNKNOWN" | "UNCONFIRMED";
 
 export interface TaskView {
   id: string;
@@ -13,6 +13,8 @@ export interface TaskView {
   min_memory_mib?: number | null;
   required_labels?: Record<string, string>;
   kind?: "Job" | "Deployment";
+  last_reconciliation_error?: string | null;
+  reconciliation_dead?: boolean;
 }
 
 export interface NodeLocation {

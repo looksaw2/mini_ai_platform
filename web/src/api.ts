@@ -337,7 +337,7 @@ export async function mutate(
       const body: { error?: ApiErrorBody } | null = await response.json().catch(() => null);
       return { kind: "rejected", status: response.status, error: body?.error };
     }
-    const body: { task: TaskView; outcome?: "applied" | "already_applied" } = await response.json();
+    const body: { task: TaskView; outcome?: "applied" | "already_applied" | "replay_queued" } = await response.json();
     if (submit && body.task && (response.status === 201 || response.status === 200)) return { kind: "accepted", task: body.task };
     if (response.status === 200 && body.task && body.outcome) {
       return { kind: "ended", task: body.task, outcome: body.outcome };

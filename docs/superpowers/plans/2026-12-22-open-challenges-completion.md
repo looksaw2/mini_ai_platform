@@ -106,16 +106,16 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 **Goal:** make PostgreSQL-to-Kubernetes submission, cancellation, and status synchronization retryable across crashes and replicas without claiming cross-system atomic transactions.
 
-**Files:** `migrations/0013_kubernetes_outbox.sql`; `crates/application/src/jobs.rs`; `crates/postgres/src/jobs.rs`; `crates/postgres/src/mutations.rs`; `crates/server/src/composition.rs`; `crates/server/src/config.rs`; `crates/server/tests/runtime_contract.rs`; `crates/server/tests/http_concurrency.rs`; new reconciliation tests; `docs/kubernetes.md`.
+**Files:** `migrations/0013_kubernetes_outbox.sql`; `crates/application/src/jobs.rs`; `crates/postgres/src/jobs.rs`; `crates/server/src/composition.rs`; `crates/server/tests/kubernetes_outbox.rs`; `crates/http/src/kubernetes.rs`; `crates/http/src/lib.rs`; `crates/kubernetes/src/lib.rs`; `.env.example`; `tests/ci/console-e2e.sh`; Web status/action components; `docs/kubernetes.md`.
 
 **Contract:** commit task intent plus outbox row in one PostgreSQL transaction. Outbox workers claim rows using leases and `FOR UPDATE SKIP LOCKED`; more than one stateless replica may run. Every external object name is derived from a stable task UUID and cluster/namespace. Replays GET and validate the object UID and task labels before acknowledging an item. Persist observed UID, generation, and monotonic state transitions. Unknown outcomes remain `SUBMITTING`/`UNCONFIRMED` or `CANCELING` until observed; never infer cancellation success from a successful DELETE request alone.
 
-- [ ] Add failing two-process tests for crashes before send, after Kubernetes accepted create, after UID response, during delete, and after the database update; assert one task intent and one stable external object.
-- [ ] Add the outbox migration, lease/retry counters, bounded backoff, dead-letter visibility, and operator-safe replay action; do not store active worker ownership in process memory.
-- [ ] Route create/delete intents through the worker; keep idempotency keys and UID preconditions on every replay.
-- [ ] Add a reconciler that compares DB intent with Kubernetes UID/generation/status, uses conditional state updates, and records the last successful observation time and actionable error.
-- [ ] Run focused PostgreSQL and HTTP concurrency tests, then kind tests with two API replicas and forced process termination at each boundary.
-- [ ] Document the guarantee as eventual convergence with explicit uncertainty states, not a distributed ACID transaction; commit M13 and await approval.
+- [x] Add failing worker-crash boundary tests for process loss before send, after Kubernetes accepted create and returned a UID, after DB acknowledgment failure, and after DELETE acceptance. Two independent PostgreSQL-backed workers race and reclaim expired leases; kind confirms one stable Job and one confirmed deletion.
+- [x] Add the outbox migration, environment-backed lease/retry settings, bounded backoff, dead-letter visibility, and owner-scoped replay action; active worker ownership stays in PostgreSQL leases.
+- [x] Route create/delete intents through the worker; preserve request idempotency, stable object names, and UID preconditions on every replay.
+- [x] Add a reconciler that observes Kubernetes UID/generation/status, applies conditional monotonic updates, and records observation time and actionable errors.
+- [x] Run PostgreSQL multi-worker/lease tests, the full Rust HTTP concurrency suite, and isolated kind acceptance with two independent worker instances and forced lease expiry at create/delete boundaries.
+- [x] Document eventual convergence and explicit uncertainty states, rather than distributed ACID; commit M13 and open a draft PR for manual review.
 
 ### Task 4: M14 — `GpuWorkload` CRD and Kubernetes Controller
 

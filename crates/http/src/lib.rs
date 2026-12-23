@@ -139,6 +139,10 @@ pub fn router(config: RouterConfig) -> Router {
         .route(
             "/api/v1/clusters/{id}/tasks/{job}/cancel",
             post(kubernetes::cancel),
+        )
+        .route(
+            "/api/v1/clusters/{id}/tasks/{job}/replay",
+            post(kubernetes::replay_dead),
         );
 
     for (id, store) in config.simulations {

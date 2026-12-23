@@ -15,6 +15,7 @@ export const statusLabel = {
   RUNNING: "运行中",
   COMPLETED: "已完成",
   CANCELED: "已取消",
+  CANCELING: "取消中",
   FAILED: "失败",
   UNKNOWN: "工作负载已不可见",
   UNCONFIRMED: "提交待确认",
@@ -25,6 +26,7 @@ const statusTone: Record<TaskView["status"], string> = {
   RUNNING: "bg-emerald-50 text-emerald-900 ring-emerald-200",
   COMPLETED: "bg-sky-50 text-sky-900 ring-sky-200",
   CANCELED: "bg-canvas text-muted ring-line",
+  CANCELING: "bg-amber-50 text-amber-900 ring-amber-200",
   FAILED: "bg-rose-50 text-rose-900 ring-rose-200",
   UNKNOWN: "bg-canvas text-muted ring-line",
   UNCONFIRMED: "bg-amber-50 text-amber-900 ring-amber-200",
@@ -70,6 +72,7 @@ export function TaskTable({ tasks, busy, onAction, allowComplete = true, readOnl
                 <span key={task.status} className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset motion-safe:animate-enter ${statusTone[task.status]}`}>
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current opacity-70" />{statusLabel[task.status]}
                 </span>
+                {task.last_reconciliation_error && <p className="mt-1 max-w-56 text-xs text-rose-700" title={task.last_reconciliation_error}>{task.last_reconciliation_error}</p>}
               </td>
               {allowComplete && <td className={`${cell} font-mono text-xs text-muted wrap-anywhere`}>{task.current_node ?? "未分配"}</td>}
               <td className={cell}><TaskActions task={task} busy={busy} readOnly={readOnly} allowComplete={allowComplete} onAction={onAction} /></td>

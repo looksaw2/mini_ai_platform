@@ -80,6 +80,14 @@ struct Task {
     current_node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     priority_class_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_reconciliation_error: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    reconciliation_dead: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl From<JobView> for Task {
@@ -92,6 +100,7 @@ impl From<JobView> for Task {
             JobStatus::Canceled => "CANCELED",
             JobStatus::Unknown => "UNKNOWN",
             JobStatus::Unconfirmed => "UNCONFIRMED",
+            JobStatus::Canceling => "CANCELING",
         };
         Self {
             id: job.id,
@@ -104,6 +113,8 @@ impl From<JobView> for Task {
             status,
             current_node: None,
             priority_class_name: job.priority_class_name,
+            last_reconciliation_error: job.last_error,
+            reconciliation_dead: job.reconciliation_dead,
         }
     }
 }
@@ -302,6 +313,24 @@ pub(super) async fn cancel(
     Ok(Json(Ended {
         task: task.into(),
         outcome,
+    }))
+}
+
+pub(super) async fn replay_dead(
+    State(state): State<ConsoleState>,
+    identity: Option<Extension<Identity>>,
+    Path((cluster, id)): Path<(String, Uuid)>,
+) -> Result<Json<Ended>, ApiError> {
+    let Extension(user) = identity.ok_or_else(login_required)?;
+    let read_only = state
+        .kubernetes_console
+        .get(&cluster)
+        .is_some_and(|backend| backend.is_read_only());
+    super::kubernetes_console::ensure_writable(read_only)?;
+    let task = workloads(&state, &cluster, &user)?.replay_dead(id).await?;
+    Ok(Json(Ended {
+        task: task.into(),
+        outcome: "replay_queued",
     }))
 }
 

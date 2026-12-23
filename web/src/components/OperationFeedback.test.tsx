@@ -34,3 +34,11 @@ it("reports the server's actual conflict state and refreshes only admitted write
   }
   expect(shouldRefresh({ kind: "transport" })).toBe(false);
 });
+
+it("does not claim cancellation completed while Kubernetes is still deleting the workload", () => {
+  render(<OperationFeedback operation="cancel" result={{
+    kind: "ended", outcome: "applied", task: { ...queued, status: "CANCELING" },
+  }} />);
+  expect(screen.getByRole("status").textContent).toContain("等待 Kubernetes 确认");
+  expect(screen.getByRole("status").textContent).not.toContain("任务已取消");
+});

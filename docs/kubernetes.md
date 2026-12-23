@@ -10,7 +10,11 @@ YAML 任务提交目前只接受单个 Job 或 Deployment，并且容器必须�
 
 真实集群条目可设置 `"read_only":true`。服务端会拒绝任务提交和取消等写操作；Kubernetes RBAC 仍是底层的资源授权边界。默认值为 `false`。
 
-平台用自身任务 UUID 生成稳定的资源名称，在 Job / Deployment 和 Pod 模板复制任务标签。创建返回后，把 `{task_id, namespace, resource_kind, resource_name, resource_uid}` 写入 PostgreSQL。若创建回包丢失，按命名空间和稳定名称读回并核对任务标签，再补记 UID。取消按存储的资源类型读取并用 UID 前置条件删除。
+平台用自身任务 UUID 生成稳定的资源名称，在 Job / Deployment 和 Pod 模板复制任务标签。提交和取消先在同一 PostgreSQL 事务中写入任务意图与 outbox 项，再由每个 API 副本可运行的 worker 处理。worker 用 `FOR UPDATE SKIP LOCKED` 领取带过期时间的租约，调用 Kubernetes 时不持有数据库行锁。创建前先按稳定名称 GET；创建回包丢失或进程退出后，重放会读取并校验受管任务标签与 UID，再写回观测到的 UID 和 generation。过期租约允许另一副本接管，旧租约持有者不能提交状态。
+
+取消也先持久化意图，再按保存的 UID 前置条件 DELETE。DELETE 成功只表示请求被接受；对象仍存在或处于 deletionTimestamp 时，任务继续显示 `CANCELING` 并按退避时间重试。只有后续 GET 观察到对象不存在才记为 `CANCELED`。无法确认的创建显示 `UNCONFIRMED`，UID 替换或持续失败会保留错误并进入可见的死信状态。任务所有者可调用 `POST /api/v1/clusters/{cluster}/tasks/{id}/replay` 重放死信项；每个租约仍只允许一个副本处理。
+
+Outbox worker 的轮询周期、租约时长、最大尝试次数及退避上下限由 `.env.example` 中的 `KUBE_OUTBOX_*` 环境变量控制。此流程提供 PostgreSQL 与 Kubernetes 之间的至少一次重放和最终收敛，不声称跨系统 ACID。稳定对象名、UID 检查和 Kubernetes UID 删除前置条件共同避免重试造成重复对象或误删替换对象。
 
 [GPU Job YAML 示例](../examples/kubernetes/gpu-job.yaml) 展示两卡 Job 的资源声明。[生成器](../examples/kubernetes/render_gpu_job.py) 从环境变量读取命名空间、镜像、资源名、卡数、任务 ID 和 Job 名称；按 [环境变量样例](../.env.example) 注入参数，运行 `python3 examples/kubernetes/render_gpu_job.py` 可生成受管 Job JSON。平台提交时会接管名称、namespace 和任务标签。实际 GPU 分配结果以目标集群为准。[Kubernetes Job](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
 
@@ -38,7 +42,7 @@ YAML 提交 Job 和 Deployment 时，设备的最终选择和占用依然由 Kub
 
 ## D2.2.1 怎样同步结果并确认取消
 
-当前实现随概览请求读取集群对象。Job 优先采用 `Complete` 和 `Failed` 条件，否则 `status.ready > 0` 时显示运行。Deployment 按 `availableReplicas` 是否达到目标判断。可用 `WEB_REFRESH_INTERVAL_MS` 配置页面轮询。取消时校验 UID 后请求删除并记录取消，实际 Pod 清理可能滞后。集群对象消失、UID 异常与未确认创建需要单独核对。
+后台 worker 持久化创建后观察到的 UID、generation 和状态；概览同时读取实时集群状态。Job 优先采用 `Complete` 和 `Failed` 条件，否则 `status.ready > 0` 时显示运行。Deployment 按 `availableReplicas` 是否达到目标判断。可用 `WEB_REFRESH_INTERVAL_MS` 配置页面轮询。服务副本重启后，数据库中的意图和租约仍在，过期项会被其他副本接管。集群暂不可用、对象 UID 改变或对象消失时，平台保留可核对状态，不把未知情况当作成功取消。
 
 ## D2.2.3 Pod 和 Service 端口转发
 
