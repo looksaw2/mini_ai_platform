@@ -205,8 +205,8 @@ M13 may be developed after M11 but must merge before M14. M16 consumes scheduler
 
 ## Completion gate
 
-The M11–M19 objective passed this gate on PR #14: every coverage row has test or reproducible kind/Compose evidence, required CI jobs passed, API/controller restart and node-failure scenarios have matching database/Kubernetes evidence, and each PR was individually approved and merged. M8's standalone API-process restart and mixed-load tests were subsequently ported and verified through PR #15.
+The M11–M19 objective passed this gate on PR #14: every coverage row has test or reproducible kind/Compose evidence, required CI jobs passed, API/controller restart and node-failure scenarios have matching database/Kubernetes evidence, and each PR was individually approved and merged. M8's standalone API-process restart and mixed-load tests were subsequently ported and verified through PR #16.
 
 ## Execution handoff
 
-Implementation proceeded sequentially with separate `codex/implement/mNN` PRs and manual approval for each merge. The dependency chain is complete through PR #14; M8 remains separately numbered and is tracked by PR #15.
+Implementation proceeded sequentially with separate `codex/implement/mNN` PRs and manual approval for each merge. The dependency chain is complete through PR #14; M8 remains separately numbered and is tracked by PR #16.

@@ -62,7 +62,7 @@ flowchart TD
 | M2、M3、M4 · P0 | `feat/job-service` | M1 | M2 提供队首跳过和择点证据。M3 提供事务边界和占用不变量。M4 验证真实 API、单实例及跨实例 T9a/T9b、后端环境配置 T12a 和两实例交接 T12b。 |
 | M5、M6 · P0 | `feat/console` | M2–M4 所在 PR | M5 验证 Web 环境配置 T12a 与浏览器闭环。M6 复验 P0，包括单实例及跨实例 T9a/T9b、后端及 Web T12a、T12b 和独立查询。 |
 | M7 · P0 | `docs/kubernetes` | M0 | D2 的五问和 YAML 示例。可以和 M1 或主链路并行推进。 |
-| M8 · P1 | `codex/implement/m8-restart-stress` | M5–M6 所在 PR | 独立 API 进程重启前后状态对照、恢复队列补位、8 客户端混合负载和 GPU 容量不变量；已由 PR #15 补入当前实现。 |
+| M8 · P1 | `codex/implement/m8-restart-stress` | M5–M6 所在 PR | 独立 API 进程重启前后状态对照、恢复队列补位、8 客户端混合负载和 GPU 容量不变量；已由 PR #16 补入当前实现。 |
 | M9 · P0 | `docs/handoff` | M5–M6 所在 PR、M7。若选做 M8，还须等 M8。 | 最终候选的干净环境复验、仓库和 PR 链接、README、AI 使用说明、缺口与风险。 |
 | M10 · 用户追加范围 | `codex/implement/m10-console-clusters` | M2–M7；本地 `main` 已含这些前置 | 模拟节点 YAML 管理；模拟与真实集群 Job/Deployment YAML；CLI 提交和查状态；环境变量配置的云集群与 GPU 位置地球；Keycloak 管理员权限和端到端回归。单独 PR、单独人工审批。 |
 
@@ -360,7 +360,7 @@ T1–T4 连续复核。T5 用 T4 的结果或独立重建同样的夹具验证�
 - [x] 核对各 PR 的节点归属和直接前置，逐 PR 人工批准后合并。
 - [x] 核对两节点、四状态、真实 Web、Kubernetes 五问与 YAML、Git、复现和 AI 说明的覆盖。
 
-**当前状态。** 原题 M0–M9、用户追加 M10、调度策略和 Kubernetes 控制台，以及 M11–M19 开放挑战均已通过独立 PR 合入 `main`。M8 原先独立保留的进程重启与压力验收已迁入当前 workspace，并通过 PR #15。每项实施及人工审批状态见[PR 状态表](review-status.md)，可复现结果见[复验记录](verification.md)。
+**当前状态。** 原题 M0–M9、用户追加 M10、调度策略和 Kubernetes 控制台，以及 M11–M19 开放挑战均已通过独立 PR 合入 `main`。M8 原先独立保留的进程重启与压力验收已迁入当前 workspace，并通过 PR #16。每项实施及人工审批状态见[PR 状态表](review-status.md)，可复现结果见[复验记录](verification.md)。
 
 ## 09　M19 开放挑战证据补充（不改动原编号）
 
@@ -392,4 +392,4 @@ T1–T4 连续复核。T5 用 T4 的结果或独立重建同样的夹具验证�
 
 ### 已合入的 PR 依赖链
 
-M11 PR #4 → M12 PR #5 → M13 PR #6 → M14 PR #7 → M15 PR #8 → M16 PR #10 → M17 PR #11 → M18 PR #13 → M19 PR #14。M10、调度策略和 Kubernetes 控制台分别在 PR #1、#2、#3 合入；独立的 M8 重启与混合负载验收由 PR #15 跟踪。状态和可复查链接见[PR 状态表](review-status.md)。
+M11 PR #4 → M12 PR #5 → M13 PR #6 → M14 PR #7 → M15 PR #8 → M16 PR #10 → M17 PR #11 → M18 PR #13 → M19 PR #14。M10、调度策略和 Kubernetes 控制台分别在 PR #1、#2、#3 合入；独立的 M8 重启与混合负载验收由 PR #16 跟踪。状态和可复查链接见[PR 状态表](review-status.md)。

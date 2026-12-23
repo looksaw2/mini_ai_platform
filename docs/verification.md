@@ -57,7 +57,7 @@ Rust/Cargo 1.100.1，Node.js 26.13.0，npm 11.20.0，PostgreSQL 17.11，Python 3
 
 ## M8 进程重启与混合负载复验
 
-将历史 M8 验收迁入当前 Rust workspace，避免它只存在于未合入的旧分支。测试使用隔离 PostgreSQL schema 和两个不同 API 子进程，不依赖进程内状态。改动在 [PR #15](https://github.com/looksaw2/mini_ai_platform/pull/15)；用例分别位于 `crates/server/tests/m8_recovery.rs` 与 `crates/server/tests/m8_concurrency.rs`。
+将历史 M8 验收迁入当前 Rust workspace，避免它只存在于未合入的旧分支。测试使用隔离 PostgreSQL schema 和两个不同 API 子进程，不依赖进程内状态。改动在 [PR #16](https://github.com/looksaw2/mini_ai_platform/pull/16)；用例分别位于 `crates/server/tests/m8_recovery.rs` 与 `crates/server/tests/m8_concurrency.rs`。
 
 | 验收 | 实测结果 |
 |---|---|
